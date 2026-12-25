@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0B1120" />
-  <title>OpenDuet Dots v3</title>
+  <title>OpenDuet Dots</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="stylesheet" href="/styles.css" />
@@ -13,7 +13,7 @@
   <div id="login-screen" class="login-screen hidden">
     <div class="login-card">
       <img src="/icon.svg" alt="" class="login-logo" />
-      <h1>OpenDuet Dots v3</h1>
+      <h1>OpenDuet Dots</h1>
       <p class="muted">Nhập mã PIN 6 số hiển thị trên PC để điều khiển các Dot từ Android.</p>
       <form id="login-form">
         <input id="pin-input" type="text" inputmode="numeric" autocomplete="current-password" placeholder="000000" required />
@@ -63,53 +63,44 @@
       </header>
 
       <div class="tabs-bar">
-        <button class="tab-btn active" data-tab="chat">💬 Chat &amp; Pipeline</button>
-        <button class="tab-btn" data-tab="browser">🌐 Trình duyệt</button>
-        <button class="tab-btn" data-tab="routines">🕒 Lịch nền</button>
+        <button class="tab-btn active" data-tab="chat">Trò chuyện</button>
+        <button class="tab-btn" data-tab="tasks">Việc <span id="tasks-badge" class="badge-count hidden"></span></button>
+        <button class="tab-btn" data-tab="browser">Máy tính</button>
+        <button class="tab-btn" data-tab="activity">Hoạt động</button>
+        <button class="tab-btn" data-tab="routines">Lịch</button>
       </div>
 
       <!-- TAB 1: Chat & Pipeline -->
       <section id="tab-chat" class="tab-pane active">
-        <div id="pending-bar" class="pending-bar hidden">
-          <div class="pending-bar-title"><span id="pending-count">0</span> pipeline chờ bạn duyệt (Plan / Merge)</div>
-          <div id="pending-pills" class="pending-pills"></div>
-        </div>
         <div id="messages" class="messages"></div>
         <form id="composer" class="composer">
-          <select id="msg-mode" aria-label="Chế độ gửi"><option value="work">🛠 Làm</option><option value="graph">🕸 Graph nhiều agent</option><option value="fix">⚡ Sửa nhanh</option><option value="ask">💬 Hỏi</option><option value="research">🔎 Nghiên cứu</option></select>
-          <textarea id="msg-input" rows="1" placeholder="Giao việc cho Dot, /browse <url>, /auto <mục tiêu>, /help..." enterkeyhint="send"></textarea>
+          <textarea id="msg-input" rows="1" placeholder="Nhắn cho Dot…" enterkeyhint="send"></textarea>
           <button type="submit" class="btn btn-primary send-btn">Gửi</button>
         </form>
       </section>
 
-      <!-- TAB 2: Per-Dot Browser -->
+      <!-- Việc: cần bạn / đang chạy / chờ bạn đóng -->
+      <section id="tab-tasks" class="tab-pane hidden"><div id="tasks" class="scroll-pad"></div></section>
+
+      <!-- Máy tính của Dot: xem trực tiếp, chạm vào hình là giành quyền -->
       <section id="tab-browser" class="tab-pane hidden">
-        <div class="browser-toolbar">
-          <form id="browser-nav-form" class="browser-url-row">
-            <input id="browser-url-input" type="text" placeholder="https://example.com" />
-            <button type="submit" class="btn btn-primary small">Đi tới</button>
-            <button type="button" id="browser-refresh-btn" class="btn btn-ghost small">↻</button>
-          </form>
-          <div class="browser-meta-row">
-            <span id="browser-mode-badge" class="pill-info">PREVIEW</span>
-            <span id="browser-title-text" class="muted small"></span>
-          </div>
-        </div>
-        <div class="browser-canvas-wrap">
-          <img id="browser-img" alt="Dot Browser Screenshot" class="browser-img" />
-        </div>
-        <div class="browser-controls">
-          <form id="browser-click-form" class="inline-form">
-            <input id="browser-click-sel" type="text" placeholder="Selector để click (vd: button.submit)" />
-            <button type="submit" class="btn btn-secondary small">Click</button>
-          </form>
-          <form id="browser-fill-form" class="inline-form">
-            <input id="browser-fill-sel" type="text" placeholder="Selector ô nhập (vd: input[type=password])" />
-            <input id="browser-fill-val" type="password" placeholder="Giá trị (che & không lưu chat)" />
-            <button type="submit" class="btn btn-approve small">Điền an toàn</button>
-          </form>
-        </div>
+        <form id="browser-nav-form" class="browser-url-row browser-toolbar">
+          <input id="browser-url-input" type="text" inputmode="url" aria-label="Địa chỉ trang" placeholder="https://example.com" />
+          <button type="submit" class="btn btn-primary small">Mở</button>
+        </form>
+        <div class="drive-bar"><span id="drive-state"></span><button id="drive-btn" type="button" class="btn small"></button></div>
+        <div class="browser-canvas-wrap"><img id="browser-img" alt="Màn hình trình duyệt của Dot" class="browser-img" /></div>
+        <form id="human-form" class="inline-form browser-controls hidden">
+          <input id="human-text" type="password" autocomplete="off" aria-label="Chữ gõ vào trang" placeholder="Gõ vào ô đang chọn (model không thấy)" />
+          <button type="submit" class="btn btn-primary small">Gõ</button>
+          <button type="button" class="btn btn-ghost small" data-key="Enter">Enter</button>
+          <button type="button" class="btn btn-ghost small" data-key="Backspace">⌫</button>
+          <button type="button" class="btn btn-ghost small" data-scroll="up">▲</button>
+          <button type="button" class="btn btn-ghost small" data-scroll="down">▼</button>
+        </form>
       </section>
+
+      <section id="tab-activity" class="tab-pane hidden"><div id="activity" class="scroll-pad"></div></section>
 
       <!-- TAB 3: Background Routines -->
       <section id="tab-routines" class="tab-pane hidden">
@@ -125,13 +116,14 @@
               <div class="field-group">
                 <label for="rt-type">Loại tác vụ</label>
                 <select id="rt-type">
+                  <option value="checkin">Tự xem, chỉ nhắn khi cần (chỉ đọc)</option>
                   <option value="repo_check">Điểm danh trạng thái repo</option>
                   <option value="browse">Mở URL bằng trình duyệt Dot</option>
                   <option value="pipeline">Chạy pipeline full_auto</option>
                   <option value="research">Nghiên cứu web nhiều agent</option>
                 </select>
               </div>
-              <div class="field-group"><label for="rt-target">URL hoặc prompt mục tiêu</label><input id="rt-target" placeholder="https://... hoặc yêu cầu" /></div>
+              <div class="field-group"><label for="rt-target">Để mắt tới điều gì / URL / mục tiêu</label><input id="rt-target" placeholder="https://... hoặc yêu cầu" /></div>
             </div>
             <button type="submit" class="btn btn-primary small">Lưu lịch chạy nền</button>
           </form>
@@ -179,6 +171,9 @@
         <div class="field-group"><label for="ch-rounds">Số vòng tối đa khi 🔎 Nghiên cứu</label><input id="ch-rounds" type="number" min="1" placeholder="Để trống = 1 vòng" /></div>
         <div id="api-turns-group" class="field-group hidden"><label for="ch-api-turns">Số lượt gọi API tối đa mỗi bước (giới hạn chi phí)</label><input id="ch-api-turns" type="number" min="1" placeholder="Bắt buộc, vd: 30" /></div>
         <div id="api-budget-group" class="field-group hidden"><label for="ch-api-daily">Ngân sách token API mỗi ngày của Dot</label><input id="ch-api-daily" type="number" min="1" placeholder="Để trống = không giới hạn" /><span id="api-used" class="muted small"></span></div>
+        <div class="field-group"><label for="ch-rules">Luật riêng, mỗi dòng: <code>mức | loại | chứa chữ</code></label>
+          <textarea id="ch-rules" rows="3" placeholder="block | browser.* | facebook.com&#10;ask | task.write |"></textarea>
+          <details class="muted small"><summary>Các loại hành động và mức mặc định</summary><div id="kinds-help"></div></details></div>
         <button id="save-config-btn" class="btn btn-secondary small full">Lưu cấu hình Dot</button>
         <hr class="divider" />
         <div class="info-label">API Provider &amp; Key (dùng chung cho mọi Dot)</div>

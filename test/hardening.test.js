@@ -762,6 +762,7 @@ test('v4.6 5.1: search và list_files không lộ nội dung .env/.envrc/symlink
 test('v4.6 N1: playwright cục bộ (node_modules) thắng bản toàn cục trên NODE_PATH', () => {
   const app = fs.mkdtempSync(path.join(os.tmpdir(), 'od-n1-'));
   fs.copyFileSync(path.join(ROOT, 'browser.js'), path.join(app, 'browser.js'));
+  fs.copyFileSync(path.join(ROOT, 'redact.js'), path.join(app, 'redact.js')); // browser.js cần nó từ v6
   const mk = (base, ver, body) => { const d = path.join(base, 'playwright'); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'playwright', version: ver, main: 'index.js' })); fs.writeFileSync(path.join(d, 'index.js'), body); };
   const glob = fs.mkdtempSync(path.join(os.tmpdir(), 'od-n1-global-'));
   mk(glob, '9.9.9', 'console.error("GLOBAL"); process.exit(7);'); // giả lập Playwright mới tự thoát

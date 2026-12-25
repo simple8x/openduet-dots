@@ -17,6 +17,7 @@ const {
   positiveIntEnv,
   uid,
   nowIso,
+  findJson,
 } = require('./orchestrator');
 const { DotBrowserManager } = require('./browser');
 const { BackgroundScheduler } = require('./scheduler');
@@ -26,6 +27,9 @@ const errText = (err) => { logSafe('[lỗi]', err); return scrubSecrets(err?.mes
 const { PROVIDERS, normalizeConnection, checkKey, publicConnection, listModels, WEB_TOOLS } = require('./api-agent');
 const { sandbox } = require('./sandbox');
 const { loadDomain, listDomains } = require('./domains');
+const { Ledger } = require('./ledger');
+const { Gate, KINDS, normalizeRules } = require('./gate');
+const { DotMind, Operator } = require('./dot');
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -297,6 +301,7 @@ function initialState() {
       },
     ],
     runs: [],
+    approvals: [],
     routines: [
       {
         id: uid('rt'),
@@ -317,7 +322,7 @@ function initialState() {
   return s;
 }
 
-const ACTIVE = ['planning', 'running'];
+const ACTIVE = ['planning', 'running', 'await_approval', 'await_takeover', 'await_user']; // await_*: việc trên trình duyệt, vòng lặp còn sống trong tiến trình
 
 function loadState() {
   let raw = null;
@@ -327,6 +332,7 @@ function loadState() {
       const s = JSON.parse(raw);
       if (Array.isArray(s.dots) && Array.isArray(s.messages) && Array.isArray(s.runs)) {
         if (!Array.isArray(s.routines)) s.routines = [];
+        if (!Array.isArray(s.approvals)) s.approvals = [];
         return recover(s);
       }
     } catch (_) {}
@@ -339,6 +345,8 @@ function loadState() {
 
 // Tiến trình agent đã chết cùng server cũ: đưa run dở dang về trạng thái thao tác được.
 function recover(s) {
+  // Trang trình duyệt đã mất cùng server cũ nên phê duyệt cho nó không còn nghĩa. Phê duyệt không gắn trang thì giữ.
+  for (const a of s.approvals) if (a.runId && a.status === 'pending') a.status = 'expired';
   for (const run of s.runs) {
     if (['merged', 'rejected'].includes(run.status)) run.worktreePath = null;
     if (!ACTIVE.includes(run.status)) continue;
@@ -370,7 +378,14 @@ function saveState() {
 }
 
 const detectedAgents = detectAgents();
-const browserManager = new DotBrowserManager();
+const frameTimers = new Map();
+const browserManager = new DotBrowserManager({
+  port: PORT,
+  onFrame: (dotId, at) => { // gộp khung hình: trình duyệt của người xem tự tải ảnh mới nhất
+    if (!sseClients.size || frameTimers.has(dotId)) return;
+    frameTimers.set(dotId, setTimeout(() => { frameTimers.delete(dotId); broadcast('browser_frame', { dotId, at }); }, 300));
+  },
+});
 let state = loadState();
 flushState();
 const sseClients = new Set();
@@ -476,7 +491,7 @@ function createRun(dot, goal, mode) {
     if (!isGitRepo(dot.cwd)) throw new Error('Chế độ Graph cần thư mục là git repo để cô lập từng agent.');
   }
   const ownDir = path.resolve(dot.cwd) === __dirname;
-  if (mode === 'research' && ownDir) dot = { ...dot, cwd: scratchDir() }; // nghiên cứu không cần repo
+  if (['research', 'computer'].includes(mode) && ownDir) dot = { ...dot, cwd: scratchDir() }; // nghiên cứu không cần repo
   const run = orchestrator.createRun(dot, goal, mode === 'auto' ? 'work' : mode);
   if (Object.values(run.agents).some((a) => a !== 'mock') && path.resolve(dot.cwd) === __dirname && !(run.useWorktree && isGitRepo(dot.cwd))) {
     throw new Error('Dot đang trỏ vào chính thư mục cài OpenDuet. Hãy đặt đường dẫn repo của bạn ở ⚙ Cấu hình.');
@@ -487,6 +502,78 @@ function createRun(dot, goal, mode) {
   updateRun(run);
   return run;
 }
+
+// ---------- Dot: một luồng chat, mọi hành động qua Gate ----------
+const activityLedgers = new Map();
+function activity(dotId) {
+  if (!activityLedgers.has(dotId)) activityLedgers.set(dotId, new Ledger(path.join(DATA_DIR, 'ledger', `dot-${dotId}.jsonl`)));
+  return activityLedgers.get(dotId);
+}
+function logActivity(dot, type, data) {
+  activity(dot.id).append(type, deepScrub(data)); // ghi không được thì ném lỗi: không hành động khi không để lại dấu vết
+  broadcast('activity', { dotId: dot.id });
+}
+const publicApproval = ({ action, ...a }) => ({ ...a, title: scrubSecrets(a.title), action: deepScrub({ kind: action.kind, label: KINDS[action.kind]?.label, target: action.target, summary: action.summary, detail: action.detail }) });
+const gate = new Gate({
+  uid,
+  approvals: () => state.approvals,
+  getRules: (dot) => dot.rules || [],
+  log: logActivity,
+  review: (dot, action, intent) => mind.review(dot, action, intent),
+  changed: (a) => {
+    const done = state.approvals.filter((x) => x.status !== 'pending');
+    if (done.length > 200) state.approvals = state.approvals.filter((x) => x.status === 'pending' || done.indexOf(x) >= done.length - 200);
+    saveState();
+    broadcast('approval', publicApproval(a));
+  },
+});
+const runsOf = (dot) => state.runs.filter((r) => dot.id === 'everything' || r.channelId === dot.id);
+
+// Lái một việc bằng lời, dùng chung cho Dot và nút trên thẻ việc.
+function steerRun(run, note) {
+  const dot = state.dots.find((d) => d.id === run.channelId);
+  if (['failed', 'stopped', 'await_merge'].includes(run.status)) { orchestrator.resume(run, dot, note); return 'đang chạy tiếp với ghi chú'; }
+  if (run.kind === 'graph' && (ACTIVE.includes(run.status) || ['pending_plan_approval', 'await_gate'].includes(run.status))) return orchestrator.graph.steer(run, note);
+  if (!ACTIVE.includes(run.status) && run.status !== 'pending_plan_approval') throw new Error(`việc đang ở trạng thái "${run.status}", không lái được`);
+  run.notes = [...(run.notes || []), note];
+  run.wake?.();
+  updateRun(run);
+  if (run.status === 'pending_plan_approval') { orchestrator.startPlanning(run); return 'đang lập lại kế hoạch'; }
+  return 'đã ghi, áp dụng từ bước kế tiếp';
+}
+
+const mind = new DotMind({
+  orch: orchestrator, gate, findJson, scratch: scratchDir, readMemory, log: logActivity,
+  isOwnDir: (dot) => path.resolve(dot.cwd) === __dirname,
+  messages: (dot) => state.messages.filter((m) => m.channelId === dot.id),
+  runs: runsOf,
+  dots: () => state.dots,
+  say: (dot, text, extra) => addMessage(dot.id, 'secretary', text, extra),
+  effects: {
+    start: (dot, p) => {
+      const to = state.dots.find((d) => d.id === p.dotId);
+      if (!to) throw new Error('Dot nhận việc không còn tồn tại');
+      const run = launch(to, p.how, p.goal);
+      if (to.id !== dot.id) addMessage(dot.id, 'secretary', `↪ Đã giao cho **${to.name}**: ${run.title}`, { runId: run.id });
+      return `đã mở việc ${run.id}`;
+    },
+    steer: (dot, p) => { const run = runsOf(dot).find((r) => r.id === p.runId); if (!run) throw new Error('việc không còn tồn tại'); return steerRun(run, p.note); },
+    stop: (dot, p) => {
+      const run = runsOf(dot).find((r) => r.id === p.runId);
+      if (!run || !ALLOWED_FROM.stop.includes(run.status)) throw new Error('việc này không đang chạy');
+      orchestrator.stopRun(run);
+      return 'đã dừng';
+    },
+    remember: (dot, p) => { appendMemoryNote(dot.id, p.text); broadcast('memory_updated', { channelId: dot.id, content: readMemory(dot.id) }); return 'đã nhớ'; },
+    schedule: (dot, p) => { addRoutine({ dotId: dot.id, title: p.title, type: p.type, target: p.target, at: p.at, intervalMinutes: p.every }); return 'đã tạo lịch'; },
+  },
+});
+const operator = new Operator({
+  orch: orchestrator, gate, browser: browserManager, findJson, scratch: scratchDir, log: logActivity, onChange: updateRun,
+  notify: (run, text) => addMessage(run.channelId, 'secretary', text, { runId: run.id, notify: true }),
+  onAnswer: (run, text) => { run.finishedAt = nowIso(); updateRun(run); addMessage(run.channelId, 'secretary', scrubSecrets(text), { runId: run.id, notify: true }); },
+});
+orchestrator.startComputer = (run) => operator.start(run, state.dots.find((d) => d.id === run.channelId));
 
 // ---------- Execute Routine ----------
 // Lịch pipeline không chạy chồng: lần trước phải xong và nhánh của nó đã được Merge / Dọn.
@@ -509,7 +596,7 @@ async function triggerRoutine(routine) {
     return;
   }
   const usesApi = Object.values(dot.roles || {}).some((v) => v.startsWith('api:'));
-  if (['pipeline', 'research'].includes(routine.type) && usesApi && budgetLeft(dot.id) <= 0) {
+  if (['pipeline', 'research', 'checkin'].includes(routine.type) && usesApi && budgetLeft(dot.id) <= 0) {
     if (routine.budgetDay !== today()) {
       routine.budgetDay = today();
       addMessage(dot.id, 'secretary', `🕒 **[Lịch nền]** Tạm hoãn **${routine.title}**: đã hết ngân sách token API hôm nay.`, { notify: true });
@@ -540,6 +627,20 @@ async function triggerRoutine(routine) {
     return;
   }
 
+  if (routine.type === 'checkin') {
+    const snap = getRepoSnapshot(dot.cwd);
+    try {
+      const note = await mind.checkin(dot, routine, snap.isGit ? `nhánh ${snap.branch}\n${snap.status || 'sạch'}` : 'không phải git repo');
+      if (note) { routine.lastNote = note; saveState(); }
+      routine.failed = false;
+    } catch (err) {
+      logActivity(dot, 'failed', { kind: 'checkin', summary: routine.title, result: errText(err) });
+      if (!routine.failed) addMessage(dot.id, 'secretary', `🕒 Không tự xem được **${routine.title}**: ${errText(err)}`, { notify: true }); // lỗi lặp lại chỉ báo một lần
+      routine.failed = true;
+    }
+    return;
+  }
+
   try {
     const research = routine.type === 'research';
     const run = createRun(dot, routine.target || routine.title, research ? 'research' : 'auto');
@@ -549,6 +650,25 @@ async function triggerRoutine(routine) {
   } catch (err) {
     addMessage(dot.id, 'secretary', `🕒 **[Lịch nền lỗi]** ${routine.title}: ${errText(err)}`, { notify: true });
   }
+}
+
+function addRoutine(b) {
+  const r = {
+    id: uid('rt'),
+    dotId: b.dotId,
+    title: String(b.title || '').trim() || 'Lịch tự động',
+    type: ['repo_check', 'browse', 'pipeline', 'research', 'checkin'].includes(b.type) ? b.type : 'repo_check',
+    target: String(b.target || '').trim(),
+    intervalMinutes: Math.max(1, Math.trunc(Number(b.intervalMinutes)) || 60),
+    at: /^([01]\d|2[0-3]):[0-5]\d$/.test(b.at) ? b.at : null,
+    enabled: b.enabled !== false,
+    lastRunAt: null,
+    createdAt: nowIso(),
+  };
+  state.routines.push(r);
+  saveState();
+  broadcast('routine_created', r);
+  return r;
 }
 
 const scheduler = new BackgroundScheduler({
@@ -571,6 +691,7 @@ async function handleDotMessage(dot, userText, uiMode) {
       '- `/ask <câu hỏi>` — hỏi đáp về repo, chỉ đọc, không tạo pipeline\n' +
       '- `/research <câu hỏi>` — nhiều agent tìm web song song rồi tổng hợp (tốn nhiều token)\n' +
       `- \`/graph [#domain] <mục tiêu>\` — nhiều agent chạy theo đồ thị phụ thuộc, mỗi node một worktree, có kiểm chứng. Domain: ${listDomains().map((d) => `#${d.id}`).join(', ') || '(chưa có)'}\n` +
+      '- `/computer <mục tiêu>` — Dot tự thao tác trình duyệt, bạn xem và giành quyền được\n' +
       '- `/fix <việc nhỏ>` — bỏ qua Planner, vào thẳng Coder\n' +
       '- `/auto <mục tiêu>` — chạy pipeline full_auto không dừng hỏi Plan\n' +
       '- Hoặc nhắn tự nhiên để giao việc cho Dot.'
@@ -613,21 +734,21 @@ async function handleDotMessage(dot, userText, uiMode) {
   }
 
   if (/^\/[a-z]+$/.test(lower)) {
-    const needsArg = ['/auto', '/ask', '/fix', '/research', '/graph', '/mem', '/browse'].includes(lower);
+    const needsArg = ['/auto', '/ask', '/fix', '/research', '/graph', '/computer', '/mem', '/browse'].includes(lower);
     addMessage(dot.id, 'secretary', needsArg ? `Thiếu nội dung: \`${lower} <nội dung>\`` : `Không có lệnh \`${lower}\`. Gõ \`/help\` để xem danh sách.`);
     return;
   }
-  const cmd = trimmed.match(/^\/(auto|ask|fix|research|graph)\s+([\s\S]+)$/i); // lệnh gõ tay thắng chế độ chọn trên giao diện
-  const mode = cmd ? cmd[1].toLowerCase() : (['ask', 'fix', 'research', 'graph'].includes(uiMode) ? uiMode : 'work');
+  const cmd = trimmed.match(/^\/(auto|ask|fix|research|graph|computer)\s+([\s\S]+)$/i); // lệnh gõ tay thắng chế độ chọn trên giao diện
+  const mode = cmd ? cmd[1].toLowerCase() : (['ask', 'fix', 'research', 'graph', 'computer'].includes(uiMode) ? uiMode : 'work');
+  if (!cmd && uiMode === 'dot' && mind.available(dot)) return mind.onMessage(dot);
+  try { launch(dot, mode, cmd ? cmd[2].trim() : trimmed); } catch (err) { addMessage(dot.id, 'secretary', `⚠️ ${errText(err)}`); }
+}
+
+// Mở một việc theo cách làm đã chọn. Ném lỗi nếu không mở được.
+function launch(dot, mode, goal) {
   const previous = state.runs.filter((r) => r.channelId === dot.id && ['ask', 'research'].includes(r.kind) && r.answer).pop();
 
-  let run;
-  try {
-    run = createRun(dot, cmd ? cmd[2].trim() : trimmed, mode);
-  } catch (err) {
-    addMessage(dot.id, 'secretary', `⚠️ ${errText(err)}`);
-    return;
-  }
+  const run = createRun(dot, goal, mode);
   const say = (text, extra) => addMessage(dot.id, 'secretary', text, { runId: run.id, ...extra });
 
   if (mode === 'ask') {
@@ -638,6 +759,9 @@ async function handleDotMessage(dot, userText, uiMode) {
     const web = id.startsWith('api:') ? Boolean(WEB_TOOLS[getConnection(id.slice(4)).provider]) : ['claude', 'codex', 'mock'].includes(id);
     say(`🔎 Trưởng nhóm **${run.agentLabels.planner}** chia việc cho các nhánh **${run.agentLabels.coder}**...${web ? '' : '\n⚠️ Agent chọn cho Coder chưa được xác nhận có tìm web, kết quả có thể chỉ dựa trên kiến thức sẵn có của model.'}`);
     orchestrator.startResearch(run);
+  } else if (mode === 'computer') {
+    say('🖥 Bắt đầu dùng trình duyệt. Xem trực tiếp hoặc giành quyền ở tab **Máy tính**.');
+    orchestrator.startComputer(run);
   } else if (mode === 'fix') {
     say(`⚡ **${dot.name}** vào thẳng **Coder (${run.agentLabels.coder})**, bỏ qua Planner...`);
     orchestrator.startFix(run);
@@ -647,6 +771,7 @@ async function handleDotMessage(dot, userText, uiMode) {
     say(`🚀 **${dot.name}** bắt đầu **Planner (${run.agentLabels.planner})**...`);
     orchestrator.startPlanning(run);
   }
+  return run;
 }
 
 // ---------- HTTP Helpers ----------
@@ -713,6 +838,8 @@ const ALLOWED_FROM = {
   reject: ['pending_start', 'pending_plan_approval'],
   stop: [...ACTIVE, 'await_gate'],
   gate: ['await_gate', 'running'],
+  steer: [...ACTIVE, 'pending_plan_approval', 'await_gate', 'failed', 'stopped', 'await_merge'],
+  ack: ['done', 'merged', 'rejected', 'failed', 'stopped'],
   merge: ['await_merge'],
   discard: ['await_merge', 'failed', 'stopped'],
   resume: ['failed', 'stopped', 'await_merge'],
@@ -726,6 +853,13 @@ async function handleRunAction(res, run, action, body) {
   }
   const say = (text) => addMessage(run.channelId, 'secretary', text);
 
+  if (action === 'steer') {
+    const note = String(body.note || '').trim();
+    if (!note) return sendJson(res, 400, { error: 'Hãy ghi điều cần đổi.' });
+    try { say(`🧭 **${run.title}**: ${steerRun(run, note)}`); } catch (err) { return sendJson(res, 409, { error: errText(err) }); }
+  }
+  // Chỉ người dùng đóng được việc. Agent báo xong không phải là xong.
+  if (action === 'ack') { run.acked = nowIso(); updateRun(run); }
   if (action === 'start_plan') orchestrator.startPlanning(run);
   if (action === 'approve_plan') {
     if (run.kind === 'graph') {
@@ -836,6 +970,8 @@ const server = http.createServer(async (req, res) => {
         routines: state.routines,
         agents: detectedAgents,
         connections: connections.map(publicConnection),
+        approvals: state.approvals.filter((a) => a.status === 'pending').map(publicApproval),
+        kinds: KINDS,
         usage: usageToday(),
         sandbox,
         providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, label: p.label, base: p.base, keyOptional: Boolean(p.keyOptional) })),
@@ -907,6 +1043,8 @@ const server = http.createServer(async (req, res) => {
       const dot = state.dots.find((d) => d.id === dotMatch[1]);
       if (!dot) return sendJson(res, 404, { error: 'Không tìm thấy Dot.' });
       const b = await readJsonBody(req);
+      let rules;
+      if (b.rules !== undefined) { try { rules = normalizeRules(b.rules); } catch (err) { throw httpError(400, err.message); } }
       const agentConfig = checkAgentConfig(dot, b); // kiểm tra hết trước khi đổi bất cứ thứ gì
       if (typeof b.cwd === 'string') dot.cwd = checkCwd(b.cwd.trim() || process.cwd());
       if (String(b.name || '').trim()) dot.name = String(b.name).trim();
@@ -918,6 +1056,7 @@ const server = http.createServer(async (req, res) => {
       if (b.maxRetries !== undefined) dot.maxRetries = clampRetries(b.maxRetries);
       if (['ask_each', 'ask_plan', 'full_auto'].includes(b.autonomyMode)) dot.autonomyMode = b.autonomyMode;
       Object.assign(dot, agentConfig);
+      if (rules) { dot.rules = rules; logActivity(dot, 'rules', { rules, by: 'human' }); }
       saveState();
       broadcast('dot_updated', dot);
       return sendJson(res, 200, dot);
@@ -933,6 +1072,7 @@ const server = http.createServer(async (req, res) => {
       state.messages = state.messages.filter((m) => m.channelId !== id);
       state.runs = state.runs.filter((r) => r.channelId !== id);
       state.routines = state.routines.filter((r) => r.dotId !== id);
+      state.approvals = state.approvals.filter((a) => a.dotId !== id);
       browserManager.closeSession(id);
       fs.rmSync(memoryPath(id), { force: true });
       saveState();
@@ -967,6 +1107,24 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { ok: true });
     }
 
+    // Phê duyệt và nhật ký hoạt động
+    const apv = pathname.match(/^\/api\/dots\/([^/]+)\/approvals\/([^/]+)$/);
+    if (apv && req.method === 'POST') {
+      const dot = state.dots.find((d) => d.id === apv[1]);
+      const b = await readJsonBody(req);
+      let a;
+      try { a = gate.resolve(dot, apv[2], b.decision, b.digest); } catch (err) { return sendJson(res, 409, { error: errText(err) }); }
+      if (a.status === 'approved' && !a.runId) { // hành động của trình duyệt do vòng lặp đang chờ tự làm
+        const r = await mind.execute(dot, a.action);
+        if (!r.ok) addMessage(dot.id, 'secretary', `⚠️ ${a.title}: ${r.text}`);
+      }
+      return sendJson(res, 200, publicApproval(a));
+    }
+    const actLog = pathname.match(/^\/api\/dots\/([^/]+)\/activity$/);
+    if (actLog && req.method === 'GET') {
+      try { return sendJson(res, 200, { events: deepScrub(activity(actLog[1]).events.slice(-300).reverse()) }); } catch (err) { return sendJson(res, 409, { error: errText(err) }); }
+    }
+
     // Dot Browser API
     const brMeta = pathname.match(/^\/api\/dots\/([^/]+)\/browser$/);
     if (brMeta && req.method === 'GET') {
@@ -981,14 +1139,18 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': img.mime, 'Cache-Control': 'no-store' });
       return res.end(img.buffer);
     }
-    const brAct = pathname.match(/^\/api\/dots\/([^/]+)\/browser\/(navigate|refresh|click|fill)$/);
+    const brAct = pathname.match(/^\/api\/dots\/([^/]+)\/browser\/(navigate|refresh|click|fill|takeover|release|human)$/);
     if (brAct && req.method === 'POST') {
       const [, dotId, action] = brAct;
       const dot = state.dots.find((d) => d.id === dotId);
       const b = await readJsonBody(req);
       const selector = String(b.selector || '').trim();
       let meta;
-      if (action === 'navigate') meta = await browserManager.navigate(dot.id, dot.name, b.url);
+      if (['click', 'fill'].includes(action)) browserManager.takeover(dot.id, dot.name);
+      if (action === 'takeover') meta = browserManager.takeover(dot.id, dot.name);
+      else if (action === 'release') meta = browserManager.release(dot.id, dot.name);
+      else if (action === 'human') meta = await browserManager.human(dot.id, dot.name, b);
+      else if (action === 'navigate') meta = await browserManager.navigate(dot.id, dot.name, b.url);
       else if (action === 'refresh') meta = await browserManager.refresh(dot.id, dot.name);
       else if (action === 'click') meta = await browserManager.click(dot.id, dot.name, selector);
       else meta = await browserManager.fill(dot.id, dot.name, selector, String(b.value ?? ''));
@@ -1002,22 +1164,8 @@ const server = http.createServer(async (req, res) => {
       const dotId = String(b.dotId || '');
       if (!state.dots.some((d) => d.id === dotId)) return sendJson(res, 404, { error: 'Không tìm thấy Dot.' });
       if (b.type === 'browse' && !String(b.target || '').trim()) return sendJson(res, 400, { error: 'Lịch mở trang cần có URL.' });
-      const r = {
-        id: uid('rt'),
-        dotId,
-        title: String(b.title || '').trim() || 'Lịch tự động',
-        type: ['repo_check', 'browse', 'pipeline', 'research'].includes(b.type) ? b.type : 'repo_check',
-        target: String(b.target || '').trim(),
-        intervalMinutes: Math.max(1, Math.trunc(Number(b.intervalMinutes)) || 60),
-        at: /^([01]\d|2[0-3]):[0-5]\d$/.test(b.at) ? b.at : null,
-        enabled: b.enabled !== false,
-        lastRunAt: null,
-        createdAt: nowIso(),
-      };
-      state.routines.push(r);
-      saveState();
-      broadcast('routine_created', r);
-      return sendJson(res, 201, r);
+      if (b.type === 'checkin' && !String(b.target || '').trim()) return sendJson(res, 400, { error: 'Hãy ghi Dot cần để mắt tới điều gì.' });
+      return sendJson(res, 201, addRoutine(b));
     }
     const rtMatch = pathname.match(/^\/api\/routines\/([^/]+)(?:\/(run_now|toggle))?$/);
     if (rtMatch) {
@@ -1060,7 +1208,7 @@ const server = http.createServer(async (req, res) => {
       try { return sendJson(res, 200, deepScrub(orchestrator.graph.evidence(run))); } catch (err) { return sendJson(res, 409, { error: errText(err) }); }
     }
 
-    const runAction = pathname.match(/^\/api\/runs\/([^/]+)\/(gate|start_plan|approve_plan|reject|stop|merge|discard|resume|rollback|pr)$/);
+    const runAction = pathname.match(/^\/api\/runs\/([^/]+)\/(gate|steer|ack|start_plan|approve_plan|reject|stop|merge|discard|resume|rollback|pr)$/);
     if (runAction && req.method === 'POST') {
       const run = state.runs.find((r) => r.id === runAction[1]);
       if (!run) return sendJson(res, 404, { error: 'Không tìm thấy run.' });

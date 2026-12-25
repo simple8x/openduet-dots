@@ -476,7 +476,7 @@ function parsePlanFromOutput(text, goal) {
 }
 
 // Vai trò của bước -> vai trò trong cấu hình Dot.
-const configRole = (role) => ({ fixer: 'coder', researcher: 'coder', answer: 'planner', lead: 'planner', analyst: 'planner' })[role] || role;
+const configRole = (role) => ({ fixer: 'coder', researcher: 'coder', answer: 'planner', lead: 'planner', operator: 'planner', analyst: 'planner' })[role] || role;
 
 function throttle(fn, ms) {
   let timer = null;
@@ -542,7 +542,7 @@ class Orchestrator {
     };
   }
 
-  // kind: graph (DAG nhiều agent, xem graph-engine.js) | work (có Planner) | fix (thẳng vào Coder) | ask (hỏi đáp chỉ đọc) | research (nhiều agent tìm web song song)
+  // kind: dot (lượt nghĩ của Dot, không lưu) | computer (trình duyệt, xem dot.js) | graph (DAG nhiều agent, xem graph-engine.js) | work (có Planner) | fix (thẳng vào Coder) | ask (hỏi đáp chỉ đọc) | research (nhiều agent tìm web song song)
   createRun(channel, goal, kind = 'work') {
     const repoCwd = channel.cwd;
     if (!repoCwd || !fs.existsSync(repoCwd)) throw new Error(`Thư mục repo không tồn tại: ${repoCwd || '(trống)'}`);
@@ -913,6 +913,7 @@ class Orchestrator {
     // Đổi trạng thái ngay: runPlan bỏ qua run đang "stopped".
     Object.assign(run, this.settingsFrom(channel), { status: 'running', summary: '', finishedAt: null, notes: [...(run.notes || []), ...(note ? [note] : [])] });
 
+    if (run.kind === 'computer') return this.startComputer(run);
     if (run.kind === 'graph') { this.graph.reopen(run, note); return this.graph.start(run); }
     if (run.kind === 'ask') return this.startAsk(run);
     if (run.kind === 'research') return this.startResearch(run);
@@ -1113,6 +1114,7 @@ module.exports = {
   clampRetries,
   positiveIntEnv,
   safeReason,
+  findJson,
   uid,
   nowIso,
 };

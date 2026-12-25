@@ -113,6 +113,19 @@ class GraphEngine {
     if (note && [...s.nodes.values()].every((n) => n.status === 'done')) this.addFix(run, note, 'human', ['**']);
   }
 
+  // Người lái khi đang chạy: node nào chưa bắt đầu sẽ thấy ghi chú. Đang chờ duyệt kế hoạch thì lập lại từ đầu.
+  steer(run, note) {
+    if (run.status === 'pending_plan_approval') {
+      if (run.domain) throw new Error('Graph của gói domain là cố định, không lập lại được.');
+      this.record(run, 'replan', { by: 'human', note });
+      run.notes = [...(run.notes || []), note];
+      this.start(run);
+      return 'đang lập lại kế hoạch';
+    }
+    this.record(run, 'steer', { by: 'human', note });
+    return 'đã ghi; các node chưa bắt đầu sẽ thấy, node đang chạy thì không';
+  }
+
   addFix(run, prompt, by, writes) {
     const s = this.state(run);
     const id = `fix-${[...s.nodes.keys()].filter((k) => k.startsWith('fix-')).length + 1}`;

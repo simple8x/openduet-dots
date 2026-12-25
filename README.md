@@ -81,6 +81,14 @@ while sleep 1; do cat $S/memory.current; done | sort -n | tail -1
 ```
 RAM mỗi worker ≈ đỉnh − nền. Lặp với 2–3 việc khác nhau, lấy giá trị lớn nhất. Gợi ý: `OPENDUET_MAX_CONCURRENT = floor((RAM trống của VPS − nền − dự phòng) / RAM mỗi worker)`; con số cuối do bạn chọn.
 
+## Dùng Dot
+Nhắn bình thường. Dot tự trả lời, mở việc, lái việc đang chạy hoặc hỏi lại.
+- **Việc**: thứ cần bạn, thứ đang chạy, thứ chờ bạn đóng. **Hoạt động**: mọi quyết định của cổng, kể cả lúc chạy nền.
+- **Máy tính**: xem Dot dùng trình duyệt; chạm vào hình để giành quyền, xong bấm **Trả lại cho Dot**. Mật khẩu luôn do bạn gõ.
+- **Luật riêng** (⚙ Cấu hình), mỗi dòng `mức | loại | chứa chữ`, vd `block | browser.* | facebook.com`. Mức chặt nhất thắng; mức sàn không hạ được.
+- **Lịch → Tự xem**: Dot chỉ đọc, chỉ nhắn khi cần, chỉ đề xuất.
+- Cần agent thật cho vai Planner; chưa có thì tin nhắn chạy pipeline demo như trước.
+
 ## Graph nhiều agent
 `/graph <mục tiêu>` (hoặc chọn 🕸 Graph): Planner đề xuất đồ thị, bạn duyệt đúng bản đó, các node không phụ thuộc nhau chạy song song.
 - Mỗi node một git worktree. Sửa file ngoài phạm vi `writes` thì cả lần thử bị từ chối. Node chỉ đọc bị bỏ mọi thay đổi.

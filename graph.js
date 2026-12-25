@@ -71,6 +71,8 @@ function fold(events) {
       Object.assign(s, { graph: d.graph, digest: d.digest, approval: null, nodes: new Map(d.graph.nodes.map((x) => [x.id, { ...x, status: 'waiting', attempt: 0, used: 0 }])) });
       invalidate();
     } else if (type === 'approved') s.approval = { ...d, seq };
+    else if (type === 'replan') Object.assign(s, { graph: null, digest: null, approval: null, nodes: new Map() });
+    else if (type === 'steer') s.notes.push(d.note);
     else if (type === 'worktree') s.head = d.head;
     else if (type === 'human_edit') { s.head = d.head; invalidate(); }
     else if (type === 'node_added') { s.nodes.set(d.spec.id, { ...d.spec, addedBy: d.by, status: 'waiting', attempt: 0, used: 0 }); if (d.by === 'engine') s.fixes++; invalidate(); }

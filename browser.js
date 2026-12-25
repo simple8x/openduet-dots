@@ -1,5 +1,7 @@
 'use strict';
 
+const { scrubSecrets } = require('./redact');
+
 let playwright = null;
 try {
   playwright = require('playwright');
@@ -58,8 +60,78 @@ function normalizeUrl(raw) {
   try { return new URL(url).href; } catch { throw browserError(new Error('URL không hợp lệ.')); }
 }
 
+const isSecret = (t) => scrubSecrets(t) !== t;
+const LOCAL = /^(localhost|.*\.localhost|.*\.local|.*\.internal|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(::1?|f[cd]|fe80|::ffff:))/i;
+const isPrivate = (u) => { try { const h = new URL(u).hostname; return LOCAL.test(h) || !/[.:]/.test(h); } catch { return true; } };
+const isSelf = (u, port) => { try { const x = new URL(u); return isPrivate(u) && String(x.port || (x.protocol === 'https:' ? 443 : 80)) === String(port); } catch { return false; } };
+const isWeb = (u) => /^https?:/i.test(u);
+// Danh sách này không thể đủ. Nút không khớp vẫn phải qua Auto-review, nên sót từ ở đây không thành "tự chạy".
+const RISKY = /gửi|đăng (bài|ký)|thanh toán|\bmua\b|đặt (hàng|mua|chỗ)|xoá|xóa|huỷ|hủy|chuyển (tiền|khoản)|ký tên|xác nhận|đồng ý|\b(send|post|publish|submit|pay|buy|order|checkout|purchase|delete|remove|cancel|transfer|confirm|sign up|subscribe|accept|agree|authorize|allow|grant)\b/i;
+const KEYS = ['Enter', 'Escape', 'Tab', 'ArrowDown', 'ArrowUp'];
+
+// Đổi lệnh của model thành hành động có loại rõ ràng cho Gate. Loại do code suy ra từ trang, không do model tự khai.
+function classify(act, obs, port) {
+  const el = ['click', 'type', 'select', 'press'].includes(act.cmd) ? obs.items[act.ref] : null;
+  if (['click', 'type', 'select', 'press'].includes(act.cmd) && (!Number.isInteger(act.ref) || !el)) throw new Error(`không có phần tử [${act.ref}]`);
+  const name = el && `"${el.label || el.role}"`;
+  const at = { target: obs.url };
+  const go = (url, summary) => ({ kind: isSelf(url, port) ? 'browser.self' : isSecret(url) ? 'secret.share' : isPrivate(url) ? 'browser.open_private' : 'browser.open', target: url, summary });
+  switch (act.cmd) {
+    case 'open': { const url = normalizeUrl(act.url); return go(url, `mở ${url}`); }
+    case 'scroll': case 'back': return { ...at, kind: 'browser.view', summary: act.cmd === 'back' ? 'quay lại' : `cuộn ${act.dir === 'up' ? 'lên' : 'xuống'}` };
+    case 'type': case 'select': {
+      const text = String(act.text ?? '');
+      if (!el.editable) throw new Error(`${name} không nhập được`);
+      return { ...at, kind: el.credential ? 'browser.credential' : isSecret(text) ? 'secret.share' : 'browser.type', summary: el.credential ? `điền ${name}` : `nhập vào ${name}`, detail: el.credential ? '' : text };
+    }
+    case 'press':
+      if (!KEYS.includes(act.key)) throw new Error(`phím "${act.key}" không được hỗ trợ`);
+      if (act.key !== 'Enter') return { ...at, kind: 'browser.view', summary: `nhấn ${act.key}` };
+      return { ...at, kind: el.credential || !el.search ? 'browser.submit' : 'browser.button', summary: `nhấn Enter ở ${name}`, detail: el.form };
+    case 'click': {
+      if (el.credential) return { ...at, kind: 'browser.credential', summary: `điền ${name}` };
+      const base = { ...at, summary: `bấm ${name}`, detail: el.form };
+      if (RISKY.test(el.label) || (el.submit && !el.search)) return { ...base, kind: 'browser.submit' };
+      if (el.href && isWeb(el.href)) { const g = go(el.href, `bấm liên kết ${name} → ${el.href}`); return g.kind === 'browser.open' ? { ...g, kind: 'browser.link' } : g; }
+      return { ...base, kind: el.editable ? 'browser.view' : 'browser.button' };
+    }
+    default: throw new Error(`lệnh "${act.cmd}" không tồn tại`);
+  }
+}
+
+// Chạy trong trang. Trả về các node thật (giữ handle) cùng mô tả; ô nhạy cảm không bao giờ trả giá trị.
+function collect() {
+  const seen = (e) => { const r = e.getBoundingClientRect(); const c = getComputedStyle(e); return r.width > 1 && r.height > 1 && c.visibility !== 'hidden' && c.display !== 'none' && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; };
+  return [...document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,summary,[contenteditable=""],[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=option],[role=tab],[role=checkbox],[onclick]')].filter(seen);
+}
+function describe(e) {
+  const t = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const type = (e.getAttribute('type') || '').toLowerCase();
+  const secret = (x) => x.type === 'password' || /password|one-time-code|cc-/.test(x.getAttribute('autocomplete') || '') || /passw|mật ?khẩu|\botp\b|\bpin\b|cvv|cvc|card.?num|số thẻ/i.test([x.name, x.id, x.placeholder, x.getAttribute('aria-label')].join(' '));
+  const editable = e.matches('textarea,select,[contenteditable=""],[contenteditable=true],input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio])');
+  const f = e.form || e.closest('form');
+  const credential = editable && secret(e);
+  const val = (x) => (secret(x) ? (x.value ? '(đã điền, ẩn)' : '') : t(x.type === 'select-one' ? x.selectedOptions[0]?.text : x.value ?? x.textContent));
+  return {
+    role: e.getAttribute('role') || (editable ? 'ô nhập' : e.tagName.toLowerCase()),
+    label: t(e.getAttribute('aria-label') || e.labels?.[0]?.innerText || (editable ? e.placeholder || e.name : e.innerText || e.value || e.title || e.querySelector('img')?.alt)),
+    href: e.tagName === 'A' ? e.href : '',
+    editable, credential,
+    value: editable ? val(e) : '',
+    submit: Boolean(f) && (type === 'submit' || type === 'image' || (e.tagName === 'BUTTON' && !type)),
+    search: Boolean(f) && (f.method || 'get').toLowerCase() === 'get' && ![...f.elements].some(secret),
+    form: f ? [...f.elements].filter((x) => x.name && !['hidden', 'submit', 'button'].includes(x.type)).map((x) => `${x.name}=${x.type === 'checkbox' || x.type === 'radio' ? (x.checked ? 'có' : 'không') : val(x)}`) : null,
+  };
+}
+
+// Một hàm duy nhất gửi sang trang: đọc cả danh sách trong một lượt nên không bị lẫn trạng thái giữa các phần tử.
+const describeAll = new Function('list', `return list.map(${describe})`);
+const VIEWPORT = { width: 1280, height: 720 };
+
 class DotBrowserManager {
-  constructor() {
+  constructor({ port = 0, onFrame = () => {} } = {}) {
+    this.port = port;
+    this.onFrame = onFrame;
     this.launching = null; // Promise<Browser>, dùng chung để không bao giờ mở 2 Chromium
     this.sessions = new Map(); // dotId -> phiên riêng của Dot
   }
@@ -71,7 +143,7 @@ class DotBrowserManager {
   ensureSession(dotId, dotName) {
     let s = this.sessions.get(dotId);
     if (s) return s;
-    s = { dotId, dotName: dotName || dotId, url: 'about:blank', mode: playwright ? 'chromium' : 'preview', page: null, context: null, queue: Promise.resolve() };
+    s = { dotId, dotName: dotName || dotId, url: 'about:blank', mode: playwright ? 'chromium' : 'preview', page: null, context: null, queue: Promise.resolve(), epoch: 0, human: false, waiters: [], hosts: new Set() };
     this.sessions.set(dotId, s);
     this.preview(s, {
       title: 'Trình duyệt riêng của Dot đã sẵn sàng',
@@ -113,11 +185,111 @@ class DotBrowserManager {
   async ensurePage(s) {
     const browser = await this.launch();
     if (!s.context) {
-      s.context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-      s.context.on('page', (p) => { s.page = p; }); // link mở tab mới: đi theo tab đó
+      s.context = await browser.newContext({ viewport: VIEWPORT, acceptDownloads: false, serviceWorkers: 'block' });
+      s.context.on('page', (p) => { s.page = p; this.stream(s, p); }); // link mở tab mới: đi theo tab đó
+      // Trang web không được với vào mạng nội bộ. Chỉ host người dùng tự mở hoặc đã duyệt mới qua.
+      await s.context.route((u) => isWeb(u.href) && isPrivate(u.href), (r) => (s.hosts.has(new URL(r.request().url()).host) ? r.continue() : r.abort()));
     }
     if (!s.page || s.page.isClosed()) s.page = s.context.pages().pop() || await s.context.newPage();
     return s.page;
+  }
+
+  // Khung hình trực tiếp cho người xem. Lỗi ở đây chỉ làm mất hình trực tiếp, không ảnh hưởng thao tác.
+  async stream(s, page) {
+    try {
+      const cdp = await s.context.newCDPSession(page);
+      cdp.on('Page.screencastFrame', (f) => {
+        cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
+        if (s.page !== page) return;
+        Object.assign(s, { lastImage: Buffer.from(f.data, 'base64'), mime: 'image/jpeg', updatedAt: new Date().toISOString() });
+        this.onFrame(s.dotId, s.updatedAt);
+      });
+      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: VIEWPORT.width, maxHeight: VIEWPORT.height });
+    } catch (_) {}
+  }
+
+  // ---------- Người dùng luôn được ưu tiên hơn agent ----------
+  touch(s) { s.epoch++; s.obs = null; }
+  humanDriving(dotId) { return Boolean(this.sessions.get(dotId)?.human); }
+  invite(dotId) { const s = this.sessions.get(dotId); if (s) { s.human = true; this.touch(s); } }
+  takeover(dotId, dotName) { const s = this.ensureSession(dotId, dotName); s.human = true; this.touch(s); return this.getMeta(dotId); }
+  release(dotId, dotName) {
+    const s = this.ensureSession(dotId, dotName);
+    s.human = false;
+    this.touch(s);
+    for (const w of s.waiters.splice(0)) w();
+    return this.getMeta(dotId);
+  }
+  released(dotId) {
+    const s = this.sessions.get(dotId);
+    return s?.human ? new Promise((r) => s.waiters.push(r)) : Promise.resolve();
+  }
+  // Chạm vào màn hình = giành quyền, không cần bấm nút trước.
+  async human(dotId, dotName, b) {
+    this.takeover(dotId, dotName);
+    if (!playwright) throw browserError(new Error('Chưa cài trình duyệt thật. Chạy: npm run install:browser'));
+    return this.run(dotId, dotName, async (page) => {
+      if (b.kind === 'tap') {
+        const [x, y] = [Number(b.x), Number(b.y)];
+        if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) throw new Error('Toạ độ không hợp lệ.');
+        await page.mouse.click(x * VIEWPORT.width, y * VIEWPORT.height);
+      } else if (b.kind === 'text') await page.keyboard.type(String(b.text ?? ''));
+      else if (b.kind === 'key' && [...KEYS, 'Backspace'].includes(b.key)) await page.keyboard.press(b.key);
+      else if (b.kind === 'scroll') await page.mouse.wheel(0, b.dir === 'up' ? -500 : 500);
+      else throw new Error('Thao tác không hợp lệ.');
+      await page.waitForTimeout(250);
+    });
+  }
+
+  // ---------- Vòng nhìn / làm của agent ----------
+  assertAgentPage(s, page) {
+    if (s.human) throw new Error('người dùng đang điều khiển');
+    if (isSelf(page.url(), this.port)) throw new Error('agent không được điều khiển chính OpenDuet');
+  }
+
+  async observe(dotId, dotName) {
+    let obs;
+    await this.run(dotId, dotName, async (page, s) => {
+      this.assertAgentPage(s, page);
+      s.obs?.list.dispose().catch(() => {});
+      const list = await page.evaluateHandle(collect);
+      const items = await list.evaluate(describeAll);
+      const text = await page.evaluate(() => (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 8000));
+      obs = { epoch: s.epoch, url: page.url(), title: await page.title(), items, text };
+      s.obs = { list, obs };
+    });
+    return obs;
+  }
+
+  // Trang vẫn chạy trong lúc model nghĩ hoặc chờ duyệt. Chỉ làm khi trang, phần tử và nội dung form còn đúng như lúc nhìn.
+  perform(dotId, dotName, act, obs) {
+    return this.run(dotId, dotName, async (page, s) => {
+      this.assertAgentPage(s, page);
+      if (s.epoch !== obs.epoch || s.obs?.obs !== obs || page.url() !== obs.url) throw new Error('trang đã đổi từ lúc nhìn, cần nhìn lại');
+      let el;
+      if (Number.isInteger(act.ref) && obs.items[act.ref]) {
+        el = (await s.obs.list.getProperty(String(act.ref))).asElement();
+        const now = await el.evaluate((e) => e.isConnected).then((ok) => ok && el.evaluate(describe));
+        if (JSON.stringify(now) !== JSON.stringify(obs.items[act.ref])) throw new Error('phần tử hoặc nội dung form đã đổi từ lúc nhìn, cần nhìn lại');
+      }
+      const before = new Set(s.hosts);
+      if (act.cmd === 'open' || (act.cmd === 'click' && isWeb(obs.items[act.ref]?.href || ''))) {
+        const url = act.cmd === 'open' ? normalizeUrl(act.url) : obs.items[act.ref].href;
+        if (isPrivate(url)) s.hosts.add(new URL(url).host); // tới được đây nghĩa là người dùng đã duyệt
+      }
+      if (act.cmd === 'open') await page.goto(normalizeUrl(act.url), { waitUntil: 'domcontentloaded', timeout: 25000 });
+      else if (act.cmd === 'click') await el.click({ timeout: 10000 });
+      else if (act.cmd === 'type') await el.fill(String(act.text ?? ''), { timeout: 10000 });
+      else if (act.cmd === 'select') await el.selectOption({ label: String(act.text ?? '') }, { timeout: 10000 });
+      else if (act.cmd === 'press') await el.press(act.key, { timeout: 10000 });
+      else if (act.cmd === 'scroll') await page.mouse.wheel(0, act.dir === 'up' ? -600 : 600);
+      else if (act.cmd === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.waitForTimeout(400);
+      await s.page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+      // Redirect không đi qua route(): kiểm tra nơi thật sự tới.
+      const end = s.page.url();
+      if (isWeb(end) && isPrivate(end) && !s.hosts.has(new URL(end).host)) { s.hosts = before; await s.page.goto('about:blank'); throw new Error('trang chuyển hướng vào mạng nội bộ, đã chặn'); }
+    });
   }
 
   async capture(s) {
@@ -135,6 +307,7 @@ class DotBrowserManager {
       dotId,
       hasPlaywright: this.hasPlaywright(),
       mode: s.mode,
+      human: s.human,
       url: s.url,
       title: s.title,
       status: s.status,
@@ -178,6 +351,9 @@ class DotBrowserManager {
   async navigate(dotId, dotName, rawUrl) {
     const url = normalizeUrl(rawUrl);
     if (!playwright) return this.simulate(dotId, dotName, 'Đã ghi nhận URL (chế độ Preview)', url);
+    const s = this.ensureSession(dotId, dotName); // chỉ người dùng (chat, UI, lịch của họ) gọi hàm này
+    s.hosts.add(new URL(url).host);
+    this.touch(s);
     return this.run(dotId, dotName, (page) => page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 }));
   }
 
@@ -214,4 +390,4 @@ class DotBrowserManager {
   }
 }
 
-module.exports = { DotBrowserManager };
+module.exports = { DotBrowserManager, classify, isPrivate, isSecret };

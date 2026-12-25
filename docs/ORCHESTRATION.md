@@ -2,20 +2,34 @@
 
 Nhãn: CONFIRMED = đã chạy/đọc source để kiểm. PROPOSED = chờ chủ hệ thống. UNKNOWN / BLOCKED = chưa có bằng chứng.
 
-## 1. Danh tính hệ tham chiếu
-| Tên trong yêu cầu | Thực tế | Trạng thái |
-|---|---|---|
-| OpenDuet Dots | Repo của chính bạn (`simple8x/openduet-dots`). Sản phẩm công khai gần tên: OpenAI **Dots**; CopilotKit **OpenDuet** (đã gộp vào OpenBot) và **OpenDots** (bản mẫu) | CONFIRMED |
-| Duet | Hiểu là **Claude Duet** của Anthropic (research preview, 21/10/2026). Decagon cũng có sản phẩm tên Duet | Cách hiểu: PROPOSED |
-| Skydive | OpenAI, 14/12/2026: giao diện computer-use trong ChatGPT trên macOS | CONFIRMED |
+## 1. Triết lý lấy từ Dots, Claude Duet, Skydive
+Chỉ dùng tài liệu công khai và báo chí. Không biết và không đoán cách chúng cài đặt bên trong.
 
-Nguyên lý rút từ tài liệu công khai và báo chí (không suy đoán nội bộ):
-| Nguyên lý | Nguồn | Áp dụng ở đây |
+| Triết lý | Nguồn công khai | Trong bản này |
 |---|---|---|
-| Luật cho phép / hỏi / chặn, người xem và lái được việc nền | OpenAI Dots | Duyệt graph theo digest, node `gate`, thẻ graph |
-| Phê duyệt và ranh giới credential nằm **ngoài** model | Claude Duet (theo báo chí) | `authorize()` là code thuần, agent không gọi được |
-| Người luôn giành lại quyền ngay, có kiểm tra trước hành động nhạy cảm | Skydive | Nút Dừng, chặn Merge khi nhánh đã đổi |
-| Phối hợp nhiều dot | OpenAI mới nêu là định hướng, không công bố cơ chế | Tự thiết kế, không gán cho OpenAI |
+| Nhắn như nhắn cho người, một luồng, không chọn chế độ | Duet (claude.com/duet) | Bỏ ô chọn chế độ. `dot.js` DotMind tự chọn trả lời, mở việc, lái việc hay hỏi lại. Lệnh `/` vẫn dùng được |
+| Tab Việc; nhắn khi xong hoặc cần quyết; chỉ người dùng đóng việc | Duet (9to5mac dẫn trang hỗ trợ) | Tab **Việc**: Cần bạn / Đang chạy / Chờ bạn đóng |
+| Cho phép / hỏi / chặn, có phần không hạ được | Dots Custom Rules | `gate.js`: `base` và `floor` cho từng loại hành động, luật riêng mỗi Dot |
+| Kiểm tra hành động nằm ngoài model | Duet, Dots Auto-review | Loại hành động do code suy từ trang. Auto-review là lượt agent riêng, không thấy nội dung trang, chỉ siết được |
+| Hiện đúng hành động, nơi đến, toàn bộ nội dung rồi mới hỏi | Duet | Thẻ duyệt kèm giá trị form, gắn digest, dùng một lần. Form đổi sau khi duyệt thì không bấm |
+| Mật khẩu người tự nhập, model không thấy | Dots, Duet | Mức `takeover`: Dot dừng và ngừng nhìn, người gõ, giá trị bị ẩn |
+| Trình duyệt chỉ nhận lệnh cố định, không đọc cookie | Duet | `open click type select press scroll back`, không có lệnh chạy script |
+| Bị chặn thì báo phần còn dở, không đi vòng | Dots | Lý do chặn được trả lại cho Dot đúng một lần để nói với người dùng |
+| Chủ động nhưng chỉ đọc | Dots | Lịch `checkin`: im lặng nếu không cần, chỉ đề xuất, bấm mới chạy |
+| Xem được cả việc chạy nền và lái giữa chừng | Dots Activity View, Duet | Tab **Hoạt động** đọc từ sổ bền; nút **Lái** |
+| Nhìn liên tục, người luôn được ưu tiên | Skydive | Hình trực tiếp cho người xem; chạm vào hình là giành quyền; tin nhắn mới huỷ lượt nghĩ cũ |
+
+**Khác Skydive một cách có chủ ý:** model ở đây nhận danh sách phần tử của trang mỗi lượt, không nhận video. CLI và API đang nối không nhận luồng video. Bù lại, ngay trước khi thao tác, code nhìn lại phần tử và form; đổi thì bỏ thao tác. Tốc độ thời gian thực: không có.
+
+### Mức mặc định, PROPOSED, chờ chủ hệ thống chốt
+Xem `KINDS` trong `gate.js`. Đáng xem nhất: mở việc sửa repo là `allow` (vì còn bước duyệt kế hoạch và merge); bấm nút là `review`; gửi/trả tiền/xoá là `ask`; mật khẩu là `takeover`. Vòng lặp trình duyệt chưa có trần số bước: chỉ dừng khi xong, kẹt, hết ngân sách token hoặc bạn bấm Dừng. Cần số liệu số bước thật của vài việc điển hình để chốt trần.
+
+### Giới hạn của phần này
+- Danh sách chữ rủi ro (gửi, xoá, mua…) không thể đủ. Nút lạ dựa vào Auto-review, mà Auto-review là LLM nên có thể sai. Nhãn nút do trang đặt nên trang có thể nói dối.
+- Tên miền công khai trỏ DNS về mạng nội bộ không bị nhận ra. Redirect vào mạng nội bộ bị phát hiện sau khi request đầu đã đi. WebSocket không bị lọc.
+- Chỉ nhìn khung chính của trang, không nhìn iframe.
+- Trình duyệt và agent chạy cùng máy với server, chưa có máy ảo riêng như Duet/Dots.
+- Agent CLI có công cụ riêng (Claude Code, Codex…) không đi qua Gate cho từng lệnh bên trong nó; ranh giới của chúng là quyền chỉ đọc/ghi của CLI, worktree và sandbox.
 
 ## 2. Audit AIOS (chỉ đọc, không sửa file nào)
 Bản xem: `main` e0eabdd và nhánh mới nhất `handoff/aios-cbc1659`.
@@ -33,7 +47,7 @@ Test chạy lại tại chỗ: main 1236 passed / 24 skipped; cbc1659 2131 passe
 
 Thứ tự đề xuất: G5 (bạn quyết) → G2 → G4 → G6 (tài liệu) → G3. Không cần rewrite.
 
-## 3. Dots v5
+## 3. Graph (v5)
 Trước v5: planner → danh sách phẳng tối đa 5 task → chạy tuần tự trong một worktree; "xong" dựa vào một lệnh test; không có lịch sử bền.
 
 | Lớp | File | Trách nhiệm |
@@ -60,7 +74,7 @@ Bất biến, mỗi mục có test trong `test/graph.test.js`:
 - Tác dụng phụ ra mạng của agent không được theo dõi. Node bị ngắt có thể lặp lại phần đó. Không nhận là exactly-once.
 - Merge vào nhánh gốc đã đi tiếp: bản ghép cuối đó chưa được kiểm tra lại.
 - Một server, một tiến trình.
-- Computer-use chưa nối vào graph: chưa có ranh giới bảo mật cho nó.
+- Máy tính là một loại việc riêng, chưa dùng được như một node trong graph.
 - Chưa chạy với model thật trong đợt này: chất lượng graph do LLM lập là UNKNOWN.
 
 ## 5. Dots → AIOS (PROPOSED, chưa viết)

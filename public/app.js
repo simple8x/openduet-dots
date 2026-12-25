@@ -5,6 +5,8 @@ const store = {
   messages: [],
   runs: [],
   routines: [],
+  approvals: [],
+  kinds: {},
   agents: [],
   connections: [],
   providers: [],
@@ -21,7 +23,7 @@ const el = (id) => document.getElementById(id);
 const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const md = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*]+)\*/g, '<em>$1</em>');
 const fmtTime = (iso) => { try { return new Date(iso).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }); } catch { return ''; } };
-const runStatusText = (s) => ({ pending_start: 'Chờ bắt đầu', planning: 'Đang lập kế hoạch', pending_plan_approval: 'Chờ duyệt Plan', await_gate: 'Chờ bạn quyết định', running: 'Đang điều phối', await_merge: 'Chờ Merge', merged: 'Đã Merge', done: 'Hoàn tất', failed: 'Lỗi', stopped: 'Đã dừng', rejected: 'Đã huỷ' })[s] || s;
+const runStatusText = (s) => ({ await_approval: 'Chờ bạn cho phép', await_takeover: 'Cần bạn tự làm', await_user: 'Chờ bạn trả lời', pending_start: 'Chờ bắt đầu', planning: 'Đang lập kế hoạch', pending_plan_approval: 'Chờ duyệt Plan', await_gate: 'Chờ bạn quyết định', running: 'Đang điều phối', await_merge: 'Chờ Merge', merged: 'Đã Merge', done: 'Hoàn tất', failed: 'Lỗi', stopped: 'Đã dừng', rejected: 'Đã huỷ' })[s] || s;
 const stepIcon = (s) => ({ waiting: '⏸', running: '⏳', done: '✅', failed: '❌', stopped: '⏹', reverted: '↩' })[s] || '•';
 
 async function api(url, opts = {}) {
@@ -60,9 +62,10 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
       p.classList.toggle('hidden', p.id !== `tab-${store.activeTab}`);
     });
     if (store.activeTab === 'browser') loadBrowserTab();
-    if (store.activeTab === 'routines') renderRoutines();
+    renderAll();
   });
 });
+const showTab = (name) => document.querySelector(`.tab-btn[data-tab="${name}"]`).click();
 
 const ROLES = ['planner', 'coder', 'reviewer'];
 const modelCache = new Map(); // connectionId -> Promise<string[]>
@@ -162,11 +165,8 @@ el('conn-form').addEventListener('submit', async (e) => {
 function renderDots() {
   const box = el('dot-list');
   box.innerHTML = '';
-  const waits = ['pending_start', 'pending_plan_approval', 'await_gate', 'await_merge'];
   for (const d of store.dots) {
-    const cnt = d.id === 'everything'
-      ? store.runs.filter((r) => waits.includes(r.status)).length
-      : store.runs.filter((r) => r.channelId === d.id && waits.includes(r.status)).length;
+    const cnt = needCount(d.id);
     const btn = document.createElement('button');
     btn.className = 'channel-item' + (d.id === store.activeDotId ? ' active' : '');
     btn.innerHTML = `
@@ -191,25 +191,64 @@ function renderDots() {
   }
 }
 
-function renderPendingBar() {
-  const waits = ['pending_start', 'pending_plan_approval', 'await_gate', 'await_merge'];
-  const list = store.activeDotId === 'everything'
-    ? store.runs.filter((r) => waits.includes(r.status))
-    : store.runs.filter((r) => r.channelId === store.activeDotId && waits.includes(r.status));
-  el('pending-bar').classList.toggle('hidden', !list.length);
-  if (!list.length) return;
-  el('pending-count').textContent = list.length;
-  el('pending-pills').innerHTML = '';
-  for (const r of list) {
-    const p = document.createElement('button');
-    p.className = 'pending-pill';
-    p.textContent = `⏳ ${r.title} (${runStatusText(r.status)})`;
-    p.addEventListener('click', () => {
-      if (store.activeDotId === 'everything' && r.channelId !== 'everything') { store.activeDotId = r.channelId; renderAll(); }
-      document.querySelector(`[data-run-id="${r.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-    el('pending-pills').appendChild(p);
-  }
+const WAITS = ['pending_start', 'pending_plan_approval', 'await_gate', 'await_merge', 'await_user', 'await_takeover'];
+const RUNS_ON = ['planning', 'running', 'await_approval'];
+const inDot = (dotId) => store.activeDotId === 'everything' || dotId === store.activeDotId;
+// Cần bạn / Đang chạy / Chờ bạn đóng. Chỉ người dùng chuyển được việc vào "đã đóng".
+function groupRuns(runs) {
+  const open = runs.filter((r) => !r.acked && r.status !== 'rejected');
+  return { need: open.filter((r) => WAITS.includes(r.status)), on: open.filter((r) => RUNS_ON.includes(r.status)), review: open.filter((r) => !WAITS.includes(r.status) && !RUNS_ON.includes(r.status)) };
+}
+const needCount = (dotId) => {
+  const mine = (id) => dotId === 'everything' || id === dotId;
+  return store.approvals.filter((a) => mine(a.dotId)).length + groupRuns(store.runs.filter((r) => mine(r.channelId))).need.length;
+};
+
+function buildApproval(a) {
+  const d = document.createElement('div');
+  d.className = 'approval';
+  const detail = Array.isArray(a.action.detail) ? a.action.detail.join('\n') : a.action.detail;
+  d.innerHTML = `<div class="approval-title">${esc(a.title)}</div><div class="run-meta">${esc(a.action.label || a.action.kind)} → ${esc(a.action.target)}</div>${detail ? `<pre>${esc(detail)}</pre>` : ''}${a.why && a.why !== a.action.label ? `<div class="run-meta">${esc(a.why)}</div>` : ''}<div class="run-actions"></div>`;
+  const send = (label, cls, decision) => {
+    const b = document.createElement('button'); b.className = `btn small ${cls}`; b.textContent = label;
+    b.addEventListener('click', async () => { b.disabled = true; try { await api(`/api/dots/${a.dotId}/approvals/${a.id}`, { method: 'POST', body: JSON.stringify({ decision, digest: a.digest }) }); } catch (e) { alert(e.message); b.disabled = false; } });
+    d.lastElementChild.appendChild(b);
+  };
+  send('Cho phép', 'btn-approve', 'approve'); send('Từ chối', 'btn-ghost', 'deny');
+  return d;
+}
+
+function renderTasks() {
+  const box = el('tasks');
+  const top = box.scrollTop;
+  box.innerHTML = '';
+  const g = groupRuns(store.runs.filter((r) => inDot(r.channelId)).reverse());
+  const section = (title, items, empty) => {
+    if (!items.length && !empty) return;
+    const h = document.createElement('h3'); h.className = 'group-title'; h.textContent = `${title}${items.length ? ` (${items.length})` : ''}`; box.appendChild(h);
+    if (!items.length) { const p = document.createElement('p'); p.className = 'muted small'; p.textContent = empty; box.appendChild(p); }
+    for (const x of items) box.appendChild(x);
+  };
+  section('Cần bạn', [...store.approvals.filter((a) => inDot(a.dotId)).map(buildApproval), ...g.need.map(buildRunCard)], 'Không có gì cần bạn.');
+  section('Đang chạy', g.on.map(buildRunCard));
+  section('Xong, chờ bạn đóng', g.review.map(buildRunCard));
+  box.scrollTop = top;
+}
+
+async function renderActivity() {
+  const id = store.activeDotId;
+  const LABEL = { decided: 'Cổng', asked: 'Hỏi bạn', approved: 'Bạn cho phép', denied: 'Bạn từ chối', executed: 'Đã làm', failed: 'Lỗi', checkin: 'Tự xem', rules: 'Đổi luật' };
+  const LEVEL = { allow: 'cho phép', ask: 'hỏi bạn', takeover: 'bạn tự làm', block: 'CHẶN' };
+  try {
+    const { events } = await api(`/api/dots/${id}/activity`);
+    if (id !== store.activeDotId) return;
+    el('activity').innerHTML = events.map((e) => {
+      const d = e.data;
+      const what = d.action?.summary || d.summary || d.routine || (d.rules ? `${d.rules.length} luật` : '');
+      const more = [d.level && `${LEVEL[d.level] || d.level}${d.reviewed ? ' (Auto-review)' : ''}`, d.why, d.result, e.type === 'checkin' && (d.spoke ? 'đã nhắn bạn' : `im lặng: ${d.note || 'không có gì'}`)].filter(Boolean).join(' · ');
+      return `<div class="act-row"><time>${esc(fmtTime(e.ts))}</time><div><b>${esc(LABEL[e.type] || e.type)}</b> ${esc(what)}<div class="muted small">${esc(more)}</div></div></div>`;
+    }).join('') || '<p class="muted small">Dot này chưa làm gì. Mọi quyết định của cổng, kể cả lúc chạy nền, sẽ hiện ở đây.</p>';
+  } catch (err) { el('activity').textContent = err.message; }
 }
 
 async function openLog(title, url, ref = null) {
@@ -271,9 +310,16 @@ function buildRunCard(run) {
     actions.appendChild(b);
   };
   if (run.status === 'pending_start') { addAct('🚀 Bắt đầu lập kế hoạch', 'btn-approve', 'start_plan'); addAct('Huỷ', 'btn-danger', 'reject'); }
-  else if (run.status === 'pending_plan_approval') { addAct('✓ Duyệt kế hoạch & Tự chạy', 'btn-approve', 'approve_plan', '', { digest: run.graph?.digest }); addAct('Huỷ', 'btn-danger', 'reject'); }
-  else if (run.status === 'planning' || run.status === 'running') { addAct('⏹ Dừng', 'btn-danger', 'stop'); }
-  else if (run.status === 'await_gate') {
+  else if (run.status === 'pending_plan_approval') { addAct('✓ Duyệt kế hoạch & Tự chạy', 'btn-approve', 'approve_plan', '', { digest: run.graph?.digest }); addAct('Đổi kế hoạch', 'btn-ghost', 'steer', 'Kế hoạch cần đổi gì?'); addAct('Huỷ', 'btn-danger', 'reject'); }
+  else if (['planning', 'running', 'await_approval', 'await_takeover', 'await_user'].includes(run.status)) {
+    addAct(run.status === 'await_user' ? 'Trả lời' : 'Lái', 'btn-primary', 'steer', run.status === 'await_user' ? 'Trả lời Dot:' : 'Cần đổi hướng hay thêm ràng buộc gì?');
+    addAct('⏹ Dừng', 'btn-danger', 'stop');
+  }
+  if (run.kind === 'computer' && !run.finishedAt) {
+    const b = document.createElement('button'); b.className = 'btn small btn-ghost'; b.textContent = 'Xem máy tính';
+    b.addEventListener('click', () => { store.activeDotId = run.channelId; showTab('browser'); }); actions.appendChild(b);
+  }
+  if (run.status === 'await_gate') {
     for (const n of (run.graph?.nodes || []).filter((x) => x.status === 'await_gate')) {
       addAct(`✓ ${n.title}`, 'btn-approve', 'gate', `${n.prompt || n.title}\n\nGhi chú cho các node sau (có thể để trống):`, { nodeId: n.id, decision: 'approve' });
       addAct(`✗ ${n.title}`, 'btn-danger', 'gate', 'Lý do từ chối:', { nodeId: n.id, decision: 'reject' });
@@ -288,6 +334,7 @@ function buildRunCard(run) {
     const link = document.createElement('a'); link.className = 'btn btn-ghost small'; link.textContent = 'Mở PR'; link.href = run.prUrl; link.target = '_blank'; link.rel = 'noopener';
     actions.appendChild(link);
   }
+  if (['done', 'merged', 'failed', 'stopped'].includes(run.status) && !run.acked) addAct('Đóng việc', 'btn-ghost', 'ack');
   if (run.hasDiff || run.diffStat) {
     const b = document.createElement('button'); b.className = 'btn btn-ghost small'; b.textContent = 'Xem Diff';
     b.addEventListener('click', () => openLog(`Git Diff — ${run.branchName || run.title}`, `/api/runs/${run.id}/diff`));
@@ -296,10 +343,16 @@ function buildRunCard(run) {
   return card;
 }
 
-function renderMessages() {
+function renderTitle() {
   const dot = store.dots.find((d) => d.id === store.activeDotId);
   el('dot-title').textContent = dot ? dot.name : 'OpenDuet Dots';
   el('dot-subtitle').textContent = dot ? (dot.persona || dot.cwd || '') : '';
+  return dot;
+}
+
+// Luồng chat gọn: việc chỉ là một dòng dẫn sang tab Việc. Thứ cần bạn quyết nằm ngay cuối luồng.
+function renderMessages() {
+  const dot = renderTitle();
   const box = el('messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   const list = store.messages.filter((m) => m.channelId === store.activeDotId);
@@ -311,13 +364,20 @@ function renderMessages() {
     w.innerHTML = `<div class="bubble">${md(m.text)}</div>`;
     if (m.runId && !shown.has(m.runId)) {
       const r = store.runs.find((x) => x.id === m.runId);
-      if (r) { shown.add(r.id); w.appendChild(buildRunCard(r)); }
+      if (r) {
+        shown.add(r.id);
+        const chip = document.createElement('button'); chip.className = `task-chip status-${r.status}`;
+        chip.innerHTML = `<span>${esc(r.title)}</span><small>${esc(r.acked ? 'Đã đóng' : runStatusText(r.status))}${r.verdict ? ` · ${esc(r.verdict.status)}` : ''}</small>`;
+        chip.addEventListener('click', () => { store.focusRun = r.id; showTab('tasks'); document.querySelector(`#tasks [data-run-id="${r.id}"]`)?.scrollIntoView({ block: 'start' }); });
+        w.appendChild(chip);
+      }
     }
     const meta = document.createElement('div'); meta.className = 'msg-meta';
     meta.textContent = `${m.role === 'user' ? 'Bạn' : (dot ? dot.name : 'Dot')} · ${fmtTime(m.createdAt)}`;
     w.appendChild(meta);
     box.appendChild(w);
   }
+  for (const a of store.approvals.filter((x) => inDot(x.dotId))) box.appendChild(buildApproval(a));
   if (nearBottom || store.shownDotId !== store.activeDotId) box.scrollTop = box.scrollHeight;
   store.shownDotId = store.activeDotId;
 }
@@ -325,41 +385,37 @@ function renderMessages() {
 // Browser Tab
 async function loadBrowserTab() {
   try { applyBrowserMeta(await api(`/api/dots/${store.activeDotId}/browser`)); }
-  catch (e) { el('browser-title-text').textContent = e.message; }
+  catch (e) { el('drive-state').textContent = e.message; }
 }
 // Gửi thao tác rồi hiện kết quả; khi lỗi vẫn tải lại ảnh để thấy trang đang ở đâu.
 async function browserAction(action, body = {}) {
-  el('browser-title-text').textContent = 'Đang xử lý...';
+  el('drive-state').textContent = 'Đang xử lý...';
   try { applyBrowserMeta(await api(`/api/dots/${store.activeDotId}/browser/${action}`, { method: 'POST', body: JSON.stringify(body) })); }
   catch (err) { await loadBrowserTab(); alert(err.message); }
 }
 function applyBrowserMeta(meta) {
   if (meta.dotId !== store.activeDotId) return; // đã chuyển Dot trong lúc chờ
   if (document.activeElement !== el('browser-url-input')) el('browser-url-input').value = meta.url === 'about:blank' ? '' : meta.url;
-  el('browser-mode-badge').textContent = (meta.mode || 'preview').toUpperCase();
-  el('browser-title-text').textContent = meta.title || '';
+  const busy = store.runs.some((r) => r.channelId === meta.dotId && r.kind === 'computer' && !r.finishedAt);
+  el('drive-state').textContent = meta.human ? 'Bạn đang điều khiển. Dot không nhìn.' : busy ? 'Dot đang điều khiển. Chạm vào hình để giành quyền.' : meta.title || 'Chưa mở trang nào';
+  el('drive-btn').textContent = meta.human ? 'Trả lại cho Dot' : 'Giành quyền';
+  el('drive-btn').className = `btn small ${meta.human ? 'btn-approve' : 'btn-ghost'}`;
+  el('human-form').classList.toggle('hidden', !meta.human);
+  store.human = meta.human;
   el('browser-img').src = meta.imageUrl;
 }
+el('drive-btn').addEventListener('click', () => browserAction(store.human ? 'release' : 'takeover'));
+el('browser-img').addEventListener('click', (e) => {
+  const r = e.target.getBoundingClientRect();
+  browserAction('human', { kind: 'tap', x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+});
+el('human-form').addEventListener('submit', (e) => { e.preventDefault(); const text = el('human-text').value; el('human-text').value = ''; if (text) browserAction('human', { kind: 'text', text }); });
+el('human-form').addEventListener('click', (e) => { const { key, scroll } = e.target.dataset; if (key) browserAction('human', { kind: 'key', key }); else if (scroll) browserAction('human', { kind: 'scroll', dir: scroll }); });
 el('browser-nav-form').addEventListener('submit', (e) => {
   e.preventDefault();
   el('browser-url-input').blur();
   browserAction('navigate', { url: el('browser-url-input').value.trim() });
 });
-el('browser-refresh-btn').addEventListener('click', () => browserAction('refresh'));
-el('browser-click-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const selector = el('browser-click-sel').value.trim();
-  if (selector) browserAction('click', { selector });
-});
-el('browser-fill-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const selector = el('browser-fill-sel').value.trim();
-  const value = el('browser-fill-val').value;
-  if (!selector) return;
-  el('browser-fill-val').value = ''; // xoá khỏi DOM ngay
-  browserAction('fill', { selector, value });
-});
-
 // Routines Tab
 const routineCall = (path, method = 'POST') => api(`/api/routines/${path}`, { method }).catch((err) => alert(err.message));
 function renderRoutines() {
@@ -408,7 +464,16 @@ el('routine-form').addEventListener('submit', async (e) => {
   } catch (err) { alert(err.message); }
 });
 
-function renderAll() { renderDots(); renderPendingBar(); renderMessages(); if (store.activeTab === 'routines') renderRoutines(); }
+function renderAll() {
+  renderDots();
+  const n = needCount(store.activeDotId);
+  el('tasks-badge').textContent = n; el('tasks-badge').classList.toggle('hidden', !n);
+  if (store.activeTab === 'chat') renderMessages();
+  else renderTitle();
+  if (store.activeTab === 'tasks') renderTasks();
+  if (store.activeTab === 'activity') renderActivity();
+  if (store.activeTab === 'routines') renderRoutines();
+}
 // Gộp nhiều sự kiện SSE liên tiếp vào một lần vẽ.
 let renderQueued = false;
 function queueRender() {
@@ -423,6 +488,8 @@ async function loadConfigPanel() {
   el('ch-persona').value = d.persona || '';
   el('ch-cwd').value = d.cwd || '';
   el('ch-test').value = d.testCmd || '';
+  el('ch-rules').value = (d.rules || []).map((r) => `${r.level} | ${r.kind} | ${r.contains}`).join('\n');
+  el('kinds-help').innerHTML = Object.entries(store.kinds).map(([k, v]) => `<div><code>${esc(k)}</code> ${esc(v.label)}: <b>${esc(v.base)}</b>${v.floor !== 'allow' ? ' (không hạ được)' : ''}</div>`).join('');
   el('ch-setup').value = d.setupCmd || '';
   el('ch-rounds').value = d.researchRounds || '';
   el('ch-autonomy').value = d.autonomyMode || 'ask_plan';
@@ -445,7 +512,7 @@ el('save-config-btn').addEventListener('click', async () => {
   try {
     await api(`/api/dots/${store.activeDotId}`, {
       method: 'PATCH',
-      body: JSON.stringify({
+      body: JSON.stringify({ rules: el('ch-rules').value.split('\n').filter((l) => l.trim()).map((l) => { const [level, kind, ...c] = l.split('|').map((x) => x.trim()); return { level, kind, contains: c.join('|') }; }),
         persona: el('ch-persona').value.trim(),
         cwd: el('ch-cwd').value.trim(),
         testCmd: el('ch-test').value.trim(),
@@ -511,7 +578,7 @@ msgInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftK
 el('composer').addEventListener('submit', async (e) => {
   e.preventDefault(); const text = msgInput.value.trim(); if (!text) return;
   msgInput.value = ''; msgInput.style.height = 'auto';
-  try { await api(`/api/dots/${store.activeDotId}/messages`, { method: 'POST', body: JSON.stringify({ text, mode: el('msg-mode').value }) }); }
+  try { await api(`/api/dots/${store.activeDotId}/messages`, { method: 'POST', body: JSON.stringify({ text, mode: 'dot' }) }); }
   catch (err) { if (!msgInput.value) msgInput.value = text; alert(err.message); }
 });
 
@@ -526,6 +593,9 @@ function connectSSE() {
     const { runId, stepId, output } = JSON.parse(e.data);
     if (store.activeLog && store.activeLog.runId === runId && store.activeLog.stepId === stepId) { const pre = el('log-output'); pre.textContent = output; pre.scrollTop = pre.scrollHeight; }
   });
+  es.addEventListener('approval', (e) => { const a = JSON.parse(e.data); store.approvals = store.approvals.filter((x) => x.id !== a.id); if (a.status === 'pending') { store.approvals.push(a); maybeNotify('Cần bạn cho phép', a.title); } queueRender(); });
+  es.addEventListener('activity', (e) => { if (store.activeTab === 'activity' && JSON.parse(e.data).dotId === store.activeDotId) queueRender(); });
+  es.addEventListener('browser_frame', (e) => { const { dotId, at } = JSON.parse(e.data); if (store.activeTab === 'browser' && dotId === store.activeDotId) el('browser-img').src = `/api/dots/${dotId}/browser/screenshot?t=${Date.parse(at)}`; });
   es.addEventListener('usage', (e) => { store.usage = JSON.parse(e.data); renderUsage(); });
   es.addEventListener('connections', (e) => setConnections(JSON.parse(e.data)));
   es.addEventListener('browser_updated', (e) => { const meta = JSON.parse(e.data); if (meta.dotId === store.activeDotId && store.activeTab === 'browser') applyBrowserMeta(meta); });
@@ -540,7 +610,7 @@ function connectSSE() {
 // Gọi lại mỗi khi SSE nối (lại) để không sót sự kiện xảy ra lúc mất kết nối.
 async function loadState() {
   const d = await api('/api/state');
-  Object.assign(store, { dots: d.dots, messages: d.messages, runs: d.runs, routines: d.routines || [], agents: d.agents, connections: d.connections, providers: d.providers, usage: d.usage, sandbox: d.sandbox, hasPlaywright: d.hasPlaywright, urls: d.urls, pin: d.pin || null });
+  Object.assign(store, { dots: d.dots, messages: d.messages, runs: d.runs, routines: d.routines || [], approvals: d.approvals || [], kinds: d.kinds || {}, agents: d.agents, connections: d.connections, providers: d.providers, usage: d.usage, sandbox: d.sandbox, hasPlaywright: d.hasPlaywright, urls: d.urls, pin: d.pin || null });
   if (!store.dots.some((x) => x.id === store.activeDotId)) store.activeDotId = 'everything';
   if (!el('conn-provider').options.length) {
     el('conn-provider').innerHTML = store.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
