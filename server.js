@@ -14,6 +14,7 @@ const {
   mergeRun,
   cleanupWorktree,
   clampRetries,
+  positiveIntEnv,
   uid,
   nowIso,
 } = require('./orchestrator');
@@ -62,8 +63,10 @@ const config = loadConfig();
 const TRUST_LOCAL = process.env.OPENDUET_TRUST_LOCAL === '1';
 const TRUST_PROXY = process.env.OPENDUET_TRUST_PROXY === '1';
 // Chống dò PIN: chỉ bật khi đặt cả hai giá trị (chủ hệ thống tự quyết định).
-const LOGIN_MAX_FAILS = Number(process.env.OPENDUET_LOGIN_MAX_FAILS) || 0;
-const LOGIN_LOCK_SEC = Number(process.env.OPENDUET_LOGIN_LOCK_SEC) || 0;
+// Bỏ trống hoặc 0 = tắt; giá trị sai thì không khởi động thay vì lặng lẽ tắt bảo vệ.
+const loginEnv = (name) => (String(process.env[name] || '').trim() === '0' ? 0 : positiveIntEnv(name, 0));
+const LOGIN_MAX_FAILS = loginEnv('OPENDUET_LOGIN_MAX_FAILS');
+const LOGIN_LOCK_SEC = loginEnv('OPENDUET_LOGIN_LOCK_SEC');
 const LOGIN_LIMIT_ON = LOGIN_MAX_FAILS > 0 && LOGIN_LOCK_SEC > 0;
 const SESSION_SEC = 2592000;
 const loginFails = new Map(); // ip -> { count, until }
@@ -396,7 +399,7 @@ const publicBrowserMeta = (meta) => {
 function updateRun(run) {
   if (!state.runs.includes(run)) return; // kênh đã bị xoá
   saveState();
-  broadcast('run', publicRun(run));
+  if (sseClients.size) broadcast('run', publicRun(run));
 }
 
 function addMessage(dotId, role, text, extra = {}) {
@@ -441,7 +444,7 @@ const orchestrator = new Orchestrator({
   appendMemory: appendMemoryNote,
   onRunUpdate: updateRun,
   onStepOutput: (runId, stepId, output) => {
-    broadcast('step_output', { runId, stepId, output: scrubSecrets(output) });
+    if (sseClients.size) broadcast('step_output', { runId, stepId, output: scrubSecrets(output) });
   },
   onNotify: (run, text) => {
     if (!state.runs.includes(run)) return;
@@ -1068,7 +1071,7 @@ server.listen(PORT, HOST, () => {
   console.log(`  Playwright   : ${browserManager.hasPlaywright() ? 'SAN SANG (Chromium)' : 'Che do Preview (chay npm run install:browser)'}`);
   console.log(`  Sandbox      : ${sandbox.active ? 'BAT (bubblewrap)' : `TAT - ${sandbox.reason}. Code do agent viet doc duoc API key va PIN!`}`);
   if (TRUST_LOCAL) console.log('  [!] OPENDUET_TRUST_LOCAL=1: moi tien trinh tren may nay, ke ca code agent chay, deu dieu khien duoc server');
-  if (!LOGIN_LIMIT_ON && !['127.0.0.1', 'localhost', '::1'].includes(HOST)) {
+  if (!LOGIN_LIMIT_ON && (LOGIN_MAX_FAILS || LOGIN_LOCK_SEC || !['127.0.0.1', 'localhost', '::1'].includes(HOST))) {
     console.log('  [!] CHUA BAT chong do PIN: dat OPENDUET_LOGIN_MAX_FAILS va OPENDUET_LOGIN_LOCK_SEC');
   }
   console.log('-------------------------------------------------');

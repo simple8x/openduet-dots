@@ -9,6 +9,7 @@ const http = require('http');
 const https = require('https');
 const { execFileSync } = require('child_process');
 const { StringDecoder } = require('string_decoder');
+const { isUtf8 } = require('buffer'); // có từ Node 18.14
 const { wrap, childEnv, isProtected } = require('./sandbox');
 
 const PROVIDERS = {
@@ -327,6 +328,26 @@ class FileTools {
     } catch { return null; }
   }
 
+  // Mã thoát của `git check-ignore`: 0 = bị ignore, 1 = không, khác = git không trả lời được.
+  // "./" để tên file bắt đầu bằng ":" không bị hiểu thành pathspec đặc biệt.
+  checkIgnore(dir, rel) {
+    try {
+      const [cmd, argv] = wrap('git', ['-C', dir, 'check-ignore', '-q', '--', `./${rel}`], this.root);
+      execFileSync(cmd, argv, { cwd: this.root, env: childEnv(), stdio: 'ignore' });
+      return 0;
+    } catch (err) { return err.status ?? -1; }
+  }
+
+  // real: đường dẫn thật (đã giải symlink). Git của repo ngoài không trả lời cho file trong submodule: hỏi lại từ
+  // thư mục gần nhất đang có. Vẫn không trả lời được thì coi như bị ignore (thà từ chối nhầm còn hơn để lộ).
+  isIgnored(real) {
+    const code = this.checkIgnore(this.root, path.relative(this.root, real));
+    if (code === 0 || code === 1) return code === 0;
+    let dir = path.dirname(real);
+    while (dir !== this.root && !fs.existsSync(dir)) dir = path.dirname(dir);
+    return this.checkIgnore(dir, path.relative(dir, real)) !== 1;
+  }
+
   resolve(input) {
     const raw = String(input || '');
     const deny = (why) => { throw new Error(`Không được phép truy cập "${raw.slice(0, 200)}${raw.length > 200 ? '…' : ''}": ${why}`); };
@@ -346,7 +367,12 @@ class FileTools {
     let real = '';
     try { real = fs.realpathSync(probe); } catch { deny('symlink hỏng'); }
     this.checkReal(real, deny);
-    if (this.isGit && this.git(['check-ignore', '-q', '--', rel]) !== null) deny('file bị .gitignore loại trừ');
+    if (this.isGit) {
+      // Xét cả tên được gọi lẫn đường dẫn thật: symlink trong repo không được mở đường tới file bị ignore (v4.8.2).
+      const code = this.checkIgnore(this.root, rel);
+      const target = real + abs.slice(probe.length);
+      if (code === 0 || ((code !== 1 || target !== abs) && this.isIgnored(target))) deny('file bị .gitignore loại trừ');
+    }
     return abs;
   }
 
@@ -362,21 +388,21 @@ class FileTools {
   // chính file đã mở; sai thì đóng fd, không đọc/ghi gì. Không dùng O_NOFOLLOW để symlink hợp lệ trong repo vẫn dùng được.
   // Không có /proc (macOS, Windows): giữ cách cũ (chỉ kiểm tra trước khi mở) — residual ghi trong CHANGES-v4.7.
   // O_NONBLOCK: nếu đường dẫn bị đổi sang FIFO thì open không treo server; sau đó chỉ nhận file thường (hoặc thư mục khi dir).
-  openChecked(abs, flags = fs.constants.O_RDONLY, { created = null, dir = false, shown = abs } = {}) {
+  openChecked(abs, flags = fs.constants.O_RDONLY, { dir = false, shown = abs } = {}) {
     const fd = fs.openSync(abs, flags | fs.constants.O_NONBLOCK, 0o666);
-    let real;
     try {
       const st = fs.fstatSync(fd);
       if (dir ? !st.isDirectory() : !st.isFile()) throw Object.assign(new Error(dir ? 'Không phải thư mục.' : 'Không phải file thường.'), { code: dir ? 'ENOTDIR' : 'EINVAL' });
       if (!HAS_PROC_FD) return fd;
-      real = fs.readlinkSync(`/proc/self/fd/${fd}`);
-      this.checkReal(real, (why) => { throw new Error(`Không được phép truy cập "${path.relative(this.root, shown).slice(0, 200)}": ${why} (đường dẫn đổi trong lúc mở)`); });
+      const real = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      const deny = (why) => { throw new Error(`Không được phép truy cập "${path.relative(this.root, shown).slice(0, 200)}": ${why} (đường dẫn đổi trong lúc mở)`); };
+      this.checkReal(real, deny);
+      // Chỉ tốn thêm một lần gọi git khi file mở được không nằm đúng đường dẫn đã kiểm tra (qua symlink hoặc vừa bị đổi).
+      if (!dir && this.isGit && real !== shown && this.isIgnored(real)) deny('file bị .gitignore loại trừ');
     } catch (err) {
-      // File vừa do chính lệnh này tạo (O_EXCL) ở chỗ sai: gỡ lại qua fd thư mục cha, chỉ khi entry vẫn đúng là file đó
-      // (so inode sau khi chuyển vào tên tạm). Không xoá theo đường dẫn: entry có thể vừa bị thay bằng file khác.
-      if (created) {
-        try { this.unlinkAtIfSame(created.dfd, created.name, fs.fstatSync(fd), false); } catch { /* không gỡ được: file rỗng, không có nội dung */ }
-      }
+      // v4.8.1: không dọn file vừa tạo (O_EXCL) khi kiểm tra thất bại. Lúc này không biết chắc file đang ở đâu:
+      // thư mục cha có thể vừa bị chuyển ra ngoài repo, nên mọi thao tác xoá đều có thể xoá một file ngoài repo.
+      // Đổi lại có thể còn một file RỖNG (chưa ghi gì) ở chỗ thư mục cha đang nằm (trong hoặc ngoài repo).
       fs.closeSync(fd);
       throw err;
     }
@@ -410,35 +436,45 @@ class FileTools {
   deleteChecked(abs) {
     if (!HAS_PROC_FD) return fs.unlinkSync(abs);
     const dfd = this.openParentDir(abs, false);
-    try { this.unlinkAtIfSame(dfd, path.basename(abs), null, true); } finally { fs.closeSync(dfd); }
+    try { this.unlinkAtIfSame(dfd, path.basename(abs)); } finally { fs.closeSync(dfd); }
   }
 
-  // Gỡ entry `name` trong thư mục dfd nếu nó đúng là file mong đợi (expect = stat, hoặc null = file đang thấy lúc kiểm tra).
-  // Chuyển entry vào tên tạm ở gốc repo qua fd gốc đã kiểm tra, so inode: khớp mới unlink, không khớp thì trả về chỗ cũ.
-  // needInside: thư mục cha phải còn trong repo (xoá theo yêu cầu); false khi dọn file do chính lệnh này vừa tạo nhầm chỗ.
-  unlinkAtIfSame(dfd, name, expect, needInside) {
+  // Gỡ entry `name` trong thư mục dfd nếu nó vẫn đúng là file đang thấy lúc kiểm tra và thư mục cha còn trong repo.
+  // Chuyển entry vào tên tạm ở gốc repo qua fd gốc đã kiểm tra, so lại: khớp mới unlink, không khớp thì trả về chỗ cũ.
+  // v4.8.2: kiểm tra thư mục cha cả trước lần nhìn đầu và sau khi chuyển (chặn ra/vào/ra với cùng một file ngoài repo),
+  // so thêm kiểu và mtime (inode của file vừa bị xoá có thể được cấp lại ngay cho entry mới).
+  // Chỉ dùng cho delete_file theo yêu cầu (v4.8.1 bỏ đường dọn file vừa tạo, vốn không kiểm tra thư mục cha).
+  unlinkAtIfSame(dfd, name) {
     const { O_RDONLY, O_DIRECTORY } = fs.constants;
     const shown = path.join(this.root, name);
-    const changed = () => new Error(`Không xoá "${name.slice(0, 200)}": đường dẫn đổi trong lúc xoá; không xoá gì.`);
+    const changed = (note = '') => new Error(`Không xoá "${name.slice(0, 200)}": đường dẫn đổi trong lúc xoá; không xoá gì.${note}`);
     const inside = (fd) => { try { this.checkReal(fs.readlinkSync(`/proc/self/fd/${fd}`), () => { throw changed(); }); return true; } catch { return false; } };
     const rootFd = this.openChecked(this.root, O_RDONLY | O_DIRECTORY, { dir: true, shown });
     try {
       const entry = `/proc/self/fd/${dfd}/${name}`;
-      const before = expect || fs.lstatSync(entry);
-      if (!expect && before.isDirectory()) throw Object.assign(new Error('Là thư mục, không phải file.'), { code: 'EISDIR' });
-      if (needInside && !inside(dfd)) throw changed();
-      const tmp = `/proc/self/fd/${rootFd}/.openduet-del-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      if (!inside(dfd)) throw changed();
+      const before = fs.lstatSync(entry);
+      if (before.isDirectory()) throw Object.assign(new Error('Là thư mục, không phải file.'), { code: 'EISDIR' });
+      if (!inside(dfd)) throw changed(); // thư mục cha phải còn trong repo (v4.8.1: luôn bắt buộc)
+      const tmpName = `.openduet-del-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      const tmp = `/proc/self/fd/${rootFd}/${tmpName}`;
       fs.renameSync(entry, tmp);
       const after = fs.lstatSync(tmp, { throwIfNoEntry: false });
-      if (!after || after.ino !== before.ino || after.dev !== before.dev || !inside(rootFd)) {
+      const same = after && after.ino === before.ino && after.dev === before.dev && after.mtimeMs === before.mtimeMs && !after.isDirectory();
+      if (!same || !inside(rootFd) || !inside(dfd)) {
         try {
-          // link() tạo tên mới nguyên tử và không ghi đè entry đã tồn tại.
-          // Chỉ gỡ tên tạm sau khi khôi phục thành công.
-          fs.linkSync(tmp, entry);
-          fs.unlinkSync(tmp);
+          if (after?.isDirectory()) {
+            // Thư mục không link() được. rename thư mục không đè được file hay thư mục có nội dung (kernel báo lỗi).
+            fs.renameSync(tmp, entry);
+          } else {
+            // link() tạo tên mới nguyên tử và không ghi đè entry đã tồn tại.
+            // Chỉ gỡ tên tạm sau khi khôi phục thành công.
+            fs.linkSync(tmp, entry);
+            fs.unlinkSync(tmp);
+          }
         } catch {
-          // Không khôi phục được an toàn: giữ file tại tên tạm.
-          // Tuyệt đối không rename đè lên entry mới.
+          // Không khôi phục được an toàn: giữ nguyên ở tên tạm, không rename file đè lên entry mới, và báo tên tạm.
+          throw changed(` Không trả về chỗ cũ được, bản gốc đang ở "${tmpName}" tại gốc repo.`);
         }
         throw changed();
       }
@@ -456,7 +492,7 @@ class FileTools {
       try { return this.openChecked(abs, O_WRONLY); } catch (err) { if (err.code !== 'ENOENT' || i >= 2) throw err; }
       const dfd = this.openParentDir(abs, true);
       const target = dfd === null ? abs : `/proc/self/fd/${dfd}/${path.basename(abs)}`;
-      try { return this.openChecked(target, O_WRONLY | O_CREAT | O_EXCL, { created: dfd === null ? null : { dfd, name: path.basename(abs) }, shown: abs }); } catch (err) { if (err.code !== 'EEXIST' || i >= 2) throw err; } finally { if (dfd !== null) fs.closeSync(dfd); }
+      try { return this.openChecked(target, O_WRONLY | O_CREAT | O_EXCL, { shown: abs }); } catch (err) { if (err.code !== 'EEXIST' || i >= 2) throw err; } finally { if (dfd !== null) fs.closeSync(dfd); }
     }
   }
 
@@ -580,12 +616,17 @@ class FileTools {
         const buf = readAllFd(fd, max);
         if (buf === null) throw tooBig(`hơn ${max}`);
         const text = buf.toString('utf8');
+        // Byte không phải UTF-8 bị đổi thành U+FFFD khi giải mã; ghi lại sẽ làm hỏng cả file (v4.8.2).
+        if (isUtf8 ? !isUtf8(buf) : !Buffer.from(text, 'utf8').equals(buf)) throw new Error('File không phải UTF-8; không sửa gì vì ghi lại sẽ làm hỏng ký tự.');
         let count = 0; // đếm không chồng lấn, giống split(old_text).length - 1, không tạo mảng
         if (a.old_text) for (let i = text.indexOf(a.old_text); i !== -1; i = text.indexOf(a.old_text, i + a.old_text.length)) count++;
         if (count !== 1 || typeof a.new_text !== 'string') throw new Error(`old_text phải khớp đúng 1 chỗ (đang khớp ${count}) và cần new_text.`);
         const out = Buffer.from(text.replace(a.old_text, () => a.new_text), 'utf8');
-        fs.ftruncateSync(fd, 0);
-        writeAllFd(fd, out);
+        // Ghi đè rồi mới cắt đuôi: ghi lỗi giữa chừng (hết đĩa) thì các khối cũ vẫn còn để trả lại nội dung cũ.
+        try { writeAllFd(fd, out); fs.ftruncateSync(fd, out.length); } catch (err) {
+          try { writeAllFd(fd, buf); fs.ftruncateSync(fd, buf.length); } catch { /* đĩa lỗi hẳn: vẫn báo lỗi gốc */ }
+          throw err;
+        }
         return 'Đã sửa.';
       });
     }

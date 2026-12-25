@@ -9,7 +9,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { spawnSync } = require('child_process');
+const cp482 = require('child_process');
+const { spawnSync } = cp482;
 const { runApiAgent } = require('../api-agent');
 const { Orchestrator } = require('../orchestrator');
 
@@ -1022,7 +1023,7 @@ test('v4.8 O5: delete_file không xoá khi entry bị thay giữa lúc kiểm tr
 });
 
 
-test('v4.8 O5: cleanup file mới tạo khi readlinkSync lỗi sau open', { skip: !HAS_PROC && 'cần /proc (Linux)' }, () => {
+test('v4.8 O5: readlinkSync lỗi sau khi tạo file mới: báo lỗi, không ghi nội dung, không dọn (v4.8.1)', { skip: !HAS_PROC && 'cần /proc (Linux)' }, () => {
   const root = tmpDir('od-cleanup-');
   try {
     const ft = new FileTools(root, true);
@@ -1062,8 +1063,9 @@ test('v4.8 O5: cleanup file mới tạo khi readlinkSync lỗi sau open', { skip
     }
 
     assert.equal(injected, true, 'phải kích hoạt lỗi readlink sau khi tạo file');
-    assert.equal(fs.existsSync(path.join(root, 'new.txt')), false,
-      'file mới tạo phải được cleanup dù readlink lỗi');
+    // v4.8.1: không dọn khi không xác minh được vị trí file (có thể đã nằm ngoài repo). File còn lại phải rỗng.
+    assert.equal(fs.existsSync(path.join(root, 'new.txt')), true, 'không dọn file khi không xác minh được vị trí');
+    assert.equal(fs.readFileSync(path.join(root, 'new.txt'), 'utf8'), '', 'không ghi nội dung khi kiểm tra thất bại');
     assert.deepEqual(
       fs.readdirSync(root).filter((name) => name.startsWith('.openduet-del-')),
       [],
@@ -1117,4 +1119,190 @@ test('v4.8 O5: rollback không ghi đè entry mới xuất hiện sau rename', {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(out, { recursive: true, force: true });
   }
+});
+
+test('v4.8.1 O5: thư mục cha bị chuyển ra ngoài repo ngay sau khi write_file tạo file mới: không xoá file nằm ngoài repo', { skip: !HAS_PROC && 'cần /proc (Linux)' }, () => {
+  const root = tmpDir('od-mvout-'); const out = tmpDir('od-mvout-out-');
+  try {
+    fs.mkdirSync(path.join(root, 'p'));
+    const ft = new FileTools(root, true);
+    const realOpen = fs.openSync; const realReadlink = fs.readlinkSync;
+    let createdFd = null; let moved = false;
+    fs.openSync = (...args) => {
+      const fd = realOpen(...args);
+      if (typeof args[1] === 'number' && (args[1] & fs.constants.O_CREAT) && (args[1] & fs.constants.O_EXCL)) createdFd = fd;
+      return fd;
+    };
+    // Tiến trình khác chuyển thư mục cha ra ngoài repo đúng lúc kiểm tra đường dẫn thật của file vừa tạo.
+    fs.readlinkSync = (target, ...rest) => {
+      if (!moved && createdFd !== null && target === `/proc/self/fd/${createdFd}`) { moved = true; fs.renameSync(path.join(root, 'p'), path.join(out, 'p')); }
+      return realReadlink(target, ...rest);
+    };
+    try {
+      assert.throws(() => ft.call('write_file', { path: 'p/new.txt', content: 'DATA' }), /ra ngoài/);
+    } finally { fs.openSync = realOpen; fs.readlinkSync = realReadlink; }
+    assert.equal(moved, true, 'phải kích hoạt việc chuyển thư mục');
+    assert.equal(fs.existsSync(path.join(out, 'p', 'new.txt')), true, 'không được xoá file đang nằm ngoài repo');
+    assert.equal(fs.readFileSync(path.join(out, 'p', 'new.txt'), 'utf8'), '', 'không ghi nội dung ra ngoài repo');
+    assert.deepEqual(fs.readdirSync(root).filter((f) => f.startsWith('.openduet-del-')), [], 'không kéo file ngoài repo vào tên tạm');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(out, { recursive: true, force: true }); }
+});
+
+// ---------- v4.8.2 ----------
+const gitRepo = (prefix) => { const root = tmpDir(prefix); cp482.execFileSync('git', ['init', '-q'], { cwd: root }); return root; };
+
+test('v4.8.2: symlink trong repo không vượt được .gitignore (đọc, ghi, tạo mới, tráo link lúc mở); link tới file thường và submodule vẫn dùng được', () => {
+  const root = gitRepo('od-ign-');
+  try {
+    fs.writeFileSync(path.join(root, '.gitignore'), 'creds.json\npriv/\n');
+    fs.writeFileSync(path.join(root, 'creds.json'), 'TOPSECRET');
+    fs.mkdirSync(path.join(root, 'priv')); fs.writeFileSync(path.join(root, 'priv', 'a'), 'PRIVSECRET');
+    fs.writeFileSync(path.join(root, 'ok.txt'), 'OK'); fs.mkdirSync(path.join(root, 'src')); fs.writeFileSync(path.join(root, 'src', 'b'), 'SRC');
+    fs.symlinkSync('creds.json', path.join(root, 'notes.txt')); fs.symlinkSync('priv', path.join(root, 'docs'));
+    fs.symlinkSync('ok.txt', path.join(root, 'alias.txt')); fs.symlinkSync('src', path.join(root, 'lib'));
+    const ft = new FileTools(root, true);
+    for (const p of ['creds.json', 'notes.txt', 'docs/a']) {
+      assert.throws(() => ft.call('read_file', { path: p }), /\.gitignore/, p);
+      assert.throws(() => ft.call('write_file', { path: p, content: 'X' }), /\.gitignore/, p);
+    }
+    assert.doesNotMatch(ft.call('read_files', { paths: ['notes.txt', 'docs/a'] }), /SECRET/);
+    assert.throws(() => ft.call('write_file', { path: 'docs/new', content: 'X' }), /\.gitignore/);
+    assert.equal(fs.existsSync(path.join(root, 'priv', 'new')), false);
+    assert.equal(fs.readFileSync(path.join(root, 'creds.json'), 'utf8'), 'TOPSECRET');
+    assert.equal(ft.call('read_file', { path: 'alias.txt' }), 'OK');
+    assert.equal(ft.call('read_file', { path: 'lib/b' }), 'SRC');
+    ft.call('write_file', { path: 'lib/c', content: 'C' });
+    assert.equal(fs.readFileSync(path.join(root, 'src', 'c'), 'utf8'), 'C');
+
+    // Link bị tráo sang file bị ignore sau khi resolve() đã cho qua.
+    if (HAS_PROC) {
+      const realOpen = fs.openSync; let swapped = false;
+      fs.openSync = (p, ...rest) => {
+        if (!swapped && p === path.join(root, 'ok.txt')) { swapped = true; fs.unlinkSync(p); fs.symlinkSync('creds.json', p); }
+        return realOpen(p, ...rest);
+      };
+      try { assert.throws(() => ft.call('read_file', { path: 'ok.txt' }), /\.gitignore/); } finally { fs.openSync = realOpen; }
+      assert.equal(swapped, true);
+    }
+
+    // Trong submodule, git của repo ngoài không trả lời được check-ignore: phải hỏi chính submodule.
+    const sub = gitRepo('od-sub-');
+    try {
+      const g = (cwd, ...a) => cp482.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'protocol.file.allow=always', ...a], { cwd, stdio: 'pipe' });
+      fs.writeFileSync(path.join(sub, '.gitignore'), 'hid\n'); fs.writeFileSync(path.join(sub, 'f'), 'SUBFILE'); g(sub, 'add', '-A'); g(sub, 'commit', '-qm', 'x');
+      g(root, 'submodule', 'add', '-q', sub, 'mod'); fs.writeFileSync(path.join(root, 'mod', 'hid'), 'HIDSECRET');
+      assert.equal(ft.call('read_file', { path: 'mod/f' }), 'SUBFILE');
+      assert.throws(() => ft.call('read_file', { path: 'mod/hid' }), /\.gitignore/);
+    } finally { fs.rmSync(sub, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v4.8.2: edit_file từ chối file không phải UTF-8 và giữ nguyên từng byte; UTF-8 có BOM vẫn sửa được', () => {
+  const root = tmpDir('od-enc-');
+  try {
+    const ft = new FileTools(root, true);
+    const latin = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x61, 0x62, 0x63]);
+    fs.writeFileSync(path.join(root, 'l1.txt'), latin);
+    assert.throws(() => ft.call('edit_file', { path: 'l1.txt', old_text: 'abc', new_text: 'xyz' }), /UTF-8/);
+    assert.deepEqual(fs.readFileSync(path.join(root, 'l1.txt')), latin);
+    fs.writeFileSync(path.join(root, 'u.txt'), '\uFEFFTiếng Việt abc');
+    ft.call('edit_file', { path: 'u.txt', old_text: 'abc', new_text: '😀' });
+    assert.equal(fs.readFileSync(path.join(root, 'u.txt'), 'utf8'), '\uFEFFTiếng Việt 😀');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v4.8.2: edit_file ghi lỗi giữa chừng (hết đĩa) thì trả lại nội dung cũ', () => {
+  const root = tmpDir('od-enospc-'); const realWrite = fs.writeSync;
+  try {
+    const ft = new FileTools(root, true); const f = path.join(root, 'a.txt');
+    fs.writeFileSync(f, 'HEAD abc TAIL');
+    let failed = false;
+    // Ghi được 4 byte rồi báo hết đĩa một lần.
+    fs.writeSync = (fd, buf, off, len, pos) => { if (failed) return realWrite(fd, buf, off, len, pos); if (off === 0) return realWrite(fd, buf, 0, 4, pos); failed = true; throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+    try { assert.throws(() => ft.call('edit_file', { path: 'a.txt', old_text: 'HEAD', new_text: 'a much longer head' }), /ENOSPC/); } finally { fs.writeSync = realWrite; }
+    assert.equal(failed, true);
+    assert.equal(fs.readFileSync(f, 'utf8'), 'HEAD abc TAIL');
+    ft.call('edit_file', { path: 'a.txt', old_text: ' abc TAIL', new_text: '' }); // ngắn đi: không còn đuôi cũ
+    assert.equal(fs.readFileSync(f, 'utf8'), 'HEAD');
+  } finally { fs.writeSync = realWrite; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v4.8.2 O5: delete_file không xoá file ngoài repo khi thư mục cha ra/vào/ra (ABA: cùng inode ở cả hai lần nhìn)', { skip: !HAS_PROC && 'cần /proc (Linux)' }, () => {
+  const root = tmpDir('od-aba-'); const out = tmpDir('od-aba-out-');
+  const realL = fs.lstatSync; const realR = fs.renameSync;
+  try {
+    const p = path.join(root, 'p'); const m = path.join(out, 'm'); const s = path.join(out, 's'); const held = path.join(out, 'held');
+    fs.mkdirSync(p); fs.writeFileSync(path.join(p, 'w'), 'INSIDE'); fs.writeFileSync(s, 'OUTSIDE');
+    const goOut = () => { realR(p, m); realR(path.join(m, 'w'), held); realR(s, path.join(m, 'w')); };
+    const goIn = () => { realR(path.join(m, 'w'), s); realR(held, path.join(m, 'w')); realR(m, p); };
+    const ft = new FileTools(root, true);
+    let looks = 0; let renamed = false;
+    fs.lstatSync = (t, ...r) => { if (/^\/proc\/self\/fd\/\d+\/w$/.test(String(t)) && looks++ === 0) { goOut(); const st = realL(t, ...r); goIn(); return st; } return realL(t, ...r); };
+    fs.renameSync = (a, b) => { if (!renamed && String(b).includes('.openduet-del-')) { renamed = true; goOut(); } return realR(a, b); };
+    try { assert.throws(() => ft.call('delete_file', { path: 'p/w' }), /không xoá gì/); } finally { fs.lstatSync = realL; fs.renameSync = realR; }
+    assert.equal(renamed, true);
+    assert.equal(fs.readFileSync(path.join(m, 'w'), 'utf8'), 'OUTSIDE', 'file ngoài repo phải còn nguyên chỗ');
+    assert.deepEqual(fs.readdirSync(root).filter((f) => f.startsWith('.openduet-del-')), []);
+  } finally { fs.lstatSync = realL; fs.renameSync = realR; fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(out, { recursive: true, force: true }); }
+});
+
+test('v4.8.2 O5: entry bị thay bằng thư mục thì trả thư mục về chỗ cũ; không trả về được thì báo rõ tên tạm', { skip: !HAS_PROC && 'cần /proc (Linux)' }, () => {
+  const root = tmpDir('od-dirswap-'); const realR = fs.renameSync; const realLink = fs.linkSync;
+  try {
+    const ft = new FileTools(root, true); const e = path.join(root, 'e');
+    const once = (swap) => { let hit = false; fs.renameSync = (a, b) => { if (!hit && String(b).includes('.openduet-del-')) { hit = true; swap(); } return realR(a, b); }; };
+    fs.writeFileSync(e, 'x');
+    once(() => { fs.unlinkSync(e); fs.mkdirSync(e); fs.writeFileSync(path.join(e, 'data'), 'KEEP'); });
+    try { assert.throws(() => ft.call('delete_file', { path: 'e' }), /không xoá gì/); } finally { fs.renameSync = realR; }
+    assert.equal(fs.readFileSync(path.join(e, 'data'), 'utf8'), 'KEEP');
+    fs.rmSync(e, { recursive: true }); fs.writeFileSync(e, 'x');
+    once(() => { fs.writeFileSync(`${e}2`, 'NEW'); realR(`${e}2`, e); });
+    fs.linkSync = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }; // filesystem không có hardlink
+    let msg = '';
+    try { ft.call('delete_file', { path: 'e' }); } catch (err) { msg = err.message; } finally { fs.renameSync = realR; fs.linkSync = realLink; }
+    const left = fs.readdirSync(root).filter((f) => f.startsWith('.openduet-del-'));
+    assert.equal(left.length, 1);
+    assert.ok(msg.includes(left[0]), `phải báo tên tạm: ${msg}`);
+    assert.equal(fs.readFileSync(path.join(root, left[0]), 'utf8'), 'NEW');
+  } finally { fs.renameSync = realR; fs.linkSync = realLink; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v4.8.2: lọc bí mật chạy tuyến tính trên văn bản dài (không khoá server), vẫn lọc đúng', () => {
+  const { scrubSecrets: scrub, safeReason: reason } = require('../redact');
+  for (const unit of ['a.', 'a-', 'SECRET', 'TOKEN_A', 'eyJaaaaaaaa.']) {
+    const text = unit.repeat(Math.floor(200000 / unit.length));
+    for (const fn of [scrub, reason]) {
+      const t = process.hrtime.bigint(); fn(text);
+      const ms = Number(process.hrtime.bigint() - t) / 1e6;
+      assert.ok(ms < 1000, `${unit} ${ms} ms`); // bản cũ: 1,5–18 giây
+    }
+  }
+  const long = 'a.'.repeat(5000);
+  assert.equal(scrub(`${long} https://user:pw@h/x`), `${long} https://***@h/x`);
+  assert.equal(scrub(`${long}https://user:pw@h/x`), `${long}https://***@h/x`);
+  assert.equal(scrub('FOO=TOKEN=abc MY_SECRET_2 = "x y" SECRETSECRET=1'), 'FOO=TOKEN=*** MY_SECRET_2 = "***" SECRETSECRET=***');
+  assert.equal(reason('gọi https://h/x?y=1 lỗi'), 'gọi <url> lỗi');
+});
+
+test('v4.8.2: cấu hình sai chính tả thì không khởi động (không lặng lẽ tắt bảo vệ)', () => {
+  const load = (file, env) => cp482.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(path.join(__dirname, '..', file))})`], { env: { ...process.env, OPENDUET_SANDBOX: 'off', ...env }, encoding: 'utf8' });
+  for (const [file, env, ok] of [
+    ['sandbox.js', { OPENDUET_SANDBOX: 'require' }, false], ['sandbox.js', { OPENDUET_SANDBOX: '' }, true], ['sandbox.js', { OPENDUET_SANDBOX: 'auto' }, true],
+    ['orchestrator.js', { OPENDUET_STEP_TIMEOUT_SEC: '2147484' }, false], // setTimeout tràn: mọi bước bị dừng ngay sau 1 ms
+    ['orchestrator.js', { OPENDUET_STEP_TIMEOUT_SEC: '2147483' }, true],
+    ['server.js', { OPENDUET_LOGIN_MAX_FAILS: 'five', OPENDUET_LOGIN_LOCK_SEC: '60' }, false],
+  ]) {
+    const r = load(file, env);
+    assert.equal(r.status === 0, ok, `${file} ${JSON.stringify(env)}: ${r.stderr.slice(0, 300)}`);
+    if (!ok) assert.match(r.stderr, new RegExp(Object.keys(env)[0]));
+  }
+});
+
+test('v4.8.2: dừng run đang chờ suất không để lại stopper (shutdown không phải chờ hết thời gian ân hạn)', () => {
+  const code = `const {Orchestrator}=require(${JSON.stringify(path.join(__dirname, '..', 'orchestrator.js'))});
+    const o=new Orchestrator({agents:[],onRunUpdate(){},onStepOutput(){}});
+    (async()=>{const a={id:'a',steps:[]},b={id:'b',steps:[]};await o.acquireSlot(a);const w=o.acquireSlot(b);o.stopRun(b);await w;o.releaseSlot();o.releaseSlot();
+    console.log(JSON.stringify([o.stoppers.size,o.running,o.queue.length]));})();`;
+  const r = cp482.spawnSync(process.execPath, ['-e', code], { env: { ...process.env, OPENDUET_SANDBOX: 'off', OPENDUET_MAX_CONCURRENT: '1' }, encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), '[0,0,0]', r.stderr);
 });

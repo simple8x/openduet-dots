@@ -29,6 +29,8 @@ function positiveIntEnv(name, unset) {
 }
 const MAX_CONCURRENT = positiveIntEnv('OPENDUET_MAX_CONCURRENT', Infinity);
 const STEP_TIMEOUT_SEC = positiveIntEnv('OPENDUET_STEP_TIMEOUT_SEC', 0);
+// setTimeout nhận tối đa 2^31-1 ms; lớn hơn thì Node chạy ngay sau 1 ms, tức là mọi bước bị dừng lập tức.
+if (STEP_TIMEOUT_SEC > 2147483) throw new Error(`OPENDUET_STEP_TIMEOUT_SEC="${STEP_TIMEOUT_SEC}" không hợp lệ: tối đa 2147483 giây, hoặc bỏ trống để không giới hạn.`);
 
 // args(canWrite): chỉ coder/fixer được quyền sửa file; planner/reviewer chỉ đọc.
 // Ở chế độ không tương tác, các CLI này mặc định từ chối ghi file nên phải cấp quyền rõ ràng.
@@ -585,7 +587,7 @@ class Orchestrator {
         this.queue.push(resolve);
         const unregister = this.registerStop(run.id, () => {
           const at = this.queue.indexOf(resolve);
-          if (at >= 0) { this.queue.splice(at, 1); this.running++; resolve(); }
+          if (at >= 0) { this.queue.splice(at, 1); this.running++; unregister(); resolve(); }
         });
         this.queue[this.queue.length - 1].done = unregister;
       });
@@ -1068,6 +1070,7 @@ module.exports = {
   mergeRun,
   cleanupWorktree,
   clampRetries,
+  positiveIntEnv,
   safeReason,
   uid,
   nowIso,
