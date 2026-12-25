@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B1120" />
+  <title>OpenDuet Dots v3</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="login-screen" class="login-screen hidden">
+    <div class="login-card">
+      <img src="/icon.svg" alt="" class="login-logo" />
+      <h1>OpenDuet Dots v3</h1>
+      <p class="muted">Nhập mã PIN 6 số hiển thị trên PC để điều khiển các Dot từ Android.</p>
+      <form id="login-form">
+        <input id="pin-input" type="text" inputmode="numeric" autocomplete="current-password" placeholder="000000" required />
+        <button type="submit" class="btn btn-primary full">Kết nối PC</button>
+      </form>
+      <p id="login-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <div id="app" class="app hidden">
+    <div id="backdrop" class="backdrop hidden"></div>
+
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <img src="/icon.svg" alt="" class="brand-icon" />
+          <div>
+            <div class="brand-name">OpenDuet Dots</div>
+            <div id="conn-badge" class="conn-badge"><span class="dot"></span>Đang nối...</div>
+          </div>
+        </div>
+        <button id="close-sidebar-btn" class="icon-btn mobile-only">✕</button>
+      </div>
+      <div class="sidebar-actions">
+        <button id="new-dot-btn" class="btn btn-secondary full">+ Tạo Dot mới</button>
+      </div>
+      <nav id="dot-list" class="channel-list"></nav>
+      <div class="sidebar-footer">
+        <button id="open-settings-btn" class="footer-btn">⚙ Android &amp; Agent</button>
+        <button id="theme-toggle-btn" class="icon-btn" title="Đổi sáng/tối">◐</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only">☰</button>
+          <div style="min-width:0">
+            <h2 id="dot-title" class="channel-title">Everything</h2>
+            <p id="dot-subtitle" class="channel-subtitle muted"></p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button id="notify-btn" class="btn btn-ghost small">🔔</button>
+          <button id="open-config-btn" class="btn btn-ghost small">⚙ Cấu hình</button>
+        </div>
+      </header>
+
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="chat">💬 Chat &amp; Pipeline</button>
+        <button class="tab-btn" data-tab="browser">🌐 Trình duyệt</button>
+        <button class="tab-btn" data-tab="routines">🕒 Lịch nền</button>
+      </div>
+
+      <!-- TAB 1: Chat & Pipeline -->
+      <section id="tab-chat" class="tab-pane active">
+        <div id="pending-bar" class="pending-bar hidden">
+          <div class="pending-bar-title"><span id="pending-count">0</span> pipeline chờ bạn duyệt (Plan / Merge)</div>
+          <div id="pending-pills" class="pending-pills"></div>
+        </div>
+        <div id="messages" class="messages"></div>
+        <form id="composer" class="composer">
+          <select id="msg-mode" aria-label="Chế độ gửi"><option value="work">🛠 Làm</option><option value="fix">⚡ Sửa nhanh</option><option value="ask">💬 Hỏi</option><option value="research">🔎 Nghiên cứu</option></select>
+          <textarea id="msg-input" rows="1" placeholder="Giao việc cho Dot, /browse <url>, /auto <mục tiêu>, /help..." enterkeyhint="send"></textarea>
+          <button type="submit" class="btn btn-primary send-btn">Gửi</button>
+        </form>
+      </section>
+
+      <!-- TAB 2: Per-Dot Browser -->
+      <section id="tab-browser" class="tab-pane hidden">
+        <div class="browser-toolbar">
+          <form id="browser-nav-form" class="browser-url-row">
+            <input id="browser-url-input" type="text" placeholder="https://example.com" />
+            <button type="submit" class="btn btn-primary small">Đi tới</button>
+            <button type="button" id="browser-refresh-btn" class="btn btn-ghost small">↻</button>
+          </form>
+          <div class="browser-meta-row">
+            <span id="browser-mode-badge" class="pill-info">PREVIEW</span>
+            <span id="browser-title-text" class="muted small"></span>
+          </div>
+        </div>
+        <div class="browser-canvas-wrap">
+          <img id="browser-img" alt="Dot Browser Screenshot" class="browser-img" />
+        </div>
+        <div class="browser-controls">
+          <form id="browser-click-form" class="inline-form">
+            <input id="browser-click-sel" type="text" placeholder="Selector để click (vd: button.submit)" />
+            <button type="submit" class="btn btn-secondary small">Click</button>
+          </form>
+          <form id="browser-fill-form" class="inline-form">
+            <input id="browser-fill-sel" type="text" placeholder="Selector ô nhập (vd: input[type=password])" />
+            <input id="browser-fill-val" type="password" placeholder="Giá trị (che & không lưu chat)" />
+            <button type="submit" class="btn btn-approve small">Điền an toàn</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 3: Background Routines -->
+      <section id="tab-routines" class="tab-pane hidden">
+        <div class="routines-wrap">
+          <form id="routine-form" class="routine-card">
+            <h3>+ Thêm lịch chạy nền cho Dot này</h3>
+            <div class="field-row">
+              <div class="field-group"><label for="rt-title">Tên lịch</label><input id="rt-title" required placeholder="vd: Kiểm tra trang chủ mỗi giờ" /></div>
+              <div class="field-group"><label for="rt-interval">Lặp lại mỗi (phút)</label><input id="rt-interval" type="number" min="1" value="60" /></div>
+              <div class="field-group"><label for="rt-at">Hoặc mỗi ngày lúc</label><input id="rt-at" type="time" /></div>
+            </div>
+            <div class="field-row">
+              <div class="field-group">
+                <label for="rt-type">Loại tác vụ</label>
+                <select id="rt-type">
+                  <option value="repo_check">Điểm danh trạng thái repo</option>
+                  <option value="browse">Mở URL bằng trình duyệt Dot</option>
+                  <option value="pipeline">Chạy pipeline full_auto</option>
+                  <option value="research">Nghiên cứu web nhiều agent</option>
+                </select>
+              </div>
+              <div class="field-group"><label for="rt-target">URL hoặc prompt mục tiêu</label><input id="rt-target" placeholder="https://... hoặc yêu cầu" /></div>
+            </div>
+            <button type="submit" class="btn btn-primary small">Lưu lịch chạy nền</button>
+          </form>
+          <div id="routines-list" class="routines-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Config & Memory Drawer -->
+    <aside id="config-panel" class="memory-panel hidden">
+      <div class="panel-header">
+        <h3>Cấu hình Dot &amp; Bộ nhớ</h3>
+        <button id="close-config-btn" class="icon-btn">✕</button>
+      </div>
+      <div class="panel-body">
+        <div class="field-group"><label for="ch-persona">Vai trò / Persona của Dot</label><textarea id="ch-persona" rows="2"></textarea></div>
+        <div class="field-group"><label for="ch-cwd">Đường dẫn Repo trên PC</label><input id="ch-cwd" type="text" /></div>
+        <div class="field-group"><label for="ch-setup">Lệnh chuẩn bị nhánh mới (setupCmd)</label><input id="ch-setup" type="text" placeholder="vd: npm ci hoặc pip install -r requirements.txt" /></div>
+        <div class="field-group"><label for="ch-test">Lệnh test tự động (testCmd)</label><input id="ch-test" type="text" placeholder="vd: npm test" /></div>
+        <div class="field-row">
+          <div class="field-group">
+            <label for="ch-autonomy">Mức tự chủ</label>
+            <select id="ch-autonomy">
+              <option value="ask_each">Hỏi từng bước</option>
+              <option value="ask_plan">Duyệt Plan 1 lần</option>
+              <option value="full_auto">Full Auto</option>
+            </select>
+          </div>
+          <div class="field-group"><label for="ch-retries">Số lần tự fix</label><input id="ch-retries" type="number" min="0" max="5" value="2" /></div>
+        </div>
+        <label class="checkbox-row"><input id="ch-worktree" type="checkbox" checked /><span>Cô lập nhánh bằng <code>git worktree</code></span></label>
+        <hr class="divider" />
+        <div class="field-group">
+          <label for="role-planner">Planner</label><select id="role-planner"></select>
+          <input id="model-planner" class="hidden" list="models-planner" autocomplete="off" placeholder="Tên model" aria-label="Model cho Planner" /><datalist id="models-planner"></datalist>
+        </div>
+        <div class="field-group">
+          <label for="role-coder">Coder / Fixer</label><select id="role-coder"></select>
+          <input id="model-coder" class="hidden" list="models-coder" autocomplete="off" placeholder="Tên model" aria-label="Model cho Coder / Fixer" /><datalist id="models-coder"></datalist>
+        </div>
+        <div class="field-group">
+          <label for="role-reviewer">Reviewer</label><select id="role-reviewer"></select>
+          <input id="model-reviewer" class="hidden" list="models-reviewer" autocomplete="off" placeholder="Tên model" aria-label="Model cho Reviewer" /><datalist id="models-reviewer"></datalist>
+        </div>
+        <div class="field-group"><label for="ch-rounds">Số vòng tối đa khi 🔎 Nghiên cứu</label><input id="ch-rounds" type="number" min="1" placeholder="Để trống = 1 vòng" /></div>
+        <div id="api-turns-group" class="field-group hidden"><label for="ch-api-turns">Số lượt gọi API tối đa mỗi bước (giới hạn chi phí)</label><input id="ch-api-turns" type="number" min="1" placeholder="Bắt buộc, vd: 30" /></div>
+        <div id="api-budget-group" class="field-group hidden"><label for="ch-api-daily">Ngân sách token API mỗi ngày của Dot</label><input id="ch-api-daily" type="number" min="1" placeholder="Để trống = không giới hạn" /><span id="api-used" class="muted small"></span></div>
+        <button id="save-config-btn" class="btn btn-secondary small full">Lưu cấu hình Dot</button>
+        <hr class="divider" />
+        <div class="info-label">API Provider &amp; Key (dùng chung cho mọi Dot)</div>
+        <div id="conn-list" class="url-list"></div>
+        <form id="conn-form">
+          <div class="field-row">
+            <div class="field-group"><label for="conn-provider">Provider</label><select id="conn-provider"></select></div>
+            <div class="field-group"><label for="conn-name">Tên gợi nhớ</label><input id="conn-name" type="text" autocomplete="off" /></div>
+          </div>
+          <div class="field-group"><label for="conn-key">API key</label><input id="conn-key" type="password" autocomplete="new-password" /></div>
+          <div class="field-group"><label for="conn-base">Base URL (để trống = mặc định)</label><input id="conn-base" type="text" autocomplete="off" /></div>
+          <button type="submit" class="btn btn-secondary small full">+ Thêm API key</button>
+        </form>
+        <p id="conn-status" class="muted small"></p>
+        <hr class="divider" />
+        <div class="field-group"><label for="memory-editor">Bộ nhớ riêng (MEMORY.md)</label><textarea id="memory-editor" rows="7"></textarea></div>
+        <div class="row-actions">
+          <button id="save-memory-btn" class="btn btn-primary small">Lưu bộ nhớ</button>
+          <button id="delete-dot-btn" class="btn btn-danger small">Xoá Dot</button>
+        </div>
+        <p id="config-status" class="muted small"></p>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal: New Dot -->
+  <div id="dot-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header"><h3>Tạo Dot mới</h3><button id="close-dot-modal" class="icon-btn">✕</button></div>
+      <form id="dot-form">
+        <div class="field-row">
+          <div class="field-group"><label for="new-dot-name">Tên Dot</label><input id="new-dot-name" required placeholder="vd: QA Dot" /></div>
+          <div class="field-group"><label for="new-dot-color">Màu Dot</label><input id="new-dot-color" type="color" value="#38bdf8" /></div>
+        </div>
+        <div class="field-group"><label for="new-dot-persona">Vai trò ngắn</label><input id="new-dot-persona" placeholder="vd: Kiểm thử API & giao diện" /></div>
+        <div class="field-group"><label for="new-dot-cwd">Thư mục repo (tuỳ chọn)</label><input id="new-dot-cwd" /></div>
+        <div class="field-group"><label for="new-dot-test">Lệnh test (tuỳ chọn)</label><input id="new-dot-test" placeholder="npm test" /></div>
+        <div class="row-actions end">
+          <button type="button" id="cancel-dot-modal" class="btn btn-ghost">Huỷ</button>
+          <button type="submit" class="btn btn-primary">Tạo Dot</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Settings -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header"><h3>Kết nối Android &amp; Agent CLI</h3><button id="close-settings-modal" class="icon-btn">✕</button></div>
+      <div class="settings-content">
+        <div class="info-box"><div class="info-label">Mã PIN ghép nối Android</div><div id="pair-pin" class="pair-pin">------</div><div class="muted small">Mở địa chỉ LAN/Tailscale bằng Chrome Android → nhập PIN → <b>Thêm vào Màn hình chính</b>.</div></div>
+        <div class="info-box"><div class="info-label">Địa chỉ truy cập</div><div id="pair-urls" class="url-list"></div></div>
+        <div class="info-box"><div class="info-label">Trạng thái trình duyệt &amp; Agent CLI</div><div id="agents-list" class="agents-list"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Log / Diff -->
+  <div id="log-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="modal-header"><h3 id="log-modal-title">Chi tiết</h3><button id="close-log-modal" class="icon-btn">✕</button></div>
+      <pre id="log-output" class="log-output"></pre>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

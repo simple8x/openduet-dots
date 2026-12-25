@@ -1,0 +1,19 @@
+# Kiểm tra tương thích Node 18–22 (khớp "engines": ">=18.0.0"). Chưa chạy lần nào trên GitHub.
+# Hai test cần Playwright + Chromium và bubblewrap sẽ SKIP ở đây (không cài thêm gì).
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18', '20', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
