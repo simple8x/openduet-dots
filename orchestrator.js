@@ -9,6 +9,7 @@ const { runApiAgent } = require('./api-agent');
 const { runBatch } = require('./batch');
 const { scrubSecrets, safeReason, logSafe } = require('./redact');
 const { wrap, childEnv } = require('./sandbox');
+const { GraphEngine } = require('./graph-engine');
 
 const IS_WIN = process.platform === 'win32';
 const WT_DIR = '.openduet-worktrees';
@@ -28,6 +29,7 @@ function positiveIntEnv(name, unset) {
   return Number(v);
 }
 const MAX_CONCURRENT = positiveIntEnv('OPENDUET_MAX_CONCURRENT', Infinity);
+const GRAPH_MAX_NODES = positiveIntEnv('OPENDUET_GRAPH_MAX_NODES', Infinity);
 const STEP_TIMEOUT_SEC = positiveIntEnv('OPENDUET_STEP_TIMEOUT_SEC', 0);
 // setTimeout nhận tối đa 2^31-1 ms; lớn hơn thì Node chạy ngay sau 1 ms, tức là mọi bước bị dừng lập tức.
 if (STEP_TIMEOUT_SEC > 2147483) throw new Error(`OPENDUET_STEP_TIMEOUT_SEC="${STEP_TIMEOUT_SEC}" không hợp lệ: tối đa 2147483 giây, hoặc bỏ trống để không giới hạn.`);
@@ -118,13 +120,13 @@ function detectAgents() {
 }
 
 // ---------- Git Helpers ----------
-function runGit(cwd, args, env) {
+function runGit(cwd, args, env, input) {
   const [cmd, argv] = wrap('git', args, cwd);
   try {
     return execFileSync(cmd, argv, {
       cwd,
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(input === undefined ? { stdio: ['ignore', 'pipe', 'pipe'] } : { input, stdio: 'pipe' }),
       maxBuffer: 64 * 1024 * 1024,
       env: childEnv(env),
     }).trim();
@@ -180,14 +182,42 @@ function createWorktree(repoCwd, runId) {
   return { branchName, worktreePath, workCwd, baseSha, baseBranch };
 }
 
+// Git nhận ra file vừa sửa cùng giây với lúc checkout nhờ so mtime của chính file index. Bản chép có mtime mới
+// làm mất dấu đó: thay đổi giữ nguyên kích thước bị bỏ sót. Nên phải giữ mtime của index gốc.
+function copyIndex(from, to) {
+  if (!fs.existsSync(from)) return;
+  const at = Math.floor(fs.statSync(from).mtimeMs / 1000);
+  fs.copyFileSync(from, to);
+  fs.utimesSync(to, at, at);
+}
+
 // Chụp toàn bộ cây file hiện tại (kể cả file mới) thành một tree, không đụng index thật.
 function snapshotTree(cwd) {
   const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
   try {
     const realIndex = path.resolve(cwd, runGit(cwd, ['rev-parse', '--git-path', 'index']));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
+    copyIndex(realIndex, tmpIndex);
     const env = { GIT_INDEX_FILE: tmpIndex };
     runGit(cwd, ['add', '-A'], env);
+    return runGit(cwd, ['write-tree'], env);
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+  }
+}
+
+// Tree = base + đúng những gì đổi từ `from` tới `to`. Dùng để bỏ file do lệnh chuẩn bị môi trường sinh ra.
+function rebaseTree(cwd, base, from, to) {
+  const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
+  const env = { GIT_INDEX_FILE: tmpIndex };
+  try {
+    runGit(cwd, ['read-tree', base], env);
+    const raw = runGit(cwd, ['diff-tree', '-r', '-z', '--no-renames', from, to]).split('\0');
+    let info = '';
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const [, mode, , sha] = raw[i].split(' ');
+      info += `${mode} ${sha}\t${raw[i + 1]}\0`; // mode 000000 = xoá
+    }
+    runGit(cwd, ['update-index', '-z', '--index-info'], env, info);
     return runGit(cwd, ['write-tree'], env);
   } finally {
     fs.rmSync(tmpIndex, { force: true });
@@ -217,7 +247,7 @@ function getWorkDiff(cwd, baseSha) {
   const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
   try {
     const realIndex = path.resolve(cwd, runGit(cwd, ['rev-parse', '--git-path', 'index']));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
+    copyIndex(realIndex, tmpIndex);
     const env = { GIT_INDEX_FILE: tmpIndex };
     const base = baseSha || tryGit(cwd, ['rev-parse', '--verify', 'HEAD']) || EMPTY_TREE;
     runGit(cwd, ['add', '-A'], env);
@@ -407,9 +437,10 @@ function runMockStep(step, run, onChunk, registerStop) {
   });
 }
 
-// Tìm mọi object JSON có khoá "tasks" (bỏ qua ngoặc nằm trong chuỗi), ưu tiên cái cuối cùng.
-function findTasks(text) {
-  const marks = [...text.matchAll(/\{\s*"tasks"\s*:/g)].map((m) => m.index).reverse();
+// Tìm mọi object JSON có khoá đầu là `key` (bỏ qua ngoặc nằm trong chuỗi), cái cuối cùng đứng đầu.
+function findJson(text, key) {
+  const found = [];
+  const marks = [...text.matchAll(new RegExp(`\\{\\s*"${key}"\\s*:`, 'g'))].map((m) => m.index).reverse();
   for (const start of marks) {
     let depth = 0;
     let inString = false;
@@ -422,15 +453,15 @@ function findTasks(text) {
       else if (c === '{') depth++;
       else if (c === '}' && --depth === 0) {
         try {
-          const { tasks } = JSON.parse(text.slice(start, i + 1));
-          if (Array.isArray(tasks) && tasks.length) return tasks;
+          found.push(JSON.parse(text.slice(start, i + 1)));
         } catch (_) {}
         break;
       }
     }
   }
-  return [];
+  return found;
 }
+const findTasks = (text) => findJson(text, 'tasks').map((o) => o.tasks).find((t) => Array.isArray(t) && t.length) || [];
 
 function parsePlanFromOutput(text, goal) {
   // Pipeline luôn có bước review riêng ở cuối, nên bỏ task reviewer do planner tự thêm.
@@ -445,7 +476,7 @@ function parsePlanFromOutput(text, goal) {
 }
 
 // Vai trò của bước -> vai trò trong cấu hình Dot.
-const configRole = (role) => ({ fixer: 'coder', researcher: 'coder', answer: 'planner', lead: 'planner' })[role] || role;
+const configRole = (role) => ({ fixer: 'coder', researcher: 'coder', answer: 'planner', lead: 'planner', analyst: 'planner' })[role] || role;
 
 function throttle(fn, ms) {
   let timer = null;
@@ -465,8 +496,10 @@ function scratchDir() {
 
 // ---------- Orchestrator Engine ----------
 class Orchestrator {
-  constructor({ agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage }) {
-    Object.assign(this, { agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage });
+  constructor({ agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage, ledgerDir, persist }) {
+    Object.assign(this, { agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage, ledgerDir, persist });
+    this.closing = false;
+    this.graph = new GraphEngine(this, { runGit, git: tryGit, findJson, clip, configRole, getRepoSnapshot, createWorktree, cleanupWorktree, snapshotTree, rebaseTree, captureDiff: (run) => this.captureDiff(run), maxNodes: GRAPH_MAX_NODES });
     this.stoppers = new Map(); // runId -> Set<{ stop, kill }>
     this.busy = new Map(); // runId -> số luồng đang chạy, chặn chạy tiếp khi luồng cũ chưa dừng hẳn
     this.running = 0;
@@ -509,7 +542,7 @@ class Orchestrator {
     };
   }
 
-  // kind: work (có Planner) | fix (thẳng vào Coder) | ask (hỏi đáp chỉ đọc) | research (nhiều agent tìm web song song)
+  // kind: graph (DAG nhiều agent, xem graph-engine.js) | work (có Planner) | fix (thẳng vào Coder) | ask (hỏi đáp chỉ đọc) | research (nhiều agent tìm web song song)
   createRun(channel, goal, kind = 'work') {
     const repoCwd = channel.cwd;
     if (!repoCwd || !fs.existsSync(repoCwd)) throw new Error(`Thư mục repo không tồn tại: ${repoCwd || '(trống)'}`);
@@ -549,15 +582,20 @@ class Orchestrator {
     return () => { set.delete(entry); if (!set.size) this.stoppers.delete(runId); };
   }
 
+  stopProcesses(run) {
+    for (const { stop } of [...(this.stoppers.get(run.id) || [])]) stop();
+  }
+
   stopRun(run) {
     run.status = 'stopped';
     run.finishedAt = nowIso();
-    for (const { stop } of [...(this.stoppers.get(run.id) || [])]) stop();
+    this.stopProcesses(run);
     for (const s of run.steps) if (s.status === 'running') s.status = 'stopped';
     this.onRunUpdate(run);
   }
 
   async shutdown() {
+    this.closing = true;
     const each = (key) => { for (const set of this.stoppers.values()) for (const e of [...set]) e[key](); };
     each('stop');
     for (let t = 0; this.stoppers.size && t < KILL_GRACE_MS; t += 50) await new Promise((r) => setTimeout(r, 50));
@@ -648,14 +686,14 @@ class Orchestrator {
     const emit = throttle((out) => { if (step.status === 'running') this.onStepOutput(run.id, step.id, out); }, 250);
     const onChunk = (out) => { step.output = out; emit(out); };
     const registerStop = (stop, kill) => this.registerStop(run.id, stop, kill);
-    const cwd = step.web ? scratchDir() : run.workCwd;
+    const cwd = step.cwd || (step.web ? scratchDir() : run.workCwd);
 
-    const canWrite = step.role === 'coder' || step.role === 'fixer';
+    const canWrite = step.write ?? (step.role === 'coder' || step.role === 'fixer');
     let result;
     if (step.agentId === 'mock') {
       result = await runMockStep(step, run, onChunk, registerStop);
     } else if (step.agentId === 'shell') {
-      result = await spawnCommand({ cmd: step.cmd || run.testCmd, cwd, shell: true, onChunk, registerStop });
+      result = await spawnCommand({ cmd: step.cmd || run.testCmd, cwd, shell: true, env: step.env, onChunk, registerStop });
     } else if (step.agentId.startsWith('api:')) {
       const conn = this.getConnection(step.agentId.slice(4));
       if (!conn) throw new Error('API key của bước này đã bị xoá.');
@@ -673,7 +711,7 @@ class Orchestrator {
       });
     }
 
-    if (canWrite && run.worktreePath) {
+    if (canWrite && run.worktreePath && !step.cwd) { // node graph có worktree và commit riêng
       try { saveCheckpoint(run, step); } catch (err) { result.output += `\n[Không lưu được điểm khôi phục] ${err.message}`; }
     }
     step.output = result.output;
@@ -699,6 +737,7 @@ class Orchestrator {
   }
 
   startPlanning(run) {
+    if (run.kind === 'graph') return this.graph.start(run);
     return this.guard(run, 'Lỗi khi lập kế hoạch', () => this.plan(run));
   }
 
@@ -874,6 +913,7 @@ class Orchestrator {
     // Đổi trạng thái ngay: runPlan bỏ qua run đang "stopped".
     Object.assign(run, this.settingsFrom(channel), { status: 'running', summary: '', finishedAt: null, notes: [...(run.notes || []), ...(note ? [note] : [])] });
 
+    if (run.kind === 'graph') { this.graph.reopen(run, note); return this.graph.start(run); }
     if (run.kind === 'ask') return this.startAsk(run);
     if (run.kind === 'research') return this.startResearch(run);
     const coders = run.steps.filter((s) => s.role === 'coder');
@@ -925,6 +965,7 @@ class Orchestrator {
   }
 
   executePlan(run) {
+    if (run.kind === 'graph') return this.graph.start(run);
     return this.guard(run, 'Pipeline lỗi', () => this.runPlan(run));
   }
 

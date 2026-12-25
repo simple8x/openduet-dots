@@ -81,6 +81,15 @@ while sleep 1; do cat $S/memory.current; done | sort -n | tail -1
 ```
 RAM mỗi worker ≈ đỉnh − nền. Lặp với 2–3 việc khác nhau, lấy giá trị lớn nhất. Gợi ý: `OPENDUET_MAX_CONCURRENT = floor((RAM trống của VPS − nền − dự phòng) / RAM mỗi worker)`; con số cuối do bạn chọn.
 
+## Graph nhiều agent
+`/graph <mục tiêu>` (hoặc chọn 🕸 Graph): Planner đề xuất đồ thị, bạn duyệt đúng bản đó, các node không phụ thuộc nhau chạy song song.
+- Mỗi node một git worktree. Sửa file ngoài phạm vi `writes` thì cả lần thử bị từ chối. Node chỉ đọc bị bỏ mọi thay đổi.
+- Lệnh kiểm tra chạy trên checkout sạch của đúng commit. Kết quả: `CONFIRMED`, `UNKNOWN`, `CONFLICT`, `BLOCKED`. Khác `CONFIRMED` thì phải xác nhận rõ mới Merge / tạo PR được.
+- **Đặt "Lệnh test" cho Dot**: không có lệnh kiểm tra nào thì kết quả tối đa là `UNKNOWN`. Ở `full_auto`, check do Planner tự đề xuất không được chạy.
+- Crash hoặc restart: bấm **Chạy tiếp**, node đã xong không chạy lại.
+- `/graph #<domain> ...` dùng gói trong `domains/<id>/domain.json`. Thêm domain không phải sửa lõi.
+- Bằng chứng: `GET /api/runs/<id>/evidence`. Thiết kế và giới hạn: `docs/ORCHESTRATION.md`.
+
 ## Sandbox (Linux)
 Có `bubblewrap` thì agent CLI, lệnh test và git đều chạy trong sandbox: không thấy `data/` (API key, PIN), không sửa được mã nguồn server, không đọc được môi trường của server. Sandbox **không** chặn mạng và không che phần còn lại của home (SSH key, đăng nhập CLI), nên vẫn nên dùng user hoặc VPS riêng. macOS/Windows chưa có sandbox.
 
@@ -92,6 +101,8 @@ Có `bubblewrap` thì agent CLI, lệnh test và git đều chạy trong sandbox
 | `OPENDUET_LOGIN_MAX_FAILS` + `OPENDUET_LOGIN_LOCK_SEC` | Khoá IP khi nhập sai PIN. **Tắt** cho tới khi đặt cả hai. Sau reverse proxy, mọi người dùng chung một IP. |
 | `OPENDUET_STEP_TIMEOUT_SEC` | Giới hạn thời gian mỗi bước (số nguyên ≥ 1; giá trị sai thì server không khởi động). Không đặt = không giới hạn. |
 | `OPENDUET_MAX_CONCURRENT` | Số agent chạy cùng lúc trên toàn hệ thống (lệnh test và agent mock không tính). Số nguyên ≥ 1; giá trị sai thì server không khởi động. Không đặt = không giới hạn. |
+| `OPENDUET_GRAPH_MAX_NODES` | Số node tối đa một graph. Không đặt = không giới hạn. |
+| `OPENDUET_AUTO_RESUME=1` | Tự chạy tiếp graph bị ngắt khi server khởi động lại (có thể tự tiêu token). Mặc định tắt. Lần bị ngắt vẫn trừ vào số lần thử của node. |
 | `OPENDUET_SANDBOX` | `auto` (mặc định: bật nếu có thể), `required` (không có sandbox thì không khởi động), `off`. |
 | `OPENDUET_TRUST_PROXY=1` | Chỉ bật khi đứng sau reverse proxy **tự đặt** `X-Forwarded-Host` (ghi đè giá trị từ client). Dùng để kiểm tra Origin cho trình duyệt không gửi `Sec-Fetch-Site`. Mặc định tắt. |
 | `OPENDUET_TRUST_LOCAL=1` | Bỏ qua PIN trên chính máy này. **Không** bật khi có reverse proxy phía trước (VPS). |

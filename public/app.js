@@ -21,7 +21,7 @@ const el = (id) => document.getElementById(id);
 const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const md = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*]+)\*/g, '<em>$1</em>');
 const fmtTime = (iso) => { try { return new Date(iso).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }); } catch { return ''; } };
-const runStatusText = (s) => ({ pending_start: 'Chờ bắt đầu', planning: 'Đang lập kế hoạch', pending_plan_approval: 'Chờ duyệt Plan', running: 'Đang điều phối', await_merge: 'Chờ Merge', merged: 'Đã Merge', done: 'Hoàn tất', failed: 'Lỗi', stopped: 'Đã dừng', rejected: 'Đã huỷ' })[s] || s;
+const runStatusText = (s) => ({ pending_start: 'Chờ bắt đầu', planning: 'Đang lập kế hoạch', pending_plan_approval: 'Chờ duyệt Plan', await_gate: 'Chờ bạn quyết định', running: 'Đang điều phối', await_merge: 'Chờ Merge', merged: 'Đã Merge', done: 'Hoàn tất', failed: 'Lỗi', stopped: 'Đã dừng', rejected: 'Đã huỷ' })[s] || s;
 const stepIcon = (s) => ({ waiting: '⏸', running: '⏳', done: '✅', failed: '❌', stopped: '⏹', reverted: '↩' })[s] || '•';
 
 async function api(url, opts = {}) {
@@ -162,7 +162,7 @@ el('conn-form').addEventListener('submit', async (e) => {
 function renderDots() {
   const box = el('dot-list');
   box.innerHTML = '';
-  const waits = ['pending_start', 'pending_plan_approval', 'await_merge'];
+  const waits = ['pending_start', 'pending_plan_approval', 'await_gate', 'await_merge'];
   for (const d of store.dots) {
     const cnt = d.id === 'everything'
       ? store.runs.filter((r) => waits.includes(r.status)).length
@@ -192,7 +192,7 @@ function renderDots() {
 }
 
 function renderPendingBar() {
-  const waits = ['pending_start', 'pending_plan_approval', 'await_merge'];
+  const waits = ['pending_start', 'pending_plan_approval', 'await_gate', 'await_merge'];
   const list = store.activeDotId === 'everything'
     ? store.runs.filter((r) => waits.includes(r.status))
     : store.runs.filter((r) => r.channelId === store.activeDotId && waits.includes(r.status));
@@ -228,6 +228,17 @@ function tokenText(run) {
   return sum('requests') ? `Token API: vào ${sum('input').toLocaleString('vi-VN')} (cache ${sum('cached').toLocaleString('vi-VN')}), ra ${sum('output').toLocaleString('vi-VN')}` : '';
 }
 
+// Đồ thị dạng danh sách: đọc được trên điện thoại. Trước khi duyệt phải thấy đủ prompt, phạm vi ghi và lệnh sẽ chạy.
+function buildGraph(run) {
+  const g = run.graph;
+  const icon = { waiting: '⚪', running: '🔄', integrating: '🔄', done: '✅', failed: '❌', blocked: '⛔', await_gate: '✋' };
+  const box = document.createElement('div');
+  box.className = 'graph-box';
+  const open = new Set([...document.querySelectorAll(`[data-run-id="${run.id}"] .graph-box details[open]`)].map((d) => d.dataset.node));
+  box.innerHTML = `${run.verdict ? `<div class="verdict v-${esc(run.verdict.status)}">${esc(run.verdict.status)}</div>` : ''}${g.nodes.map((n) => `<details data-node="${esc(n.id)}"${open.has(n.id) ? ' open' : ''}><summary>${icon[n.status] || '•'} <b>${esc(n.id)}</b> ${esc(n.title)}<small>${esc([n.agent || n.role || n.kind, n.deps.length ? `← ${n.deps.join(', ')}` : '', n.attempt > 1 ? `lần ${n.attempt}` : ''].filter(Boolean).join(' · '))}</small></summary><pre>${esc([n.prompt, n.writes?.length ? `Được ghi: ${n.writes.join(', ')}` : '', n.cmd ? `Lệnh: ${n.cmd}` : '', ...(n.checks || []).map((c) => `Check: ${c.cmd}`), n.feedback ? `Lỗi: ${n.feedback}` : ''].filter(Boolean).join('\n'))}</pre></details>`).join('')}<div class="run-meta">Kiểm tra cuối: ${esc(g.acceptance.map((c) => c.cmd).join(' ; ') || 'KHÔNG CÓ → kết quả tối đa là UNKNOWN')}</div>`;
+  return box;
+}
+
 function buildRunCard(run) {
   const card = document.createElement('div');
   card.className = `run-card status-${run.status}`;
@@ -235,6 +246,7 @@ function buildRunCard(run) {
   const meta = [...(run.kind === 'ask' ? ['planner'] : run.kind === 'fix' ? ['coder', 'reviewer'] : run.kind === 'research' ? ['planner', 'coder'] : ROLES).map((role) => `${run.kind === 'ask' ? 'Trả lời' : run.kind === 'research' ? (role === 'planner' ? 'Trưởng nhóm' : 'Nhánh') : role[0].toUpperCase() + role.slice(1)}: ${run.agentLabels?.[role] || run.agents[role]}`), tokenText(run), run.branchName ? `Nhánh: ${run.branchName}` : ''].filter(Boolean).join(' · ');
   card.innerHTML = `<div class="run-head"><div><div class="run-title">${esc(run.title)}</div><div class="run-meta">${esc(meta)}</div></div><span class="run-badge">${esc(runStatusText(run.status))}</span></div><div class="steps-list"></div>${run.diffStat ? `<pre class="diff-stat">${esc(run.diffStat)}</pre>` : ''}${run.summary ? `<div class="run-meta" style="white-space:pre-wrap">${esc(run.summary)}</div>` : ''}<div class="run-actions"></div>`;
   const stepsBox = card.querySelector('.steps-list');
+  if (run.graph) stepsBox.before(buildGraph(run));
   for (const s of run.steps || []) {
     const row = document.createElement('div');
     row.className = 'step-row';
@@ -253,15 +265,21 @@ function buildRunCard(run) {
     stepsBox.appendChild(row);
   }
   const actions = card.querySelector('.run-actions');
-  const addAct = (label, cls, act, ask) => {
+  const addAct = (label, cls, act, ask, extra = {}) => {
     const b = document.createElement('button'); b.className = `btn small ${cls}`; b.textContent = label;
-    b.addEventListener('click', async () => { const note = ask ? prompt(ask, '') : ''; if (note === null) return; b.disabled = true; try { await api(`/api/runs/${run.id}/${act}`, { method: 'POST', body: JSON.stringify({ note }) }); } catch (e) { alert(e.message); b.disabled = false; } });
+    b.addEventListener('click', async () => { const note = ask ? prompt(ask, '') : ''; if (note === null) return; const v = run.verdict?.status; if (run.graph && ['merge', 'pr'].includes(act) && v && v !== 'CONFIRMED') { if (!confirm(`Kết quả là ${v}, CHƯA được xác nhận:\n- ${run.verdict.reasons.join('\n- ')}\n\nVẫn tiếp tục?`)) return; extra = { accept: v }; } b.disabled = true; try { await api(`/api/runs/${run.id}/${act}`, { method: 'POST', body: JSON.stringify({ note, ...extra }) }); } catch (e) { alert(e.message); b.disabled = false; } });
     actions.appendChild(b);
   };
   if (run.status === 'pending_start') { addAct('🚀 Bắt đầu lập kế hoạch', 'btn-approve', 'start_plan'); addAct('Huỷ', 'btn-danger', 'reject'); }
-  else if (run.status === 'pending_plan_approval') { addAct('✓ Duyệt kế hoạch & Tự chạy', 'btn-approve', 'approve_plan'); addAct('Huỷ', 'btn-danger', 'reject'); }
+  else if (run.status === 'pending_plan_approval') { addAct('✓ Duyệt kế hoạch & Tự chạy', 'btn-approve', 'approve_plan', '', { digest: run.graph?.digest }); addAct('Huỷ', 'btn-danger', 'reject'); }
   else if (run.status === 'planning' || run.status === 'running') { addAct('⏹ Dừng', 'btn-danger', 'stop'); }
-  else if (run.status === 'await_merge') { addAct('🔀 Merge', 'btn-approve', 'merge'); addAct('💬 Góp ý', 'btn-ghost', 'resume', 'Cần agent sửa gì thêm trong nhánh này?'); addAct('🔗 Tạo PR', 'btn-ghost', 'pr'); addAct('🗑 Huỷ nhánh', 'btn-danger', 'discard'); }
+  else if (run.status === 'await_gate') {
+    for (const n of (run.graph?.nodes || []).filter((x) => x.status === 'await_gate')) {
+      addAct(`✓ ${n.title}`, 'btn-approve', 'gate', `${n.prompt || n.title}\n\nGhi chú cho các node sau (có thể để trống):`, { nodeId: n.id, decision: 'approve' });
+      addAct(`✗ ${n.title}`, 'btn-danger', 'gate', 'Lý do từ chối:', { nodeId: n.id, decision: 'reject' });
+    }
+    addAct('⏹ Dừng', 'btn-ghost', 'stop');
+  } else if (run.status === 'await_merge') { addAct('🔀 Merge', 'btn-approve', 'merge'); addAct('💬 Góp ý', 'btn-ghost', 'resume', 'Cần agent sửa gì thêm trong nhánh này?'); addAct('🔗 Tạo PR', 'btn-ghost', 'pr'); addAct('🗑 Huỷ nhánh', 'btn-danger', 'discard'); }
   else if (run.status === 'failed' || run.status === 'stopped') {
     addAct('▶ Chạy tiếp', 'btn-approve', 'resume', 'Ghi chú thêm cho agent (có thể để trống):');
     if (run.worktreePath) addAct('🗑 Dọn nhánh cô lập', 'btn-danger', 'discard');

@@ -1,0 +1,31 @@
+{
+  "label": "PDF → KiCad",
+  "contract": "Đầu vào: input/schematic.pdf. Kết nối điện phải truy được về trang PDF. Không suy đoán: điều không đọc được ghi vào \"unknown\". Không tự nhận mạch là đúng; chỉ validator và kicad-cli được kết luận.",
+  "requires": ["node", "pdftotext", "kicad-cli"],
+  "agents": {
+    "extractor": { "role": "coder", "persona": "Đọc schematic PDF, ghi netlist có nguồn gốc theo trang. Làm độc lập, không đoán." },
+    "librarian": { "role": "researcher", "persona": "Tra datasheet: chân linh kiện, footprint. Mỗi ý kèm URL nguồn." },
+    "schematic": { "role": "coder", "persona": "Viết .kicad_sch đúng theo netlist đã đối chiếu." }
+  },
+  "nodes": [
+    { "id": "pdf-text", "kind": "tool", "title": "Tách chữ khỏi PDF", "cmd": "kicad-cli sch erc --help >/dev/null 2>&1 || { echo 'Cần KiCad 8 trở lên: kicad-cli chưa có lệnh sch erc'; exit 127; }; mkdir -p work && pdftotext -layout input/schematic.pdf work/schematic.txt", "writes": ["work/schematic.txt"] },
+    { "id": "extract-a", "agent": "extractor", "title": "Trích netlist, bản A", "deps": ["pdf-text"], "writes": ["work/netlist-a.json"],
+      "prompt": "Đọc input/schematic.pdf (và work/schematic.txt). Ghi work/netlist-a.json dạng {\"components\":[{\"ref\":\"R1\",\"value\":\"10k\",\"page\":1}],\"nets\":[{\"name\":\"VCC\",\"pins\":[\"R1.1\",\"U1.8\"],\"page\":1}],\"unknown\":[\"mô tả điều không đọc được\"]}. Mỗi linh kiện và net phải có page.",
+      "checks": [{ "name": "định dạng bản A", "cmd": "node \"$OD_DOMAIN_DIR/netlist.js\" validate work/netlist-a.json" }] },
+    { "id": "extract-b", "agent": "extractor", "title": "Trích netlist, bản B độc lập", "deps": ["pdf-text"], "writes": ["work/netlist-b.json"],
+      "prompt": "Đọc input/schematic.pdf từ đầu, theo thứ tự linh kiện rồi lần theo từng dây (bắt đầu từ trang cuối). Ghi work/netlist-b.json dạng {\"components\":[{\"ref\":\"R1\",\"value\":\"10k\",\"page\":1}],\"nets\":[{\"name\":\"VCC\",\"pins\":[\"R1.1\",\"U1.8\"],\"page\":1}],\"unknown\":[\"mô tả điều không đọc được\"]}. Mỗi linh kiện và net phải có page.",
+      "checks": [{ "name": "định dạng bản B", "cmd": "node \"$OD_DOMAIN_DIR/netlist.js\" validate work/netlist-b.json" }] },
+    { "id": "compare", "kind": "tool", "title": "Đối chiếu hai bản", "deps": ["extract-a", "extract-b"], "cmd": "node \"$OD_DOMAIN_DIR/netlist.js\" compare work/netlist-a.json work/netlist-b.json work/compare.json", "writes": ["work/compare.json"] },
+    { "id": "parts", "agent": "librarian", "title": "Tra linh kiện", "deps": ["compare"], "prompt": "Với các linh kiện trong kết quả đối chiếu, tra datasheet: số chân, tên chân, footprint đề xuất. Nêu rõ mâu thuẫn với netlist." },
+    { "id": "approve-netlist", "kind": "gate", "title": "Duyệt netlist", "deps": ["compare", "parts"], "prompt": "Netlist chuẩn phải do bạn chốt. Xem kết quả node compare và parts. Ghi rõ cách xử lý từng điểm CONFLICT / UNKNOWN." },
+    { "id": "freeze", "agent": "extractor", "title": "Chốt netlist", "deps": ["compare", "approve-netlist"], "writes": ["work/netlist.json"],
+      "prompt": "Ghi work/netlist.json: lấy phần hai bản khớp nhau trong work/compare.json, và phần mâu thuẫn đúng theo quyết định của người duyệt. Không tự quyết phần người duyệt chưa nói tới: đưa vào unknown.",
+      "checks": [{ "name": "định dạng netlist chốt", "cmd": "node \"$OD_DOMAIN_DIR/netlist.js\" validate work/netlist.json" }] },
+    { "id": "schematic", "agent": "schematic", "title": "Viết schematic KiCad", "deps": ["freeze", "parts"], "writes": ["kicad/**"], "prompt": "Viết kicad/design.kicad_sch (KiCad 8+) đúng theo work/netlist.json, gán footprint theo kết quả tra linh kiện." }
+  ],
+  "acceptance": [
+    { "name": "không còn UNKNOWN trong netlist", "cmd": "node \"$OD_DOMAIN_DIR/netlist.js\" complete work/netlist.json" },
+    { "name": "KiCad ERC", "cmd": "kicad-cli sch erc --exit-code-violations -o /dev/stdout kicad/design.kicad_sch" },
+    { "name": "netlist KiCad khớp netlist đã chốt", "cmd": "t=$(mktemp) && kicad-cli sch export netlist --format kicadsexpr -o \"$t\" kicad/design.kicad_sch && node \"$OD_DOMAIN_DIR/netlist.js\" match work/netlist.json \"$t\"; r=$?; rm -f \"$t\"; exit $r" }
+  ]
+}
