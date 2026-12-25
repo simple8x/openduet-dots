@@ -1,6 +1,6 @@
 {
   "name": "openduet-dots",
-  "version": "3.5.10",
+  "version": "3.5.11",
   "description": "Multi-Dot autonomous agents with isolated browser, background scheduler, and repo orchestration (PC + Android PWA)",
   "main": "server.js",
   "scripts": {

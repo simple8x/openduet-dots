@@ -149,7 +149,7 @@ async function listModels(conn, signal) {
 
 // ---------- Công cụ file ----------
 // Thông báo lỗi gửi cho model: ngắn, không kèm đường dẫn tuyệt đối của máy chủ.
-const FS_ERRORS = { ENOENT: 'không có file này', EISDIR: 'đây là thư mục, không phải file', EACCES: 'không có quyền truy cập', EPERM: 'không có quyền truy cập', ENOTDIR: 'một phần đường dẫn không phải thư mục', ENAMETOOLONG: 'tên file quá dài', ELOOP: 'symlink lặp vòng' };
+const FS_ERRORS = { ENOENT: 'không có file này', EISDIR: 'đây là thư mục, không phải file', EACCES: 'không có quyền truy cập', EPERM: 'không có quyền truy cập', ENOTDIR: 'một phần đường dẫn không phải thư mục', ENAMETOOLONG: 'tên file quá dài', ELOOP: 'symlink lặp vòng', ENOSPC: 'hết dung lượng đĩa, nội dung cũ được giữ nguyên', EDQUOT: 'hết hạn mức đĩa, nội dung cũ được giữ nguyên' };
 const toolError = (err) => FS_ERRORS[err?.code] || String(err?.message || err).slice(0, 300);
 // Mọi tên .env* (.env, .env.local, .envrc của direnv...) đều là bí mật, trừ file mẫu.
 const isSecretFile = (name) => /^\.env/i.test(name) && !/^\.env\.(example|sample|template)$/i.test(name);
@@ -308,9 +308,21 @@ function readAllFd(fd, max) {
   }
   return Buffer.concat(chunks, total);
 }
-function writeAllFd(fd, data) {
-  for (let off = 0; off < data.length;) off += fs.writeSync(fd, data, off, data.length - off, off);
+function writeAllFd(fd, data, from = 0, to = data.length) {
+  for (let off = from; off < to;) off += fs.writeSync(fd, data, off, to - off, off);
 }
+// Chép size byte đầu của src sang dst theo khối. Lỗi nếu src ngắn hơn (bị cắt giữa chừng).
+function copyFd(src, dst, size) {
+  const buf = Buffer.allocUnsafe(SEARCH_CHUNK);
+  for (let pos = 0; pos < size;) {
+    const n = fs.readSync(src, buf, 0, Math.min(SEARCH_CHUNK, size - pos), pos);
+    if (n === 0) throw new Error('File đổi kích thước trong lúc sao lưu.');
+    for (let off = 0; off < n;) off += fs.writeSync(dst, buf, off, n - off, pos + off);
+    pos += n;
+  }
+}
+// O_PATH (Linux, không có trong fs.constants): fd chỉ để định danh, không cần quyền đọc, dùng được cho cả symlink/FIFO.
+const O_PATH = 0o10000000;
 
 class FileTools {
   constructor(cwd, canWrite, { searchMaxFileBytes = 0, editMaxFileBytes = 0 } = {}) {
@@ -441,26 +453,29 @@ class FileTools {
 
   // Gỡ entry `name` trong thư mục dfd nếu nó vẫn đúng là file đang thấy lúc kiểm tra và thư mục cha còn trong repo.
   // Chuyển entry vào tên tạm ở gốc repo qua fd gốc đã kiểm tra, so lại: khớp mới unlink, không khớp thì trả về chỗ cũ.
-  // v4.8.2: kiểm tra thư mục cha cả trước lần nhìn đầu và sau khi chuyển (chặn ra/vào/ra với cùng một file ngoài repo),
-  // so thêm kiểu và mtime (inode của file vừa bị xoá có thể được cấp lại ngay cho entry mới).
+  // v4.8.3: ghim file bằng fd O_PATH và hỏi kernel đường dẫn của CHÍNH file đó (một lần đọc, không ghép từ nhiều lần nhìn):
+  // file ngoài repo không bao giờ qua được bước này, nên thư mục cha ra/vào bao nhiêu lần cũng không xoá nhầm nó.
+  // fd còn mở thì inode không bị cấp lại cho entry khác, nên so inode sau khi chuyển là đủ.
   // Chỉ dùng cho delete_file theo yêu cầu (v4.8.1 bỏ đường dọn file vừa tạo, vốn không kiểm tra thư mục cha).
   unlinkAtIfSame(dfd, name) {
-    const { O_RDONLY, O_DIRECTORY } = fs.constants;
+    const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
     const shown = path.join(this.root, name);
     const changed = (note = '') => new Error(`Không xoá "${name.slice(0, 200)}": đường dẫn đổi trong lúc xoá; không xoá gì.${note}`);
     const inside = (fd) => { try { this.checkReal(fs.readlinkSync(`/proc/self/fd/${fd}`), () => { throw changed(); }); return true; } catch { return false; } };
     const rootFd = this.openChecked(this.root, O_RDONLY | O_DIRECTORY, { dir: true, shown });
+    let pin = null;
     try {
       const entry = `/proc/self/fd/${dfd}/${name}`;
       if (!inside(dfd)) throw changed();
-      const before = fs.lstatSync(entry);
+      pin = fs.openSync(entry, O_PATH | O_NOFOLLOW);
+      const before = fs.fstatSync(pin);
       if (before.isDirectory()) throw Object.assign(new Error('Là thư mục, không phải file.'), { code: 'EISDIR' });
-      if (!inside(dfd)) throw changed(); // thư mục cha phải còn trong repo (v4.8.1: luôn bắt buộc)
+      if (!inside(pin) || !inside(dfd)) throw changed(); // chính file này, rồi thư mục cha, phải đang ở trong repo
       const tmpName = `.openduet-del-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
       const tmp = `/proc/self/fd/${rootFd}/${tmpName}`;
       fs.renameSync(entry, tmp);
       const after = fs.lstatSync(tmp, { throwIfNoEntry: false });
-      const same = after && after.ino === before.ino && after.dev === before.dev && after.mtimeMs === before.mtimeMs && !after.isDirectory();
+      const same = after && after.ino === before.ino && after.dev === before.dev;
       if (!same || !inside(rootFd) || !inside(dfd)) {
         try {
           if (after?.isDirectory()) {
@@ -480,16 +495,61 @@ class FileTools {
       }
       fs.unlinkSync(tmp);
     } finally {
+      if (pin !== null) fs.closeSync(pin);
       fs.closeSync(rootFd);
+    }
+  }
+
+  // Thay nội dung file đã mở (fd O_RDWR đã qua openChecked) mà không lúc nào mất bản cũ (v4.8.3):
+  // sao lưu bền (fsync) ở gốc repo -> ghi phần dài thêm -> ghi đè phần cũ -> cắt đuôi -> fsync -> bỏ bản sao lưu.
+  // Không đủ chỗ sao lưu thì từ chối, chưa đụng tới file. Lỗi giữa chừng thì phục hồi; phục hồi cũng lỗi thì giữ bản sao lưu.
+  // Không dùng "ghi file tạm rồi rename đè": rename làm theo tên, nên nếu thư mục cha vừa bị chuyển ra ngoài repo
+  // thì sẽ đè mất file ngoài repo (O5). Ghi qua fd luôn vào đúng file đã kiểm tra, và giữ inode, quyền, hardlink.
+  replaceContent(fd, data) {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) {
+      try { writeAllFd(fd, data); } catch (err) { try { fs.ftruncateSync(fd, 0); } catch { /* báo lỗi gốc */ } throw err; }
+      return;
+    }
+    const { O_RDONLY, O_RDWR, O_CREAT, O_EXCL, O_DIRECTORY } = fs.constants;
+    const name = `.openduet-bak-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const rootFd = HAS_PROC_FD ? this.openChecked(this.root, O_RDONLY | O_DIRECTORY, { dir: true }) : null;
+    const file = rootFd === null ? path.join(this.root, name) : `/proc/self/fd/${rootFd}/${name}`;
+    let bak = null;
+    let keep = false;
+    try {
+      bak = fs.openSync(file, O_RDWR | O_CREAT | O_EXCL, 0o600);
+      copyFd(fd, bak, size);
+      fs.fsyncSync(bak);
+      if (rootFd !== null) try { fs.fsyncSync(rootFd); } catch { /* filesystem không hỗ trợ fsync thư mục */ }
+      try {
+        writeAllFd(fd, data, size); // phần dài thêm trước: hết đĩa ở đây thì phần cũ chưa bị đụng tới
+        writeAllFd(fd, data, 0, Math.min(size, data.length));
+        fs.ftruncateSync(fd, data.length);
+        fs.fsyncSync(fd);
+      } catch (err) {
+        try {
+          fs.ftruncateSync(fd, size); // trả lại chỗ của phần dài thêm trước khi phục hồi
+          copyFd(bak, fd, size);
+          fs.fsyncSync(fd);
+        } catch {
+          keep = true;
+          throw new Error(`Ghi lỗi (${err.code || err.message}) và không phục hồi được file; bản cũ nguyên vẹn ở "${name}" tại gốc repo.`);
+        }
+        throw err;
+      }
+    } finally {
+      if (bak !== null) { fs.closeSync(bak); if (!keep) try { fs.unlinkSync(file); } catch { /* chỉ còn thừa bản sao lưu */ } }
+      if (rootFd !== null) fs.closeSync(rootFd);
     }
   }
 
   // Ghi: file có sẵn thì mở không cắt; chưa có thì tạo bằng O_EXCL trong thư mục cha đã kiểm tra
   // (O_EXCL không đi theo symlink, nên không thể tạo file ở nơi khác).
   openForWrite(abs) {
-    const { O_WRONLY, O_CREAT, O_EXCL } = fs.constants;
+    const { O_WRONLY, O_RDWR, O_CREAT, O_EXCL } = fs.constants;
     for (let i = 0; ; i++) {
-      try { return this.openChecked(abs, O_WRONLY); } catch (err) { if (err.code !== 'ENOENT' || i >= 2) throw err; }
+      try { return this.openChecked(abs, O_RDWR); } catch (err) { if (err.code !== 'ENOENT' || i >= 2) throw err; }
       const dfd = this.openParentDir(abs, true);
       const target = dfd === null ? abs : `/proc/self/fd/${dfd}/${path.basename(abs)}`;
       try { return this.openChecked(target, O_WRONLY | O_CREAT | O_EXCL, { shown: abs }); } catch (err) { if (err.code !== 'EEXIST' || i >= 2) throw err; } finally { if (dfd !== null) fs.closeSync(dfd); }
@@ -601,9 +661,9 @@ class FileTools {
     }
     if (name === 'write_file') {
       if (typeof a.content !== 'string') throw new Error('Thiếu content.');
-      // Mở không cắt (không O_TRUNC), kiểm tra lại đường dẫn thật, rồi mới xoá nội dung cũ và ghi.
+      // Mở không cắt (không O_TRUNC), kiểm tra lại đường dẫn thật, rồi mới thay nội dung.
       const fd = this.openForWrite(abs);
-      try { fs.ftruncateSync(fd, 0); writeAllFd(fd, Buffer.from(a.content, 'utf8')); } finally { fs.closeSync(fd); }
+      try { this.replaceContent(fd, Buffer.from(a.content, 'utf8')); } finally { fs.closeSync(fd); }
       return 'Đã ghi.';
     }
     if (name === 'edit_file') {
@@ -622,11 +682,7 @@ class FileTools {
         if (a.old_text) for (let i = text.indexOf(a.old_text); i !== -1; i = text.indexOf(a.old_text, i + a.old_text.length)) count++;
         if (count !== 1 || typeof a.new_text !== 'string') throw new Error(`old_text phải khớp đúng 1 chỗ (đang khớp ${count}) và cần new_text.`);
         const out = Buffer.from(text.replace(a.old_text, () => a.new_text), 'utf8');
-        // Ghi đè rồi mới cắt đuôi: ghi lỗi giữa chừng (hết đĩa) thì các khối cũ vẫn còn để trả lại nội dung cũ.
-        try { writeAllFd(fd, out); fs.ftruncateSync(fd, out.length); } catch (err) {
-          try { writeAllFd(fd, buf); fs.ftruncateSync(fd, buf.length); } catch { /* đĩa lỗi hẳn: vẫn báo lỗi gốc */ }
-          throw err;
-        }
+        this.replaceContent(fd, out);
         return 'Đã sửa.';
       });
     }
