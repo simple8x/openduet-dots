@@ -1,550 +1,276 @@
 'use strict';
-
-const store = {
-  dots: [],
-  messages: [],
-  runs: [],
-  routines: [],
-  agents: [],
-  connections: [],
-  providers: [],
-  hasPlaywright: false,
-  urls: { local: '', lan: [], tailscale: [] },
-  pin: null,
-  activeDotId: 'everything',
-  activeTab: 'chat',
-  activeLog: null,
-  es: null,
+// Giao diện v5: chat để bàn, Tasks để theo dõi. Mọi dữ liệu từ server được gán bằng textContent (không innerHTML).
+const $ = (s, el = document) => el.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
 };
+const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+let S = null;
+let replyTo = null;
+let tab = 'tasks';
 
-const el = (id) => document.getElementById(id);
-const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const md = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*]+)\*/g, '<em>$1</em>');
-const fmtTime = (iso) => { try { return new Date(iso).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }); } catch { return ''; } };
-const runStatusText = (s) => ({ pending_start: 'Chờ bắt đầu', planning: 'Đang lập kế hoạch', pending_plan_approval: 'Chờ duyệt Plan', running: 'Đang điều phối', await_merge: 'Chờ Merge', merged: 'Đã Merge', done: 'Hoàn tất', failed: 'Lỗi', stopped: 'Đã dừng', rejected: 'Đã huỷ' })[s] || s;
-const stepIcon = (s) => ({ waiting: '⏸', running: '⏳', done: '✅', failed: '❌', stopped: '⏹', reverted: '↩' })[s] || '•';
-
-async function api(url, opts = {}) {
-  const res = await fetch(url, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts });
+// v5.1: mọi lệnh ghi mang Idempotency-Key. Một hành động logic (cùng phương thức, URL, nội dung) giữ CÙNG khoá cho tới
+// khi server trả lời: bấm đúp hay gửi lại sau lỗi mạng không tạo việc thứ hai. Có câu trả lời thì bỏ khoá; lần bấm sau
+// (hành động mới) lấy khoá mới.
+const pendingKeys = new Map();
+const NO_KEY = new Set(['/api/login', '/api/logout']);
+async function api(method, url, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const action = `${method} ${url} ${payload || ''}`;
+  const write = method !== 'GET' && !NO_KEY.has(url);
+  if (write) {
+    if (!pendingKeys.has(action)) pendingKeys.set(action, newKey());
+    headers['Idempotency-Key'] = pendingKeys.get(action);
+  }
+  let res;
+  try { res = await fetch(url, { method, headers, body: payload, credentials: 'same-origin' }); } catch (err) { throw new Error(`Mất kết nối, bấm lại sẽ dùng cùng khoá: ${err.message}`); }
+  if (write) pendingKeys.delete(action);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (res.status === 401 && url !== '/api/login') { showLogin(); throw new Error('Chưa đăng nhập'); }
+  if (res.status === 503 && data.code === 'recovery_required') { document.body.textContent = `OpenDuet đang ở chế độ phục hồi: trạng thái "${data.recovery.store}" hỏng. ${data.recovery.next}`; throw new Error('recovery'); }
+  if (!res.ok) throw Object.assign(new Error(data.error || `Lỗi ${res.status}`), { data, status: res.status });
   return data;
 }
-function maybeNotify(title, body) {
-  if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
-  const opts = { body: String(body || '').replace(/[*`]/g, '').slice(0, 140), icon: '/icon.svg' };
-  // Chrome Android cấm new Notification(), bắt buộc đi qua service worker.
-  if (navigator.serviceWorker?.controller) navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, opts)).catch(() => {});
-  else try { new Notification(title, opts); } catch (_) {}
-}
+const fail = (err) => alert(err.message);
 
-// Theme & drawers
-if (localStorage.getItem('od_theme')) document.documentElement.setAttribute('data-theme', localStorage.getItem('od_theme'));
-el('theme-toggle-btn').addEventListener('click', () => {
-  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('od_theme', next);
-});
-const closeSidebar = () => { el('sidebar').classList.remove('open'); if (el('config-panel').classList.contains('hidden')) el('backdrop').classList.add('hidden'); };
-el('open-sidebar-btn').addEventListener('click', () => { el('sidebar').classList.add('open'); el('backdrop').classList.remove('hidden'); });
-el('close-sidebar-btn').addEventListener('click', closeSidebar);
-el('backdrop').addEventListener('click', () => { el('sidebar').classList.remove('open'); el('config-panel').classList.add('hidden'); el('backdrop').classList.add('hidden'); });
-
-// Tabs
-document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    store.activeTab = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.tab-pane').forEach((p) => {
-      p.classList.toggle('active', p.id === `tab-${store.activeTab}`);
-      p.classList.toggle('hidden', p.id !== `tab-${store.activeTab}`);
-    });
-    if (store.activeTab === 'browser') loadBrowserTab();
-    if (store.activeTab === 'routines') renderRoutines();
-  });
+function showLogin() { $('#login').hidden = false; $('#app').hidden = true; }
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try { await api('POST', '/api/login', { pin: $('#pin').value }); start(); } catch (err) { $('#login-err').textContent = err.message; }
 });
 
-const ROLES = ['planner', 'coder', 'reviewer'];
-const modelCache = new Map(); // connectionId -> Promise<string[]>
-function fillRoleSelect(role, val = 'auto') {
-  const sel = el(`role-${role}`);
-  const option = (v, label) => `<option value="${esc(v)}">${esc(label)}</option>`;
-  const label = (c) => store.providers.find((p) => p.id === c.provider)?.label || c.provider;
-  sel.innerHTML = option('auto', 'Tự chọn CLI')
-    + `<optgroup label="CLI trên PC">${store.agents.filter((a) => a.installed).map((a) => option(a.id, a.label)).join('')}</optgroup>`
-    + (store.connections.length ? `<optgroup label="Gọi thẳng API">${store.connections.map((c) => option(`api:${c.id}`, `🔑 ${c.name} (${label(c)})`)).join('')}</optgroup>` : '');
-  sel.value = val || 'auto';
-  if (!sel.value) sel.value = 'auto';
-  syncModelInputs();
+// ---------- Chat ----------
+function renderChat() {
+  const box = $('#chat');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.replaceChildren(...S.chat.map((m) => {
+    const task = m.taskId && S.tasks.find((t) => t.id === m.taskId);
+    return el('div', { class: `msg ${m.role}` }, m.text, task ? el('div', {}, el('a', { onclick: () => focusTask(task.id) }, `↳ ${task.title}`)) : null);
+  }));
+  if (atBottom) box.scrollTop = box.scrollHeight;
 }
-const connectionModels = (id, fresh) => {
-  if (fresh || !modelCache.has(id)) {
-    const job = api(`/api/connections/${id}/models`).then((r) => r.models);
-    modelCache.set(id, job);
-    job.catch(() => modelCache.delete(id));
-  }
-  return modelCache.get(id);
-};
-function syncModelInputs() {
-  let anyApi = false;
-  for (const role of ROLES) {
-    const val = el(`role-${role}`).value;
-    const isApi = val.startsWith('api:');
-    anyApi = anyApi || isApi;
-    el(`model-${role}`).classList.toggle('hidden', !isApi);
-    if (!isApi) continue;
-    connectionModels(val.slice(4)).then((models) => {
-      if (el(`role-${role}`).value === val) el(`models-${role}`).innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join('');
-    }).catch((err) => { el('config-status').textContent = `Không tải được danh sách model: ${err.message}`; });
-  }
-  el('api-turns-group').classList.toggle('hidden', !anyApi);
-  el('api-budget-group').classList.toggle('hidden', !anyApi);
+function setReply(task) {
+  replyTo = task ? task.id : null;
+  $('#reply-to').hidden = !task;
+  if (task) { $('#reply-to span').textContent = `Tiếp nối: ${task.title}`; $('#chat-input').focus(); }
 }
-ROLES.forEach((role) => el(`role-${role}`).addEventListener('change', () => { el(`model-${role}`).value = ''; syncModelInputs(); }));
+$('#reply-cancel').addEventListener('click', () => setReply(null));
+$('#chat-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = $('#chat-input');
+  const text = input.value.trim();
+  if (!text) return;
+  try { await api('POST', '/api/chat', { text: replyTo ? `#${replyTo} ${text}` : text }); input.value = ''; setReply(null); } catch (err) { fail(err); }
+});
+$('#chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#chat-form').requestSubmit(); } });
 
-const renderUsage = () => { el('api-used').textContent = `Hôm nay đã dùng ${(store.usage?.dots?.[store.activeDotId] || 0).toLocaleString('vi-VN')} token (chỉ tính phần gọi API, không gồm CLI).`; };
+// ---------- Tasks ----------
+const GROUPS = [['needs_you', 'Cần bạn'], ['working', 'Đang làm'], ['proposed', 'Gợi ý'], ['stopped', 'Đã dừng'], ['done', 'Xong']];
+const STATE_LABEL = Object.fromEntries(GROUPS);
+const repoName = (id) => S.repos.find((r) => r.id === id)?.name || '?';
 
-function renderConnections() {
-  const box = el('conn-list');
-  box.innerHTML = '';
-  for (const c of store.connections) {
-    const row = document.createElement('div');
-    row.className = 'url-row';
-    row.innerHTML = `<span style="min-width:0;overflow-wrap:anywhere"><strong>${esc(c.name)}</strong> <span class="muted small">${esc(c.hint)}<br>${esc(c.baseUrl)}</span></span><span class="row-actions"></span>`;
-    const add = (label, cls, fn) => {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = `btn small ${cls}`; b.textContent = label;
-      b.addEventListener('click', async () => {
-        b.disabled = true;
-        try { el('conn-status').textContent = await fn(); } catch (err) { el('conn-status').textContent = `⚠️ ${err.message}`; }
-        b.disabled = false;
-      });
-      row.querySelector('.row-actions').appendChild(b);
+function taskCard(t) {
+  const node = $('#tpl-task').content.firstElementChild.cloneNode(true);
+  node.id = `t-${t.id}`;
+  node.classList.add(t.state);
+  $('.state', node).textContent = STATE_LABEL[t.state];
+  $('.title', node).textContent = t.title;
+  $('.meta', node).textContent = `${repoName(t.repoId)} · ${t.kind}${t.origin !== 'user' ? ` · ${t.origin === 'schedule' ? 'theo lịch' : 'check-in'}` : ''}`;
+  if (t.question) {
+    const q = $('.question', node);
+    q.hidden = false;
+    $('.q-text', q).textContent = t.question.text;
+    const rec = t.question.options.find((o) => o.id === t.question.recommend);
+    $('.q-why', q).textContent = rec ? `Đề xuất: ${rec.label}. ${t.question.why}` : t.question.why;
+    for (const o of t.question.options) {
+      $('.q-opts', q).append(el('button', { class: o.id === t.question.recommend ? 'rec' : '', title: o.detail, onclick: () => answer(t, o.id, $('.q-note', q).value) }, o.label));
+    }
+  }
+  if (t.blocked) { $('.blocked', node).hidden = false; $('.blocked', node).textContent = t.blocked.reason; }
+  $('.steps', node).append(...t.steps.filter((s) => s.role !== 'backup').map((s, i) => el('li', { class: s.status }, el('a', { onclick: () => showLog(t, i) }, s.title))));
+  $('.result', node).textContent = t.answer || t.result || '';
+  const acts = $('.actions', node);
+  if (t.state === 'proposed') {
+    acts.append(el('button', { class: 'rec', onclick: () => act(t, 'accept') }, 'Nhận'), el('button', { onclick: () => act(t, 'dismiss') }, 'Bỏ'));
+  }
+  if (t.state === 'working') acts.append(el('button', { onclick: () => act(t, 'stop') }, 'Dừng'));
+  if (t.state === 'stopped') acts.append(el('button', { onclick: () => act(t, 'resume') }, 'Chạy tiếp'));
+  if (t.hasDiff) acts.append(el('button', { onclick: () => showDiff(t) }, `Diff ${t.diffStat ? `(${t.diffStat.split('\n').pop().trim()})` : ''}`));
+  if (t.state !== 'proposed') acts.append(el('button', { onclick: () => setReply(t) }, 'Nhắn thêm'));
+  if (t.state === 'done') acts.append(el('button', { title: 'Ghi thành giả thuyết, bạn xác nhận ở Bộ nhớ', onclick: () => feedback(t, 'up') }, '👍'), el('button', { onclick: () => feedback(t, 'down') }, '👎'));
+  if (t.updates.length) acts.append(el('span', { class: 'muted' }, t.updates[t.updates.length - 1].text));
+  return node;
+}
+function renderTasks() {
+  const box = $('#tab-tasks');
+  const sorted = [...S.tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  box.replaceChildren(...GROUPS.map(([st, label]) => {
+    const list = sorted.filter((t) => t.state === st);
+    if (!list.length) return null;
+    return el('div', { class: 'group' }, el('h3', {}, `${label} (${list.length})`), ...list.slice(0, st === 'done' ? 30 : undefined).map(taskCard));
+  }).filter(Boolean));
+  if (!S.tasks.length) box.append(el('p', { class: 'muted' }, S.repos.length ? 'Chưa có việc. Giao việc ở khung chat.' : 'Thêm repo ở Cài đặt rồi giao việc ở khung chat.'));
+}
+function focusTask(id) { switchTab('tasks'); $(`#t-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+
+async function answer(t, choice, note) {
+  try { await api('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice, note }); } catch (err) {
+    if (err.data?.code === 'stale_question' || err.data?.code === 'stale_target') alert(`${err.message} Câu hỏi đã được cập nhật.`); else fail(err);
+    load();
+  }
+}
+const act = (t, op) => api('POST', `/api/tasks/${t.id}/${op}`, {}).catch(fail);
+async function feedback(t, value) {
+  const note = prompt(value === 'up' ? 'Điều gì làm tốt? (tuỳ chọn)' : 'Lần sau nên làm khác thế nào? (tuỳ chọn)') ?? null;
+  if (note === null) return;
+  try { await api('POST', `/api/tasks/${t.id}/feedback`, { value, note }); } catch (err) { fail(err); }
+}
+function modal(title, text) {
+  const w = window.open('', '_blank', 'noopener');
+  if (!w) return alert(text.slice(0, 4000));
+  w.document.title = title;
+  w.document.body.append(Object.assign(w.document.createElement('pre'), { textContent: text }));
+}
+async function showDiff(t) { try { const d = await api('GET', `/api/tasks/${t.id}/diff`); modal(`Diff ${t.title}`, `${d.stat}\n\n${d.diff}`); } catch (err) { fail(err); } }
+async function showLog(t, i) { try { const d = await api('GET', `/api/tasks/${t.id}/log?step=${i}`); modal(d.title, d.output || '(trống)'); } catch (err) { fail(err); } }
+
+// ---------- Bộ nhớ ----------
+function renderMemory() {
+  const m = S.memory;
+  const box = $('#tab-memory');
+  const del = (kind, id) => api('DELETE', `/api/memory/${kind}/${id}`).catch(fail);
+  const goalIn = el('input', { placeholder: 'Mục tiêu của bạn' });
+  const factIn = el('input', { placeholder: 'Điều agent nên biết' });
+  const ruleText = el('input', { placeholder: 'Ghi chú cho luật (tuỳ chọn)' });
+  const cls = el('select', {}, ...['local', 'shared', 'outbound', 'destructive'].map((c) => el('option', { value: c }, { local: 'local: code trong nhánh cô lập', shared: 'shared: merge, sửa thẳng thư mục', outbound: 'outbound: push, PR', destructive: 'destructive: huỷ nhánh' }[c])));
+  const mode = el('select', {}, el('option', { value: 'ask' }, 'Hỏi trước'), el('option', { value: 'allow' }, 'Cho phép'), el('option', { value: 'block' }, 'Chặn'));
+  const repo = el('select', {}, el('option', { value: '' }, 'Mọi repo'), ...S.repos.map((r) => el('option', { value: r.id }, r.name)));
+  box.replaceChildren(
+    el('h3', {}, 'Mục tiêu (chỉ từ lời bạn)'),
+    ...m.goals.map((g) => el('div', { class: 'row' }, el('span', {}, g.text), el('button', { onclick: () => del('goals', g.id) }, 'Xoá'))),
+    el('div', { class: 'row' }, goalIn, el('button', { onclick: () => api('POST', '/api/memory/goals', { text: goalIn.value }).catch(fail) }, 'Thêm')),
+    el('h3', {}, 'Luật (ngoài model; Chặn > Hỏi > Cho phép; push/PR không bao giờ tự làm)'),
+    ...m.rules.map((r) => el('div', { class: 'row' }, el('span', {}, `${r.class} → ${r.mode}${r.repoId ? ` (${repoName(r.repoId)})` : ''}${r.text ? `: ${r.text}` : ''}`), el('button', { onclick: () => del('rules', r.id) }, 'Xoá'))),
+    el('div', { class: 'row' }, cls, mode, repo, ruleText, el('button', { onclick: () => api('POST', '/api/memory/rules', { class: cls.value, mode: mode.value, repoId: repo.value || null, text: ruleText.value }).catch(fail) }, 'Thêm')),
+    el('h3', {}, 'Ghi chú'),
+    ...m.facts.map((f) => el('div', { class: 'row' }, el('span', {}, `${f.status === 'proposed' ? '(giả thuyết) ' : ''}${f.text}`, f.evidence ? el('span', { class: 'muted' }, ` · ${f.evidence}`) : null),
+      f.status === 'proposed' ? el('button', { onclick: () => api('POST', `/api/memory/facts/${f.id}/confirm`).catch(fail) }, 'Đúng') : null,
+      el('button', { onclick: () => del('facts', f.id) }, 'Xoá'))),
+    el('div', { class: 'row' }, factIn, el('button', { onclick: () => api('POST', '/api/memory/facts', { text: factIn.value }).catch(fail) }, 'Thêm')),
+    el('p', { class: 'muted' }, 'Giả thuyết (từ 👍/👎) không vào brief của agent và không đổi luật cho tới khi bạn bấm Đúng.'),
+  );
+}
+
+// ---------- Nhật ký ----------
+let journalEvents = [];
+async function loadJournal() { const j = await api('GET', '/api/journal'); journalEvents = j.events; if (tab === 'journal') renderJournal(); }
+function renderJournal() {
+  const fields = ['type', 'taskId', 'action', 'class', 'from', 'state', 'by', 'decision', 'code', 'count', 'origin'];
+  $('#tab-journal').replaceChildren(el('p', { class: 'muted' }, 'Chỉ ghi sự kiện, không ghi nội dung (prompt, output, tin nhắn).'),
+    el('table', {}, ...journalEvents.slice(-300).reverse().map((e) => el('tr', {}, el('td', {}, e.seq), el('td', {}, e.at.slice(5, 19).replace('T', ' ')), el('td', {}, fields.filter((f) => e[f] !== undefined).map((f) => `${f}=${e[f]}`).join(' '))))));
+}
+
+// ---------- Cài đặt ----------
+function renderSettings() {
+  const box = $('#tab-settings');
+  const s = S.settings;
+  const repoForm = (r = {}) => {
+    const f = { name: el('input', { placeholder: 'tên', value: r.name || '' }), cwd: el('input', { placeholder: '/đường/dẫn/repo', value: r.cwd || '' }), testCmd: el('input', { placeholder: 'lệnh test (vd npm test)', value: r.testCmd || '' }),
+      agent: el('select', {}, el('option', { value: 'auto' }, 'agent: tự chọn'), ...S.agents.filter((a) => a.installed).map((a) => el('option', { value: a.id, selected: r.defaultAgent === a.id }, a.label))),
+      gh: el('input', { type: 'checkbox', checked: (r.connectors || []).includes('github') }),
+      trust: el('select', {}, el('option', { value: '' }, 'tin cậy?'), el('option', { value: 'trusted', selected: r.trust === 'trusted' }, 'tin cậy'), el('option', { value: 'untrusted', selected: r.trust === 'untrusted' }, 'không tin cậy (cần sandbox)')) };
+    const save = () => {
+      const body = { name: f.name.value, cwd: f.cwd.value, testCmd: f.testCmd.value, defaultAgent: f.agent.value, trust: f.trust.value || undefined, connectors: f.gh.checked ? ['git', 'github'] : ['git'] };
+      (r.id ? api('PUT', `/api/repos/${r.id}`, body) : api('POST', '/api/repos', body)).catch(fail);
     };
-    add('Kiểm tra', 'btn-ghost', async () => `✅ ${c.name}: kết nối được, ${(await connectionModels(c.id, true)).length} model.`);
-    add('Đổi key', 'btn-ghost', async () => {
-      const key = el('conn-key').value;
-      if (!key) return 'Dán key mới vào ô API key bên dưới rồi bấm lại "Đổi key".';
-      await api(`/api/connections/${c.id}`, { method: 'PATCH', body: JSON.stringify({ key }) });
-      el('conn-key').value = ''; modelCache.delete(c.id);
-      return `Đã đổi key của ${c.name}.`;
-    });
-    add('Xoá', 'btn-danger', async () => {
-      if (!confirm(`Xoá API key "${c.name}"?`)) return '';
-      await api(`/api/connections/${c.id}`, { method: 'DELETE' });
-      return `Đã xoá ${c.name}.`;
-    });
-    box.appendChild(row);
-  }
-}
-function setConnections(list) {
-  store.connections = list;
-  renderConnections();
-  if (!el('config-panel').classList.contains('hidden')) for (const role of ROLES) fillRoleSelect(role, el(`role-${role}`).value);
-}
-const syncProviderForm = () => {
-  const p = store.providers.find((x) => x.id === el('conn-provider').value);
-  if (!p) return;
-  el('conn-base').placeholder = p.base;
-  el('conn-name').placeholder = p.label;
-  el('conn-key').placeholder = p.keyOptional ? 'Không bắt buộc' : 'Bắt buộc';
-};
-el('conn-provider').addEventListener('change', syncProviderForm);
-el('conn-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    const c = await api('/api/connections', { method: 'POST', body: JSON.stringify({ provider: el('conn-provider').value, name: el('conn-name').value, key: el('conn-key').value, baseUrl: el('conn-base').value }) });
-    for (const id of ['conn-name', 'conn-key', 'conn-base']) el(id).value = '';
-    el('conn-status').textContent = `Đã lưu ${c.name}. Bấm "Kiểm tra" để thử, rồi chọn ở Planner / Coder / Reviewer.`;
-  } catch (err) { el('conn-status').textContent = `⚠️ ${err.message}`; }
-});
-
-function renderDots() {
-  const box = el('dot-list');
-  box.innerHTML = '';
-  const waits = ['pending_start', 'pending_plan_approval', 'await_merge'];
-  for (const d of store.dots) {
-    const cnt = d.id === 'everything'
-      ? store.runs.filter((r) => waits.includes(r.status)).length
-      : store.runs.filter((r) => r.channelId === d.id && waits.includes(r.status)).length;
-    const btn = document.createElement('button');
-    btn.className = 'channel-item' + (d.id === store.activeDotId ? ' active' : '');
-    btn.innerHTML = `
-      <div class="channel-item-left">
-        <span class="dot-avatar" style="background:${esc(d.color || '#38bdf8')}"></span>
-        <div style="min-width:0">
-          <div class="channel-item-name">${esc(d.name)}</div>
-          <div class="channel-item-sub">${esc(d.persona || d.cwd || '')}</div>
-        </div>
-      </div>
-      ${cnt ? `<span class="badge-count">${cnt}</span>` : ''}
-    `;
-    btn.addEventListener('click', () => {
-      store.activeDotId = d.id;
-      renderAll();
-      closeSidebar();
-      if (store.activeTab === 'browser') loadBrowserTab();
-      if (store.activeTab === 'routines') renderRoutines();
-      if (!el('config-panel').classList.contains('hidden')) loadConfigPanel();
-    });
-    box.appendChild(btn);
-  }
-}
-
-function renderPendingBar() {
-  const waits = ['pending_start', 'pending_plan_approval', 'await_merge'];
-  const list = store.activeDotId === 'everything'
-    ? store.runs.filter((r) => waits.includes(r.status))
-    : store.runs.filter((r) => r.channelId === store.activeDotId && waits.includes(r.status));
-  el('pending-bar').classList.toggle('hidden', !list.length);
-  if (!list.length) return;
-  el('pending-count').textContent = list.length;
-  el('pending-pills').innerHTML = '';
-  for (const r of list) {
-    const p = document.createElement('button');
-    p.className = 'pending-pill';
-    p.textContent = `⏳ ${r.title} (${runStatusText(r.status)})`;
-    p.addEventListener('click', () => {
-      if (store.activeDotId === 'everything' && r.channelId !== 'everything') { store.activeDotId = r.channelId; renderAll(); }
-      document.querySelector(`[data-run-id="${r.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-    el('pending-pills').appendChild(p);
-  }
-}
-
-async function openLog(title, url, ref = null) {
-  store.activeLog = ref || { url };
-  const mine = store.activeLog;
-  const show = (text) => { if (store.activeLog === mine) el('log-output').textContent = text || '(Chưa có log)'; };
-  el('log-modal-title').textContent = title;
-  el('log-output').textContent = 'Đang tải...';
-  el('log-modal').classList.remove('hidden');
-  try { show((await api(url)).output); } catch (err) { show(err.message); }
-}
-el('close-log-modal').addEventListener('click', () => { store.activeLog = null; el('log-modal').classList.add('hidden'); });
-
-function tokenText(run) {
-  const sum = (k) => (run.steps || []).reduce((n, s) => n + (s.usage?.[k] || 0), 0);
-  return sum('requests') ? `Token API: vào ${sum('input').toLocaleString('vi-VN')} (cache ${sum('cached').toLocaleString('vi-VN')}), ra ${sum('output').toLocaleString('vi-VN')}` : '';
-}
-
-function buildRunCard(run) {
-  const card = document.createElement('div');
-  card.className = `run-card status-${run.status}`;
-  card.dataset.runId = run.id;
-  const meta = [...(run.kind === 'ask' ? ['planner'] : run.kind === 'fix' ? ['coder', 'reviewer'] : run.kind === 'research' ? ['planner', 'coder'] : ROLES).map((role) => `${run.kind === 'ask' ? 'Trả lời' : run.kind === 'research' ? (role === 'planner' ? 'Trưởng nhóm' : 'Nhánh') : role[0].toUpperCase() + role.slice(1)}: ${run.agentLabels?.[role] || run.agents[role]}`), tokenText(run), run.branchName ? `Nhánh: ${run.branchName}` : ''].filter(Boolean).join(' · ');
-  card.innerHTML = `<div class="run-head"><div><div class="run-title">${esc(run.title)}</div><div class="run-meta">${esc(meta)}</div></div><span class="run-badge">${esc(runStatusText(run.status))}</span></div><div class="steps-list"></div>${run.diffStat ? `<pre class="diff-stat">${esc(run.diffStat)}</pre>` : ''}${run.summary ? `<div class="run-meta" style="white-space:pre-wrap">${esc(run.summary)}</div>` : ''}<div class="run-actions"></div>`;
-  const stepsBox = card.querySelector('.steps-list');
-  for (const s of run.steps || []) {
-    const row = document.createElement('div');
-    row.className = 'step-row';
-    row.innerHTML = `<div class="step-left"><span class="step-role ${esc(s.role)}">${esc(s.role)}</span><span class="step-title">${esc(s.title)}</span></div><span class="step-state">${stepIcon(s.status)} ${esc(s.agentLabel || s.agentId)}</span>`;
-    row.addEventListener('click', () => openLog(`${s.role.toUpperCase()}: ${s.title}`, `/api/runs/${run.id}/steps/${s.id}`, { runId: run.id, stepId: s.id }));
-    if (s.checkpoint && ['await_merge', 'failed', 'stopped'].includes(run.status)) {
-      const back = document.createElement('button');
-      back.className = 'btn btn-ghost small'; back.textContent = '↩'; back.title = 'Quay code về ngay sau bước này';
-      back.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        if (!confirm(`Quay code trong nhánh về ngay sau bước "${s.title}"? Trạng thái hiện tại được chụp lại để hoàn tác nếu cần.`)) return;
-        try { await api(`/api/runs/${run.id}/rollback`, { method: 'POST', body: JSON.stringify({ stepId: s.id }) }); } catch (err) { alert(err.message); }
-      });
-      row.appendChild(back);
-    }
-    stepsBox.appendChild(row);
-  }
-  const actions = card.querySelector('.run-actions');
-  const addAct = (label, cls, act, ask) => {
-    const b = document.createElement('button'); b.className = `btn small ${cls}`; b.textContent = label;
-    b.addEventListener('click', async () => { const note = ask ? prompt(ask, '') : ''; if (note === null) return; b.disabled = true; try { await api(`/api/runs/${run.id}/${act}`, { method: 'POST', body: JSON.stringify({ note }) }); } catch (e) { alert(e.message); b.disabled = false; } });
-    actions.appendChild(b);
+    return el('div', { class: 'row' }, f.name, f.cwd, f.testCmd, f.agent, f.trust, el('label', {}, f.gh, ' GitHub'), el('button', { onclick: save }, r.id ? 'Lưu' : 'Thêm'), r.id ? el('button', { onclick: () => api('DELETE', `/api/repos/${r.id}`).catch(fail) }, 'Xoá') : null);
   };
-  if (run.status === 'pending_start') { addAct('🚀 Bắt đầu lập kế hoạch', 'btn-approve', 'start_plan'); addAct('Huỷ', 'btn-danger', 'reject'); }
-  else if (run.status === 'pending_plan_approval') { addAct('✓ Duyệt kế hoạch & Tự chạy', 'btn-approve', 'approve_plan'); addAct('Huỷ', 'btn-danger', 'reject'); }
-  else if (run.status === 'planning' || run.status === 'running') { addAct('⏹ Dừng', 'btn-danger', 'stop'); }
-  else if (run.status === 'await_merge') { addAct('🔀 Merge', 'btn-approve', 'merge'); addAct('💬 Góp ý', 'btn-ghost', 'resume', 'Cần agent sửa gì thêm trong nhánh này?'); addAct('🔗 Tạo PR', 'btn-ghost', 'pr'); addAct('🗑 Huỷ nhánh', 'btn-danger', 'discard'); }
-  else if (run.status === 'failed' || run.status === 'stopped') {
-    addAct('▶ Chạy tiếp', 'btn-approve', 'resume', 'Ghi chú thêm cho agent (có thể để trống):');
-    if (run.worktreePath) addAct('🗑 Dọn nhánh cô lập', 'btn-danger', 'discard');
-  }
-  if (/^https:\/\//.test(run.prUrl || '')) {
-    const link = document.createElement('a'); link.className = 'btn btn-ghost small'; link.textContent = 'Mở PR'; link.href = run.prUrl; link.target = '_blank'; link.rel = 'noopener';
-    actions.appendChild(link);
-  }
-  if (run.hasDiff || run.diffStat) {
-    const b = document.createElement('button'); b.className = 'btn btn-ghost small'; b.textContent = 'Xem Diff';
-    b.addEventListener('click', () => openLog(`Git Diff — ${run.branchName || run.title}`, `/api/runs/${run.id}/diff`));
-    actions.appendChild(b);
-  }
-  return card;
-}
-
-function renderMessages() {
-  const dot = store.dots.find((d) => d.id === store.activeDotId);
-  el('dot-title').textContent = dot ? dot.name : 'OpenDuet Dots';
-  el('dot-subtitle').textContent = dot ? (dot.persona || dot.cwd || '') : '';
-  const box = el('messages');
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
-  const list = store.messages.filter((m) => m.channelId === store.activeDotId);
-  const shown = new Set();
-  box.innerHTML = '';
-  for (const m of list) {
-    const w = document.createElement('div');
-    w.className = `msg ${m.role}`;
-    w.innerHTML = `<div class="bubble">${md(m.text)}</div>`;
-    if (m.runId && !shown.has(m.runId)) {
-      const r = store.runs.find((x) => x.id === m.runId);
-      if (r) { shown.add(r.id); w.appendChild(buildRunCard(r)); }
-    }
-    const meta = document.createElement('div'); meta.className = 'msg-meta';
-    meta.textContent = `${m.role === 'user' ? 'Bạn' : (dot ? dot.name : 'Dot')} · ${fmtTime(m.createdAt)}`;
-    w.appendChild(meta);
-    box.appendChild(w);
-  }
-  if (nearBottom || store.shownDotId !== store.activeDotId) box.scrollTop = box.scrollHeight;
-  store.shownDotId = store.activeDotId;
-}
-
-// Browser Tab
-async function loadBrowserTab() {
-  try { applyBrowserMeta(await api(`/api/dots/${store.activeDotId}/browser`)); }
-  catch (e) { el('browser-title-text').textContent = e.message; }
-}
-// Gửi thao tác rồi hiện kết quả; khi lỗi vẫn tải lại ảnh để thấy trang đang ở đâu.
-async function browserAction(action, body = {}) {
-  el('browser-title-text').textContent = 'Đang xử lý...';
-  try { applyBrowserMeta(await api(`/api/dots/${store.activeDotId}/browser/${action}`, { method: 'POST', body: JSON.stringify(body) })); }
-  catch (err) { await loadBrowserTab(); alert(err.message); }
-}
-function applyBrowserMeta(meta) {
-  if (meta.dotId !== store.activeDotId) return; // đã chuyển Dot trong lúc chờ
-  if (document.activeElement !== el('browser-url-input')) el('browser-url-input').value = meta.url === 'about:blank' ? '' : meta.url;
-  el('browser-mode-badge').textContent = (meta.mode || 'preview').toUpperCase();
-  el('browser-title-text').textContent = meta.title || '';
-  el('browser-img').src = meta.imageUrl;
-}
-el('browser-nav-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  el('browser-url-input').blur();
-  browserAction('navigate', { url: el('browser-url-input').value.trim() });
-});
-el('browser-refresh-btn').addEventListener('click', () => browserAction('refresh'));
-el('browser-click-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const selector = el('browser-click-sel').value.trim();
-  if (selector) browserAction('click', { selector });
-});
-el('browser-fill-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const selector = el('browser-fill-sel').value.trim();
-  const value = el('browser-fill-val').value;
-  if (!selector) return;
-  el('browser-fill-val').value = ''; // xoá khỏi DOM ngay
-  browserAction('fill', { selector, value });
-});
-
-// Routines Tab
-const routineCall = (path, method = 'POST') => api(`/api/routines/${path}`, { method }).catch((err) => alert(err.message));
-function renderRoutines() {
-  const list = store.routines.filter((r) => store.activeDotId === 'everything' || r.dotId === store.activeDotId);
-  const box = el('routines-list');
-  if (!list.length) { box.innerHTML = '<div class="muted small">Chưa có lịch chạy nền nào cho Dot này.</div>'; return; }
-  box.innerHTML = '';
-  for (const r of list) {
-    const item = document.createElement('div');
-    item.className = 'rt-item';
-    const last = r.lastRunAt ? new Date(r.lastRunAt).toLocaleString('vi-VN', { hour12: false }) : 'Chưa chạy';
-    item.innerHTML = `<div><div class="rt-title">${esc(r.title)}</div><div class="rt-meta">${esc(r.type)} · ${r.at ? `mỗi ngày lúc ${esc(r.at)}` : `mỗi ${r.intervalMinutes} phút`} · gần nhất: ${esc(last)}</div></div><div class="row-actions"></div>`;
-    const acts = item.querySelector('.row-actions');
-    const toggleBtn = document.createElement('button');
-    toggleBtn.className = `btn small ${r.enabled ? 'btn-approve' : 'btn-ghost'}`;
-    toggleBtn.textContent = r.enabled ? 'Đang bật' : 'Đang tắt';
-    toggleBtn.addEventListener('click', () => routineCall(`${r.id}/toggle`));
-    const runBtn = document.createElement('button');
-    runBtn.className = 'btn small btn-secondary';
-    runBtn.textContent = 'Chạy ngay';
-    runBtn.addEventListener('click', () => routineCall(`${r.id}/run_now`));
-    const delBtn = document.createElement('button');
-    delBtn.className = 'btn small btn-danger';
-    delBtn.textContent = 'Xoá';
-    delBtn.addEventListener('click', () => routineCall(r.id, 'DELETE'));
-    acts.append(toggleBtn, runBtn, delBtn);
-    box.appendChild(item);
-  }
-}
-el('routine-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    await api('/api/routines', {
-      method: 'POST',
-      body: JSON.stringify({
-        dotId: store.activeDotId,
-        title: el('rt-title').value.trim(),
-        intervalMinutes: Number(el('rt-interval').value || 60),
-        at: el('rt-at').value,
-        type: el('rt-type').value,
-        target: el('rt-target').value.trim(),
-        enabled: true,
-      }),
+  const checkins = el('input', { placeholder: 'vd 09:00, 15:00 (trống = tắt)', value: s.checkins.join(', ') });
+  const briefAt = el('input', { placeholder: 'HH:MM (trống = tắt)', value: s.briefAt || '' });
+  const defRepo = el('select', {}, el('option', { value: '' }, '(không)'), ...S.repos.map((r) => el('option', { value: r.id, selected: s.defaultRepo === r.id }, r.name)));
+  const schedText = el('textarea', { rows: 3, placeholder: 'Mỗi dòng: HH:MM | repo | ask/work/fix/research | mục tiêu' });
+  schedText.value = s.schedules.map((j) => `${j.at} | ${repoName(j.repoId)} | ${j.kind} | ${j.objective}`).join('\n');
+  const saveSettings = () => {
+    const schedules = schedText.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      const [at, repo, kind, ...rest] = l.split('|').map((x) => x.trim());
+      const old = s.schedules.find((j) => j.at === at && repoName(j.repoId) === repo && j.objective === rest.join('|'));
+      return { id: old?.id, at, repoId: S.repos.find((r) => r.name === repo)?.id, kind, objective: rest.join('|') };
     });
-    el('rt-title').value = ''; el('rt-target').value = '';
-  } catch (err) { alert(err.message); }
-});
-
-function renderAll() { renderDots(); renderPendingBar(); renderMessages(); if (store.activeTab === 'routines') renderRoutines(); }
-// Gộp nhiều sự kiện SSE liên tiếp vào một lần vẽ.
-let renderQueued = false;
-function queueRender() {
-  if (renderQueued) return;
-  renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; renderAll(); });
+    api('PUT', '/api/settings', { checkins: checkins.value.split(',').map((x) => x.trim()).filter(Boolean), briefAt: briefAt.value.trim() || null, defaultRepo: defRepo.value || null, schedules }).catch(fail);
+  };
+  box.replaceChildren(
+    el('h3', {}, 'Repo'), ...S.repos.map(repoForm), repoForm(),
+    el('h3', {}, 'Chủ động'),
+    el('div', { class: 'row' }, el('span', {}, 'Giờ check-in (chỉ đọc, ra gợi ý)'), checkins),
+    el('div', { class: 'row' }, el('span', {}, 'Giờ brief'), briefAt),
+    el('div', { class: 'row' }, el('span', {}, 'Repo mặc định'), defRepo),
+    el('div', {}, el('span', {}, 'Việc theo lịch (chạy khi bạn vắng: chỉ làm việc đảo ngược được, có hậu quả thì chờ bạn)'), schedText),
+    el('div', { class: 'row' }, el('button', { onclick: saveSettings }, 'Lưu'), el('button', { onclick: () => api('POST', '/api/checkin').then((r) => alert(`Check-in xong: ${r.proposed ?? 0} gợi ý mới.`)).catch(fail) }, 'Check-in ngay'), el('button', { onclick: () => api('POST', '/api/brief').catch(fail) }, 'Brief ngay')),
+    el('h3', {}, 'Agent'), el('p', { class: 'muted' }, S.agents.map((a) => `${a.installed ? '●' : '○'} ${a.label}`).join('  ·  ')),
+    el('h3', {}, 'Bảo mật'),
+    el('p', { class: S.security.sandbox.verified ? 'muted' : 'err' }, S.security.sandbox.verified
+      ? `Sandbox: hồ sơ strict, cách ly ĐÃ KIỂM (mạng: ${S.security.sandbox.network}). Repo không tin cậy được chạy.`
+      : `Sandbox: hồ sơ ${S.security.sandbox.profile}, cách ly CHƯA kiểm${S.security.sandbox.engineActive ? ' (bwrap chạy được nhưng chưa phải bằng chứng cách ly)' : ` (${S.security.sandbox.reason})`}. Repo không tin cậy bị từ chối.`),
+    el('p', { class: S.security.loginLimit.on ? 'muted' : 'err' }, S.security.loginLimit.on ? `Chống dò PIN: bật (${S.security.loginLimit.maxFails} lần sai, khoá ${S.security.loginLimit.lockSec} giây)` : 'Chống dò PIN: tắt (đặt OPENDUET_LOGIN_MAX_FAILS và OPENDUET_LOGIN_LOCK_SEC)'),
+    el('p', { class: 'muted' }, `Timeout gh khi check-in: ${S.security.connectorTimeoutSec ? `${S.security.connectorTimeoutSec} giây` : 'không đặt (huỷ ở mốc check-in kế tiếp hoặc Dừng tất cả)'}`),
+    el('h3', {}, 'Phiên'), el('button', { onclick: () => api('POST', '/api/logout').then(showLogin) }, 'Đăng xuất'),
+  );
 }
 
-// Config Drawer
-async function loadConfigPanel() {
-  const d = store.dots.find((x) => x.id === store.activeDotId); if (!d) return;
-  el('ch-persona').value = d.persona || '';
-  el('ch-cwd').value = d.cwd || '';
-  el('ch-test').value = d.testCmd || '';
-  el('ch-setup').value = d.setupCmd || '';
-  el('ch-rounds').value = d.researchRounds || '';
-  el('ch-autonomy').value = d.autonomyMode || 'ask_plan';
-  el('ch-retries').value = d.maxRetries ?? 2;
-  el('ch-worktree').checked = d.useWorktree !== false;
-  for (const role of ROLES) { el(`model-${role}`).value = d.models?.[role] || ''; fillRoleSelect(role, d.roles?.[role]); }
-  el('ch-api-turns').value = d.apiMaxTurns || '';
-  el('ch-api-daily').value = d.apiDailyTokens || '';
-  renderUsage();
-  renderConnections();
-  el('delete-dot-btn').classList.toggle('hidden', d.id === 'everything');
-  const res = await api(`/api/dots/${d.id}/memory`);
-  if (d.id !== store.activeDotId) return; // đã chuyển Dot trong lúc tải
-  el('memory-editor').value = res.content || '';
-  el('config-status').textContent = '';
+// ---------- Khung ----------
+function switchTab(name) {
+  tab = name;
+  for (const b of document.querySelectorAll('header nav button')) b.classList.toggle('on', b.dataset.tab === name);
+  for (const s of document.querySelectorAll('.tab')) s.hidden = s.id !== `tab-${name}`;
+  render();
 }
-el('open-config-btn').addEventListener('click', () => { el('config-panel').classList.remove('hidden'); if (window.innerWidth <= 820) el('backdrop').classList.remove('hidden'); loadConfigPanel().catch((e) => (el('config-status').textContent = e.message)); });
-el('close-config-btn').addEventListener('click', () => { el('config-panel').classList.add('hidden'); el('backdrop').classList.add('hidden'); });
-el('save-config-btn').addEventListener('click', async () => {
+document.querySelectorAll('header nav button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+$('#stop-all').addEventListener('click', async () => {
   try {
-    await api(`/api/dots/${store.activeDotId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        persona: el('ch-persona').value.trim(),
-        cwd: el('ch-cwd').value.trim(),
-        testCmd: el('ch-test').value.trim(),
-        setupCmd: el('ch-setup').value.trim(),
-        researchRounds: Number(el('ch-rounds').value) || 1,
-        autonomyMode: el('ch-autonomy').value,
-        maxRetries: Number(el('ch-retries').value),
-        useWorktree: el('ch-worktree').checked,
-        roles: { planner: el('role-planner').value, coder: el('role-coder').value, reviewer: el('role-reviewer').value },
-        models: Object.fromEntries(ROLES.map((role) => [role, el(`model-${role}`).value.trim()])),
-        apiMaxTurns: Number(el('ch-api-turns').value) || null,
-        apiDailyTokens: Number(el('ch-api-daily').value) || null,
-      }),
-    });
-    el('config-status').textContent = 'Đã lưu cấu hình Dot.';
-  } catch (e) { el('config-status').textContent = e.message; }
+    if (S.paused) await api('POST', '/api/resume_all'); else if (confirm('Dừng mọi việc đang chạy và tạm dừng check-in, brief, lịch?')) await api('POST', '/api/stop_all');
+  } catch (err) { fail(err); }
 });
-el('save-memory-btn').addEventListener('click', async () => {
+function render() {
+  if (!S) return;
+  $('#paused-badge').hidden = !S.paused;
+  $('#stop-all').textContent = S.paused ? 'Bật lại' : 'Dừng tất cả';
+  renderChat();
+  if (tab === 'tasks') renderTasks();
+  if (tab === 'memory') renderMemory();
+  if (tab === 'journal') loadJournal().catch(() => {});
+  if (tab === 'settings' && !document.activeElement?.closest('#tab-settings')) renderSettings();
+}
+let es = null;
+function connect() {
+  if (es) es.close();
+  es = new EventSource('/api/events');
+  const upsert = (t) => { const i = S.tasks.findIndex((x) => x.id === t.id); if (i >= 0) S.tasks[i] = t; else S.tasks.push(t); };
+  es.addEventListener('task', (e) => { upsert(JSON.parse(e.data)); render(); });
+  es.addEventListener('chat', (e) => { S.chat.push(JSON.parse(e.data)); renderChat(); });
+  es.addEventListener('memory', (e) => { S.memory = JSON.parse(e.data); render(); });
+  es.addEventListener('repos', (e) => { S.repos = JSON.parse(e.data); render(); });
+  es.addEventListener('settings', (e) => { S.settings = JSON.parse(e.data); render(); });
+  es.addEventListener('paused', (e) => { S.paused = JSON.parse(e.data).paused; render(); });
+  es.addEventListener('journal', (e) => { journalEvents.push(JSON.parse(e.data)); if (tab === 'journal') renderJournal(); });
+  es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
+}
+async function load() { S = await api('GET', '/api/state'); render(); }
+// v5.3 (P2, phát hiện khi chạy trình duyệt thật): hỏi /api/status trước; chưa đăng nhập thì hiện form, không gọi /api/state
+// (tránh lỗi 401 trên console mỗi lần mở trang).
+async function start() {
   try {
-    await api(`/api/dots/${store.activeDotId}/memory`, { method: 'PUT', body: JSON.stringify({ content: el('memory-editor').value }) });
-    el('config-status').textContent = 'Đã lưu MEMORY.md.';
-  } catch (e) { el('config-status').textContent = e.message; }
-});
-el('delete-dot-btn').addEventListener('click', async () => {
-  const d = store.dots.find((x) => x.id === store.activeDotId);
-  if (!d || d.id === 'everything' || !confirm(`Xoá Dot "${d.name}"?`)) return;
-  try { await api(`/api/dots/${d.id}`, { method: 'DELETE' }); }
-  catch (err) { el('config-status').textContent = err.message; return; }
-  store.activeDotId = 'everything';
-  el('config-panel').classList.add('hidden'); el('backdrop').classList.add('hidden');
-});
-
-// New Dot Modal
-el('new-dot-btn').addEventListener('click', () => el('dot-modal').classList.remove('hidden'));
-const hideDotModal = () => el('dot-modal').classList.add('hidden');
-el('close-dot-modal').addEventListener('click', hideDotModal); el('cancel-dot-modal').addEventListener('click', hideDotModal);
-el('dot-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    const d = await api('/api/dots', { method: 'POST', body: JSON.stringify({ name: el('new-dot-name').value.trim(), color: el('new-dot-color').value, persona: el('new-dot-persona').value.trim(), cwd: el('new-dot-cwd').value.trim(), testCmd: el('new-dot-test').value.trim() }) });
-    if (!store.dots.some((x) => x.id === d.id)) store.dots.push(d);
-    store.activeDotId = d.id; el('dot-form').reset(); hideDotModal(); closeSidebar(); renderAll();
-  } catch (err) { alert(err.message); }
-});
-
-// Settings Modal
-el('open-settings-btn').addEventListener('click', () => {
-  el('pair-pin').textContent = store.pin || '(xem trên PC)';
-  const urls = [...(store.urls.tailscale || []).map((u) => ({ l: 'Tailscale', u })), ...(store.urls.lan || []).map((u) => ({ l: 'LAN', u })), { l: 'PC Local', u: store.urls.local }].filter((x) => x.u);
-  el('pair-urls').innerHTML = urls.map((x) => `<div class="url-row"><span><strong>${esc(x.l)}:</strong> <code>${esc(x.u)}</code></span><button class="btn btn-ghost small" data-copy="${esc(x.u)}">Copy</button></div>`).join('');
-  el('pair-urls').querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => { navigator.clipboard?.writeText(b.dataset.copy); b.textContent = '✓'; setTimeout(() => (b.textContent = 'Copy'), 1200); }));
-  el('agents-list').innerHTML = `<div class="url-row"><span>${store.sandbox?.active ? '🟢' : '🔴'} <strong>Sandbox cho agent</strong></span><span class="muted small">${store.sandbox?.active ? 'Đang bật' : `Tắt: ${esc(store.sandbox?.reason)}. Code agent chạy đọc được API key.`}</span></div>` + `<div class="url-row"><span>${store.hasPlaywright ? '🟢' : '🟡'} <strong>Chromium (Playwright)</strong></span><span class="muted small">${store.hasPlaywright ? 'Sẵn sàng' : 'Chế độ Preview'}</span></div>` +
-    store.agents.map((a) => `<div class="url-row"><span>${a.installed ? '🟢' : '⚪'} <strong>${esc(a.label)}</strong></span><span class="muted small">${a.installed ? 'Sẵn sàng' : 'Chưa cài'}</span></div>`).join('');
-  el('settings-modal').classList.remove('hidden');
-});
-el('close-settings-modal').addEventListener('click', () => el('settings-modal').classList.add('hidden'));
-
-el('notify-btn').addEventListener('click', async () => { if ('Notification' in window) { await Notification.requestPermission(); el('notify-btn').textContent = Notification.permission === 'granted' ? '🔔 Đã bật' : '🔔'; } });
-
-const msgInput = el('msg-input');
-msgInput.addEventListener('input', () => { msgInput.style.height = 'auto'; msgInput.style.height = Math.min(msgInput.scrollHeight, 140) + 'px'; });
-msgInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); el('composer').requestSubmit(); } });
-el('composer').addEventListener('submit', async (e) => {
-  e.preventDefault(); const text = msgInput.value.trim(); if (!text) return;
-  msgInput.value = ''; msgInput.style.height = 'auto';
-  try { await api(`/api/dots/${store.activeDotId}/messages`, { method: 'POST', body: JSON.stringify({ text, mode: el('msg-mode').value }) }); }
-  catch (err) { if (!msgInput.value) msgInput.value = text; alert(err.message); }
-});
-
-function connectSSE() {
-  if (store.es) store.es.close();
-  const badge = el('conn-badge'); const es = new EventSource('/api/events'); store.es = es;
-  es.addEventListener('open', () => { badge.className = 'conn-badge online'; badge.innerHTML = '<span class="dot"></span>Đã nối PC'; loadState().catch(() => {}); });
-  es.addEventListener('error', () => { badge.className = 'conn-badge offline'; badge.innerHTML = '<span class="dot"></span>Nối lại...'; });
-  es.addEventListener('message', (e) => { const m = JSON.parse(e.data); if (!store.messages.some((x) => x.id === m.id)) { store.messages.push(m); if (m.notify && !m.sourceChannelId) maybeNotify('OpenDuet Dots', m.text); if (m.channelId === store.activeDotId) queueRender(); } });
-  es.addEventListener('run', (e) => { const r = JSON.parse(e.data); const i = store.runs.findIndex((x) => x.id === r.id); if (i >= 0) store.runs[i] = r; else store.runs.push(r); queueRender(); });
-  es.addEventListener('step_output', (e) => {
-    const { runId, stepId, output } = JSON.parse(e.data);
-    if (store.activeLog && store.activeLog.runId === runId && store.activeLog.stepId === stepId) { const pre = el('log-output'); pre.textContent = output; pre.scrollTop = pre.scrollHeight; }
-  });
-  es.addEventListener('usage', (e) => { store.usage = JSON.parse(e.data); renderUsage(); });
-  es.addEventListener('connections', (e) => setConnections(JSON.parse(e.data)));
-  es.addEventListener('browser_updated', (e) => { const meta = JSON.parse(e.data); if (meta.dotId === store.activeDotId && store.activeTab === 'browser') applyBrowserMeta(meta); });
-  es.addEventListener('dot_created', (e) => { const d = JSON.parse(e.data); if (!store.dots.some((x) => x.id === d.id)) { store.dots.push(d); renderDots(); } });
-  es.addEventListener('dot_updated', (e) => { const d = JSON.parse(e.data); const i = store.dots.findIndex((x) => x.id === d.id); if (i >= 0) store.dots[i] = d; renderAll(); });
-  es.addEventListener('dot_deleted', (e) => { const { id } = JSON.parse(e.data); store.dots = store.dots.filter((x) => x.id !== id); store.runs = store.runs.filter((x) => x.channelId !== id); store.routines = store.routines.filter((x) => x.dotId !== id); if (store.activeDotId === id) store.activeDotId = 'everything'; renderAll(); });
-  es.addEventListener('routine_created', (e) => { const r = JSON.parse(e.data); if (!store.routines.some((x) => x.id === r.id)) { store.routines.push(r); if (store.activeTab === 'routines') renderRoutines(); } });
-  es.addEventListener('routine_updated', (e) => { const r = JSON.parse(e.data); const i = store.routines.findIndex((x) => x.id === r.id); if (i >= 0) store.routines[i] = r; if (store.activeTab === 'routines') renderRoutines(); });
-  es.addEventListener('routine_deleted', (e) => { const { id } = JSON.parse(e.data); store.routines = store.routines.filter((x) => x.id !== id); if (store.activeTab === 'routines') renderRoutines(); });
+    const st = await api('GET', '/api/status');
+    if (st.code === 'recovery_required') { document.body.textContent = `OpenDuet đang ở chế độ phục hồi: trạng thái "${st.recovery.store}" hỏng. ${st.recovery.next}`; return; }
+    if (!st.authenticated) { showLogin(); return; }
+  } catch { return; }
+  try { await load(); } catch { return; }
+  $('#login').hidden = true; $('#app').hidden = false;
+  connect();
 }
-
-// Gọi lại mỗi khi SSE nối (lại) để không sót sự kiện xảy ra lúc mất kết nối.
-async function loadState() {
-  const d = await api('/api/state');
-  Object.assign(store, { dots: d.dots, messages: d.messages, runs: d.runs, routines: d.routines || [], agents: d.agents, connections: d.connections, providers: d.providers, usage: d.usage, sandbox: d.sandbox, hasPlaywright: d.hasPlaywright, urls: d.urls, pin: d.pin || null });
-  if (!store.dots.some((x) => x.id === store.activeDotId)) store.activeDotId = 'everything';
-  if (!el('conn-provider').options.length) {
-    el('conn-provider').innerHTML = store.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
-    syncProviderForm();
-  }
-  renderConnections();
-  renderAll();
-}
-
-async function startApp() {
-  await loadState();
-  el('login-screen').classList.add('hidden'); el('app').classList.remove('hidden');
-  if ('Notification' in window && Notification.permission === 'granted') el('notify-btn').textContent = '🔔 Đã bật';
-  connectSSE();
-}
-el('login-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ pin: el('pin-input').value.trim() }) }); await startApp(); }
-  catch (err) { el('login-error').textContent = err.message; el('login-error').classList.remove('hidden'); }
-});
-(async () => {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-  try { const st = await api('/api/status'); if (st.authenticated) await startApp(); else el('login-screen').classList.remove('hidden'); }
-  catch { el('login-screen').classList.remove('hidden'); el('login-error').textContent = 'Không kết nối được server PC.'; el('login-error').classList.remove('hidden'); }
-})();
+start();

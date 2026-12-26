@@ -40,8 +40,7 @@ const YAML_LINE = new RegExp(`^([ \\t]*(?:-[ \\t]+)?)((?:${LABELS}))([ \\t]*:[ \
 const QUERY = new RegExp(`([?&#](?:${LABELS}|auth|pwd|sig|signature|key|code)=)[^&\\s#'"]+`, 'gi');
 // Biến môi trường viết HOA có chứa SECRET/TOKEN/PASSWORD/... (vd AWS_SECRET_ACCESS_KEY=...). Có thể che nhầm
 // biến vô hại như MAX_TOKENS=1000; chấp nhận để thiên về an toàn.
-// Lookahead chỉ dò từ khoá một lần mỗi từ: chuỗi dài kiểu SECRETSECRET... không làm regex chạy bậc hai.
-const ENV_NAME = new RegExp(`\\b(?=[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY))([A-Z0-9_]+)(\\s*[:=]\\s*)(?!\\[REDACTED\\])(${VALUE})`, 'g');
+const ENV_NAME = new RegExp(`\\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)[A-Z0-9_]*)(\\s*[:=]\\s*)(?!\\[REDACTED\\])(${VALUE})`, 'g');
 const PEM = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g; // kể cả khi bị cắt mất phần END
 
 // YAML nhiều dòng sau một nhãn bí mật, xử lý theo dòng trước khi chạy regex:
@@ -104,7 +103,7 @@ function scrubSecrets(input) {
   let text = yamlMultiline(String(input ?? ''));
   text = text
     .replace(PEM, '-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----')
-    .replace(/:\/\/[^\s/@:]+:[^\s/@]+@/g, '://***@') // https://user:pass@host; neo ở "://" để chạy tuyến tính
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1***@') // https://user:pass@host
     .replace(QUERY, '$1***')
     .replace(/\b((?:set-)?cookie)(\s*:\s*)[^\r\n]+/gi, '$1$2***')
     .replace(YAML_LINE, (m, a, k, sep, v, c = '') => `${a}${k}${sep}***${c}`)
@@ -120,7 +119,7 @@ const ERROR_CODES = { ENOENT: 'không tìm thấy file/thư mục', EACCES: 'kh�
 function safeReason(err) {
   if (err?.code && ERROR_CODES[err.code]) return ERROR_CODES[err.code];
   const text = scrubSecrets(err?.message ?? err ?? '')
-    .replace(/(?<![a-z0-9+.-])[a-z0-9+.-]+:\/\/\S+/gi, '<url>') // chỉ bắt đầu ở đầu chuỗi liền: tuyến tính, không sót phần đầu
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '<url>')
     .replace(/(?:[A-Za-z]:\\|\\\\)[^\s'"`]*/g, '<đường dẫn>')
     .replace(/(^|[\s'"`(=:])(?:~|\.{1,2})?\/[^\s'"`)]+/g, '$1<đường dẫn>')
     .replace(/\bkey\b(\s*[:=]\s*)\S+/gi, 'key$1***')

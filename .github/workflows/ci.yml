@@ -1,5 +1,8 @@
-# Kiểm tra tương thích Node 18–22 (khớp "engines": ">=18.0.0"). Chưa chạy lần nào trên GitHub.
-# Hai test cần Playwright + Chromium và bubblewrap sẽ SKIP ở đây (không cài thêm gì).
+# Kiểm tra Node 18–22 (khớp "engines": ">=18.0.0"). Chưa chạy lần nào trên GitHub (không push).
+# v5.3: job "test" cài bubblewrap và đặt OD_REQUIRE_BWRAP=1: test sandbox P0 KHÔNG được skip (thiếu bwrap là FAIL).
+# Lưu ý: ubuntu-24.04 có thể chặn user namespace không đặc quyền (AppArmor); khi đó test sandbox sẽ FAIL, không skip.
+# Đổi runner hay chính sách AppArmor là quyết định của chủ hệ thống, workflow này không tự nới.
+# Job "browser" cài Playwright ghim 1.61.1 + Chromium và BẮT BUỘC chạy smoke test (thiếu trình duyệt là FAIL).
 name: test
 on: [push, pull_request]
 permissions:
@@ -7,6 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -16,4 +20,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --version
       - run: npm test
+        env:
+          OD_REQUIRE_BWRAP: '1'
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-save --no-audit --no-fund playwright@1.61.1 && npx playwright install --with-deps chromium
+      - run: node --test test/v52-browser.test.js
+        env:
+          OD_REQUIRE_BROWSER: '1'

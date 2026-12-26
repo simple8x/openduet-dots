@@ -1,0 +1,338 @@
+'use strict';
+// Worker: nối Task với engine thực thi v4.9 (orchestrator.js, không sửa). Engine giữ nguyên; worker quyết định khi nào
+// engine được chạy và chạy tới đâu, qua Gate. Mọi hiệu ứng có hậu quả (merge, PR, huỷ nhánh, sửa thẳng thư mục) đi qua
+// decide() với mục tiêu đo từ repo thật, kiểm vân tay nhánh, đầu nhánh đích, và ranh giới Dừng tất cả ngay trước khi làm.
+const fs = require('fs');
+const gate = require('./gate');
+const T = require('./tasks');
+
+function actionOf(choice, isolated) {
+  return { merge: 'merge', pr: 'pr', discard: 'discard', revise: isolated ? 'work' : 'work_in_place', retry: isolated ? 'work' : 'work_in_place', approve: isolated ? 'work' : 'work_in_place' }[choice] || null;
+}
+// Bằng chứng tối thiểu để tự merge khi luật cho phép (PROPOSED: chờ chủ hệ thống chốt).
+const autoMergeOk = (run) => Boolean(run.evidence && run.evidence.tested && run.evidence.reviewOk && !run.evidence.mock && run.reviewedTree);
+const realOf = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+const refuse = (code, error) => ({ status: 409, body: { error, code } });
+
+class Worker {
+  // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
+  // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null }) {
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy });
+  }
+
+  channelFor(repo) {
+    return {
+      id: repo.id, cwd: repo.cwd, testCmd: repo.testCmd || '', setupCmd: repo.setupCmd || '', defaultAgent: repo.defaultAgent || 'auto',
+      roles: repo.roles || {}, models: repo.models || {}, apiMaxTurns: repo.apiMaxTurns || null, maxRetries: repo.maxRetries,
+      persona: repo.persona || '', researchRounds: repo.researchRounds || 1, useWorktree: repo.useWorktree !== false,
+    };
+  }
+
+  isolated(task) {
+    const run = task.run;
+    if (run) return Boolean(run.worktreePath) || (run.useWorktree && this.engine.isGitRepo(run.repoCwd));
+    const repo = this.getRepo(task.repoId);
+    return Boolean(repo) && repo.useWorktree !== false && this.engine.isGitRepo(repo.cwd);
+  }
+
+  // Mục tiêu THẬT, đo ngay lúc gọi. merge: nhánh hiện tại của repo phải là nhánh gốc. pr: nhánh đích của run.
+  target(task, action) {
+    const repo = this.getRepo(task.repoId);
+    const run = task.run;
+    const now = repo ? this.git.inspect(repo.cwd) : { cwd: null, identity: null, branch: null };
+    const t = { repoId: repo ? repo.id : null, cwd: now.cwd, identity: now.identity };
+    if (run) t.runCwd = realOf(run.repoCwd);
+    if (action === 'merge') { t.baseBranch = now.branch; t.runBase = run?.baseBranch || null; }
+    if (action === 'pr') t.runBase = run?.baseBranch || null;
+    return t;
+  }
+
+  decide(task, action, by) {
+    const d = gate.decide({ action, task, by, rules: this.getRules(), target: this.target(task, action) });
+    this.journal.append({ type: 'gate', taskId: task.id, action, class: d.class, by, decision: d.decision, code: d.code });
+    return d;
+  }
+
+  block(task, reason, code) {
+    task.state = 'stopped';
+    task.blocked = { reason: T.oneLine(reason, 200), code: code || null };
+    task.question = null;
+    T.addUpdate(task, `Dừng: ${reason}`);
+    this.journal.append({ type: 'task_state', taskId: task.id, state: 'stopped', code });
+    this.onChange(task);
+  }
+
+  // Repo không tin cậy + không có sandbox: không chạy agent, test hay git hook nào của repo đó.
+  trustRefusal(task) {
+    const repo = this.getRepo(task.repoId);
+    if (repo && !this.trustOk(repo)) return `Repo không tin cậy bị từ chối: ${(this.trustWhy && this.trustWhy(repo)) || 'sandbox (bubblewrap) không chạy'} Không chạy code của repo này cho tới khi đủ điều kiện hoặc bạn đổi repo sang tin cậy.`;
+    return null;
+  }
+
+  start(task) {
+    const repo = this.getRepo(task.repoId);
+    if (!repo) return this.block(task, 'Repo của việc này không còn trong cấu hình.', 'no_repo');
+    if (this.isPaused()) return this.block(task, 'Đang dừng tất cả.', 'paused');
+    const untrusted = this.trustRefusal(task);
+    if (untrusted) return this.block(task, untrusted, 'sandbox_required');
+    const readOnly = task.kind === 'ask' || task.kind === 'research';
+    const isolated = this.isolated(task);
+    const action = readOnly ? (task.kind === 'ask' ? 'answer' : 'research') : (isolated ? 'work' : 'work_in_place');
+    const d = this.decide(task, action, 'agent');
+    if (d.decision === 'deny') return this.block(task, d.reason, d.code);
+    let run;
+    try { run = this.orchestrator.createRun(this.channelFor(repo), task.objective, task.kind); } catch (err) { return this.block(task, err.message, 'start_failed'); }
+    run.taskId = task.id;
+    run.autonomyMode = d.decision === 'pass' ? 'full_auto' : 'ask_each';
+    task.gateCode = d.code;
+    task.run = run;
+    task.state = 'working';
+    task.blocked = null;
+    T.addUpdate(task, d.decision === 'pass' ? 'Bắt đầu làm.' : `Lập kế hoạch trước, sẽ hỏi bạn trước khi sửa (${d.code}).`);
+    this.journal.append({ type: 'task_state', taskId: task.id, state: 'working', origin: task.origin });
+    this.onChange(task);
+    if (task.kind === 'ask') this.orchestrator.startAsk(run);
+    else if (task.kind === 'research') this.orchestrator.startResearch(run);
+    else if (task.kind === 'fix') this.orchestrator.startFix(run);
+    else this.orchestrator.startPlanning(run);
+  }
+
+  sync(run) {
+    const task = this.getTask(run.taskId);
+    if (!task || task.run !== run) return;
+    const before = task.state;
+    task.steps = run.steps.map((s) => ({ role: s.role, title: T.oneLine(s.title, 80), status: s.status }));
+    task.evidence = run.evidence || null;
+    const st = T.stateOfRun(run.status);
+    if (run.status === 'pending_plan_approval') {
+      if (task.question?.kind !== 'plan') T.setQuestion(task, this.filterOptions(task, T.planQuestion(run, task.gateCode, this.isolated(task))));
+    } else if (run.status === 'await_merge') {
+      if (!task.autoPending && !task.effectInFlight && (task.question?.kind !== 'merge' || task.question.tree !== (run.reviewedTree || null))) this.onReviewed(task);
+    } else if (run.status === 'failed') {
+      if (task.question?.kind !== 'failed') T.setQuestion(task, this.filterOptions(task, T.failedQuestion(run)));
+    } else {
+      task.question = null;
+      task.state = st;
+      if (st === 'done') {
+        task.finishedAt ||= T.nowIso();
+        task.answer = run.answer || task.answer;
+        task.result = run.prUrl ? `PR: ${run.prUrl}` : (run.status === 'merged' ? `Đã merge ${run.branchName} vào ${run.baseBranch || 'nhánh hiện tại'}.` : (run.status === 'rejected' ? 'Đã huỷ.' : (run.summary || '')));
+      }
+    }
+    task.updatedAt = T.nowIso();
+    if (task.state !== before) {
+      this.journal.append({ type: 'task_state', taskId: task.id, from: before, state: task.state });
+      if (task.state === 'needs_you') T.addUpdate(task, `Cần bạn: ${task.question.text}`);
+      if (task.state === 'done') T.addUpdate(task, task.result || 'Xong.');
+    }
+    this.onChange(task);
+  }
+
+  filterOptions(task, q) {
+    const iso = this.isolated(task);
+    const allowed = q.options.filter((o) => {
+      const a = actionOf(o.id, iso);
+      return !a || gate.decide({ action: a, task, by: 'user', rules: this.getRules(), target: this.target(task, a) }).decision !== 'deny';
+    });
+    return { ...q, options: allowed, recommend: allowed.some((o) => o.id === q.recommend) ? q.recommend : null };
+  }
+
+  // Câu hỏi merge kèm bằng chứng gắn với đúng lần review: vân tay nhánh + đầu nhánh đích lúc hỏi.
+  // Lựa chọn bị luật chặn hoặc ngoài phạm vi (vd repo đang ở nhánh khác) không xuất hiện; khi đó Merge vắng mặt
+  // nhưng bạn vẫn thấy câu hỏi, và câu hỏi được tính lại khi bạn trả lời lựa chọn khác.
+  askMerge(task, stale = false) {
+    const run = task.run;
+    const base = T.mergeQuestion(run, { stale });
+    const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
+    if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
+    T.setQuestion(task, q);
+  }
+
+  onReviewed(task) {
+    const run = task.run;
+    if (!task.autoTried && autoMergeOk(run) && !this.isPaused()) {
+      const d = this.decide(task, 'merge', 'agent');
+      if (d.decision === 'pass') {
+        task.autoTried = true;
+        task.autoPending = true;
+        const gen = this.epoch();
+        const evidence = { tree: run.reviewedTree, targetHead: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null };
+        T.addUpdate(task, 'Luật cho phép tự merge và đủ bằng chứng: đang merge.');
+        this.orchestrator.idle(run.id).then(() => {
+          if (!task.autoPending) return null; // Dừng tất cả đã huỷ (stopAll đặt câu hỏi)
+          task.autoPending = false;
+          return this.effect(task, 'merge', evidence, 'agent', gen);
+        }).then((r) => {
+          if (!r || r.status === 200) return;
+          if (task.question?.kind !== 'merge') this.askMerge(task, r.body.code === 'stale_base' ? 'target' : r.body.code === 'stale_target');
+          this.onChange(task);
+        });
+        return;
+      }
+    }
+    this.askMerge(task);
+  }
+
+  // Hiệu ứng có hậu quả. Mọi kiểm tra nằm trước hiệu ứng, không có await xen giữa lần kiểm cuối và lệnh merge/huỷ.
+  async effect(task, action, ev, by, gen) {
+    const run = task.run;
+    const stopped = () => this.isPaused() || (gen !== undefined && gen !== this.epoch());
+    const deny = (code, msg) => { this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'refused', code }); return refuse(code, msg); };
+    if (stopped()) return deny('stopped', 'Đang dừng tất cả hoặc lệnh có từ trước khi Dừng tất cả.');
+    const untrusted = this.trustRefusal(task);
+    if (untrusted && action !== 'discard') return deny('sandbox_required', untrusted);
+    const d = this.decide(task, action, by);
+    if (d.decision !== 'pass') return refuse(d.code, d.reason);
+    if (this.orchestrator.busy.has(run.id)) return deny('busy', 'Tiến trình cũ chưa dừng hẳn, thử lại sau vài giây.');
+    if (action === 'merge' || action === 'pr') {
+      if (!ev?.tree) return deny('no_evidence', 'Chưa có vân tay nhánh đã review.');
+      let cur = null;
+      try { cur = this.engine.worktreeTree(run); } catch { cur = null; }
+      if (cur !== ev.tree) { run.staleTree = true; return deny('stale_target', 'Nội dung nhánh đã đổi sau khi test và review.'); }
+    }
+    if (action === 'merge' && run.baseBranch) {
+      const head = this.git.headOf(run.repoCwd, run.baseBranch);
+      if (!ev.targetHead || head !== ev.targetHead) return deny('stale_base', 'Nhánh đích đã có thay đổi sau lần review; cần test và review lại.');
+    }
+    if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
+    try {
+      if (action === 'merge') { this.engine.mergeRun(run); run.status = 'merged'; }
+      if (action === 'discard') { this.engine.cleanupWorktree(run); run.status = 'rejected'; }
+      if (action === 'pr') {
+        task.effectInFlight = true;
+        try { await this.orchestrator.openPr(run); } finally { task.effectInFlight = false; }
+        run.status = 'done';
+      }
+    } catch (err) {
+      this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'failed', code: err.code || 'error' });
+      return refuse(err.code || 'effect_failed', err.message);
+    }
+    run.finishedAt = T.nowIso();
+    this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'done' });
+    this.orchestrator.onRunUpdate(run);
+    return { status: 200, body: { ok: true } };
+  }
+
+  async answer(task, { questionId, choice, note } = {}) {
+    const q = task.question;
+    if (this.isPaused()) return refuse('paused', 'Đang dừng tất cả. Bấm Bật lại trước.');
+    if (task.state !== 'needs_you' || !q) return refuse('not_waiting', 'Việc này không chờ bạn trả lời.');
+    if (questionId !== q.id) return { status: 409, body: { error: 'Câu hỏi đã thay đổi, hãy xem câu hỏi mới.', code: 'stale_question', question: q } };
+    if (!q.options.some((o) => o.id === choice)) {
+      // Lựa chọn bị lọc vì ngoài phạm vi lúc hỏi: đo lại mục tiêu thật để trả đúng lý do, không phải "không có lựa chọn".
+      if (q.allOptions?.includes(choice)) { const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); if (d.decision === 'deny') return refuse(d.code, d.reason); }
+      return { status: 400, body: { error: 'Lựa chọn không có trong câu hỏi.', code: 'bad_choice' } };
+    }
+    const run = task.run;
+    const text = String(note || '').trim();
+    this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: choice, by: 'user' });
+    if (choice === 'revise' && !text) return { status: 400, body: { error: 'Hãy ghi hướng dẫn cho agent.', code: 'note_required' } };
+    if (['merge', 'pr', 'discard'].includes(choice)) {
+      const r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user');
+      if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
+      return r;
+    }
+    const a = actionOf(choice, this.isolated(task));
+    if (a) {
+      const untrusted = this.trustRefusal(task);
+      if (untrusted) return refuse('sandbox_required', untrusted);
+      const d = this.decide(task, a, 'user');
+      if (d.decision === 'deny') return refuse(d.code, d.reason);
+      if (this.orchestrator.busy.has(run.id)) return refuse('busy', 'Tiến trình cũ chưa dừng hẳn, thử lại sau vài giây.');
+    }
+    task.question = null;
+    if (choice === 'approve') { run.status = 'running'; this.orchestrator.executePlan(run); }
+    if (choice === 'revise' && q.kind === 'plan') { run.notes.push(text); this.orchestrator.startPlanning(run); }
+    else if (choice === 'revise' || choice === 'retry') this.resumeRun(task, text);
+    if (choice === 'cancel') { run.status = 'rejected'; run.finishedAt = T.nowIso(); this.orchestrator.onRunUpdate(run); }
+    if (choice === 'close') { task.state = 'done'; task.finishedAt = T.nowIso(); task.result = 'Đã đóng.'; T.addUpdate(task, 'Bạn đã đóng việc.'); this.onChange(task); }
+    return { status: 200, body: { ok: true } };
+  }
+
+  resumeRun(task, note) {
+    const repo = this.getRepo(task.repoId);
+    if (!repo) throw Object.assign(new Error('Repo của việc này không còn trong cấu hình.'), { status: 409 });
+    Object.assign(task, { autoTried: false, autoPending: false, blocked: null });
+    T.addUpdate(task, note ? `Làm tiếp với hướng dẫn: ${note}` : 'Chạy lại.');
+    this.orchestrator.resume(task.run, this.channelFor(repo), note);
+  }
+
+  stop(task) {
+    if (task.run && ['pending_start', 'planning', 'running'].includes(task.run.status)) { this.orchestrator.stopRun(task.run); return true; }
+    return false;
+  }
+
+  // Dừng tất cả (gọi SAU khi server đã tăng epoch và đặt paused): dừng run đang chạy, huỷ tự merge đang chờ idle(),
+  // diệt tiến trình của hiệu ứng đang chạy (push/gh của PR). Việc đang chờ merge giữ câu hỏi để bạn quyết khi bật lại.
+  stopAll(tasks) {
+    const stopped = [];
+    for (const t of tasks) {
+      if (this.stop(t)) { stopped.push(t.id); continue; }
+      if (t.autoPending) {
+        t.autoPending = false;
+        T.addUpdate(t, 'Dừng tất cả: huỷ tự merge. Bạn quyết khi bật lại.');
+        this.askMerge(t);
+        this.journal.append({ type: 'effect', taskId: t.id, action: 'merge', by: 'agent', decision: 'cancelled', code: 'stopped' });
+        this.onChange(t);
+        stopped.push(t.id);
+      }
+      if (t.effectInFlight && t.run) {
+        for (const e of [...(this.orchestrator.stoppers.get(t.run.id) || [])]) e.stop();
+        stopped.push(t.id);
+      }
+    }
+    return [...new Set(stopped)];
+  }
+
+  // v5.2 (P0): rào chắn sau Dừng tất cả. Engine (không được sửa) gỡ mục dừng của một tiến trình khi tiến trình đó
+  // đóng hết stdio hoặc 1 giây sau khi thoát kèm SIGKILL cả nhóm; busy hết khi luồng của run kết thúc. Thành công chỉ khi
+  // mọi run không còn mục dừng nào và không còn luồng nào, và mọi việc phụ (check-in) đã đóng. timeoutMs do chủ hệ thống
+  // đặt; null = chờ tới khi xác nhận (không bao giờ báo thành công sớm).
+  async confirmStopped(tasks, { timeoutMs = null, extra = [] } = {}) {
+    const t0 = Date.now();
+    const ids = tasks.filter((t) => t.run).map((t) => t.run.id);
+    const pending = () => ids.filter((id) => this.orchestrator.stoppers.has(id) || this.orchestrator.busy.has(id));
+    let extraDone = extra.length === 0;
+    Promise.all(extra.map((p) => Promise.resolve(p).catch(() => {}))).then(() => { extraDone = true; });
+    for (;;) {
+      const left = pending();
+      if (!left.length && extraDone) {
+        const working = tasks.filter((t) => t.state === 'working').map((t) => t.id);
+        return working.length ? { ok: false, pending: working, why: 'task_still_working' } : { ok: true, pending: [] };
+      }
+      if (timeoutMs !== null && Date.now() - t0 >= timeoutMs) return { ok: false, pending: left.length ? left : ['checkin'], why: 'timeout' };
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  resume(task, note = '') {
+    if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
+    if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
+    if (!task.run) return this.start(task);
+    const untrusted = this.trustRefusal(task);
+    if (untrusted) throw Object.assign(new Error(untrusted), { status: 409, code: 'sandbox_required' });
+    const d = this.decide(task, this.isolated(task) ? 'work' : 'work_in_place', 'user');
+    if (d.decision === 'deny') throw Object.assign(new Error(d.reason), { status: 409, code: d.code });
+    if (this.orchestrator.busy.has(task.run.id)) throw Object.assign(new Error('Tiến trình cũ chưa dừng hẳn.'), { status: 409, code: 'busy' });
+    return this.resumeRun(task, note);
+  }
+
+  // Khởi động lại: tiến trình đang chạy đã mất -> "đã dừng". Tự merge đang chờ không tự chạy lại: thành câu hỏi.
+  recover(tasks) {
+    for (const t of tasks) {
+      const r = t.run;
+      if (r && ['pending_start', 'planning', 'running'].includes(r.status)) {
+        r.status = 'stopped';
+        for (const s of r.steps) if (s.status === 'running') s.status = 'stopped';
+        t.state = 'stopped';
+        t.question = null;
+        T.addUpdate(t, 'Server khởi động lại giữa chừng; bấm Chạy tiếp để làm tiếp.');
+      }
+      if (t.autoPending || t.effectInFlight) Object.assign(t, { autoPending: false, effectInFlight: false });
+      if (r && r.status === 'await_merge' && t.question?.kind !== 'merge') { this.askMerge(t); T.addUpdate(t, 'Sau khởi động lại: chờ bạn quyết merge.'); }
+    }
+  }
+}
+
+module.exports = { Worker, actionOf, autoMergeOk };

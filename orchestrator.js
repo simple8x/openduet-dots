@@ -29,8 +29,6 @@ function positiveIntEnv(name, unset) {
 }
 const MAX_CONCURRENT = positiveIntEnv('OPENDUET_MAX_CONCURRENT', Infinity);
 const STEP_TIMEOUT_SEC = positiveIntEnv('OPENDUET_STEP_TIMEOUT_SEC', 0);
-// setTimeout nhận tối đa 2^31-1 ms; lớn hơn thì Node chạy ngay sau 1 ms, tức là mọi bước bị dừng lập tức.
-if (STEP_TIMEOUT_SEC > 2147483) throw new Error(`OPENDUET_STEP_TIMEOUT_SEC="${STEP_TIMEOUT_SEC}" không hợp lệ: tối đa 2147483 giây, hoặc bỏ trống để không giới hạn.`);
 
 // args(canWrite): chỉ coder/fixer được quyền sửa file; planner/reviewer chỉ đọc.
 // Ở chế độ không tương tác, các CLI này mặc định từ chối ghi file nên phải cấp quyền rõ ràng.
@@ -238,7 +236,31 @@ function commitWork({ worktreePath, title }) {
   runGit(worktreePath, ['commit', '-m', `openduet: ${title}`]);
 }
 
+// Dấu vân tay nội dung nhánh (v4.9, DeskDive "fresh evidence"): tree git của toàn bộ worktree, kể cả file chưa commit
+// (tôn trọng .gitignore), tính bằng một index tạm nên không đụng index/commit thật của nhánh.
+function worktreeTree({ worktreePath }) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return null;
+  const gitDir = runGit(worktreePath, ['rev-parse', '--absolute-git-dir']);
+  const env = { GIT_INDEX_FILE: path.join(gitDir, `openduet-fp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`) };
+  try {
+    runGit(worktreePath, ['read-tree', 'HEAD'], env);
+    runGit(worktreePath, ['add', '-A'], env);
+    return runGit(worktreePath, ['write-tree'], env);
+  } finally {
+    fs.rmSync(env.GIT_INDEX_FILE, { force: true });
+  }
+}
+
+function assertFresh(run) {
+  if (!run.reviewedTree) return; // run cũ (trước v4.9) hoặc không tính được vân tay: giữ hành vi cũ
+  if (worktreeTree(run) !== run.reviewedTree) {
+    run.staleTree = true;
+    throw Object.assign(new Error('Nội dung nhánh đã đổi sau khi test/review. Bấm Chạy tiếp để test và review lại.'), { code: 'stale_target' });
+  }
+}
+
 // Ném lỗi ở mọi bước thất bại; worktree chỉ bị xoá sau khi merge chắc chắn đã xong.
+// v4.9: nội dung nhánh phải đúng là nội dung đã test/review (reviewedTree); khác thì từ chối (code stale_target).
 function mergeRun(run) {
   const { repoCwd, worktreePath, branchName, title } = run;
   if (!worktreePath || !fs.existsSync(worktreePath)) throw new Error('Worktree của run không còn tồn tại.');
@@ -249,6 +271,7 @@ function mergeRun(run) {
   if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) {
     throw new Error('Repo đang có một merge dở dang, hãy xử lý xong trước.');
   }
+  assertFresh(run);
   commitWork(run);
   try {
     runGit(repoCwd, ['merge', '--no-ff', branchName, '-m', `Merge ${branchName}: ${title}`]);
@@ -258,6 +281,10 @@ function mergeRun(run) {
     throw new Error(conflicts ? `Xung đột ở: ${conflicts.split('\n').join(', ')}. Đã huỷ merge, nhánh vẫn còn.` : err.message);
   }
   cleanupWorktree(run);
+}
+
+function tryWorktreeTree(run) {
+  try { return worktreeTree(run); } catch (err) { logSafe('[vân tay nhánh]', err); return null; }
 }
 
 function cleanupWorktree(run) {
@@ -469,6 +496,7 @@ class Orchestrator {
     Object.assign(this, { agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage });
     this.stoppers = new Map(); // runId -> Set<{ stop, kill }>
     this.busy = new Map(); // runId -> số luồng đang chạy, chặn chạy tiếp khi luồng cũ chưa dừng hẳn
+    this.idleWaiters = new Map(); // runId -> [resolve]: chờ mọi luồng của run kết thúc (v4.9, dùng cho tự merge theo luật)
     this.running = 0;
     this.queue = []; // các bước agent đang chờ tới lượt
     this.inPlace = new Map(); // thư mục -> runId đang sửa trực tiếp (không worktree)
@@ -587,7 +615,7 @@ class Orchestrator {
         this.queue.push(resolve);
         const unregister = this.registerStop(run.id, () => {
           const at = this.queue.indexOf(resolve);
-          if (at >= 0) { this.queue.splice(at, 1); this.running++; unregister(); resolve(); }
+          if (at >= 0) { this.queue.splice(at, 1); this.running++; resolve(); }
         });
         this.queue[this.queue.length - 1].done = unregister;
       });
@@ -694,8 +722,20 @@ class Orchestrator {
       this.failRun(run, `${label}: ${err.message}`);
     } finally {
       const left = this.busy.get(run.id) - 1;
-      if (left) this.busy.set(run.id, left); else this.busy.delete(run.id);
+      if (left) this.busy.set(run.id, left); else { this.busy.delete(run.id); this.wakeIdle(run.id); }
     }
+  }
+
+  idle(runId) {
+    if (!this.busy.has(runId)) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.set(runId, [...(this.idleWaiters.get(runId) || []), resolve]));
+  }
+
+  wakeIdle(runId) {
+    const list = this.idleWaiters.get(runId);
+    if (!list) return;
+    this.idleWaiters.delete(runId);
+    for (const r of list) r();
   }
 
   startPlanning(run) {
@@ -850,6 +890,7 @@ class Orchestrator {
     this.busy.set(run.id, 1);
     try {
       if (!run.baseBranch) throw new Error('Run tách từ detached HEAD nên không có nhánh đích cho PR.');
+      assertFresh(run); // v4.9: không đẩy ra remote nội dung chưa được test/review
       commitWork(run);
       const exec = async (cmd, args) => {
         const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
@@ -863,6 +904,7 @@ class Orchestrator {
       cleanupWorktree(run);
     } finally {
       this.busy.delete(run.id);
+      this.wakeIdle(run.id);
     }
   }
 
@@ -872,6 +914,7 @@ class Orchestrator {
     if (run.worktreePath && !fs.existsSync(run.worktreePath)) throw new Error('Nhánh cô lập của run này không còn trên đĩa.');
     if (!run.worktreePath && run.branchName) throw new Error('Nhánh cô lập của run này đã được dọn.');
     // Đổi trạng thái ngay: runPlan bỏ qua run đang "stopped".
+    Object.assign(run, { evidence: null, reviewedTree: null, staleTree: false });
     Object.assign(run, this.settingsFrom(channel), { status: 'running', summary: '', finishedAt: null, notes: [...(run.notes || []), ...(note ? [note] : [])] });
 
     if (run.kind === 'ask') return this.startAsk(run);
@@ -1007,6 +1050,10 @@ class Orchestrator {
     ].join('\n\n'));
     if (run.status === 'stopped') return;
     run.summary = rev.stdout.trim().split('\n').slice(-5).join('\n').slice(0, 480);
+    // Bằng chứng cho đề xuất và cho luật tự merge (v4.9): chỉ là sự thật đo được, không suy từ lời của reviewer.
+    run.evidence = { tested: Boolean(run.testCmd) && !isMock, reviewOk: rev.code === 0, mock: isMock };
+    run.reviewedTree = run.worktreePath ? tryWorktreeTree(run) : null;
+    run.staleTree = false;
 
     const notes = [
       isMock ? 'mô phỏng, chưa có code nào được viết' : (tested ? 'test xanh' : 'chưa chạy test'),
@@ -1068,9 +1115,9 @@ module.exports = {
   scratchDir,
   isGitRepo,
   mergeRun,
+  worktreeTree,
   cleanupWorktree,
   clampRetries,
-  positiveIntEnv,
   safeReason,
   uid,
   nowIso,

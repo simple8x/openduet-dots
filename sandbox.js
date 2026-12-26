@@ -9,9 +9,7 @@ const { execFileSync } = require('child_process');
 
 const APP_DIR = fs.realpathSync(__dirname);
 const DATA_DIR = path.join(APP_DIR, 'data');
-const MODE = String(process.env.OPENDUET_SANDBOX || '').trim() || 'auto'; // auto | required | off
-// Gõ sai (vd "require") trước đây chạy như auto: có thể mất sandbox mà không ai biết.
-if (!['auto', 'required', 'off'].includes(MODE)) throw new Error(`OPENDUET_SANDBOX="${MODE}" không hợp lệ: chỉ nhận auto, required hoặc off.`);
+const MODE = process.env.OPENDUET_SANDBOX || 'auto'; // auto | required | off
 
 const inside = (dir, target) => target === dir || target.startsWith(dir + path.sep);
 const isProtected = (realPath) => inside(DATA_DIR, realPath);
