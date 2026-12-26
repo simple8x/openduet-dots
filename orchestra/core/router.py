@@ -240,7 +240,7 @@ class Router:
             conn.execute(
                 "INSERT INTO tickets(id, thread_id, goal, mandate, status, kind, repo_id, "
                 "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (ticket_id, thread_id, goal, dumps(mandate), "open", kind, repo_id, now(), now()),
+                (ticket_id, thread_id, goal, dumps(mandate), "queued", kind, repo_id, now(), now()),
             )
             conn.execute("UPDATE threads SET ticket_id=?, state='open' WHERE id=?", (ticket_id, thread_id))
             self.engine.log(

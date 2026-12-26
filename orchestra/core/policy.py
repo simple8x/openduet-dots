@@ -50,7 +50,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "branch_prefix": "agent/",
         "push": True,
         "open_pr": True,
-        "require_approval_before_push": False,
+        "require_approval_before_push": True,
         "require_approval_before_merge": True,
         "base_branch": "",
         "commit_message_prefix": "",
@@ -79,11 +79,44 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "token_env": "ORCHESTRA_API_TOKEN",
         "allow_unauthenticated_reads": False,
     },
+    # The behaviour of the version before the execution boundary was
+    # fixed.  It is never enabled in production; the regression tests use
+    # it to prove that they really catch the old behaviour.
+    "legacy_execution": False,
     "model_routing": {
         "router": {"model": "small", "effort": "low"},
         "worker": {"model": "large", "effort": "high"},
     },
 }
+
+
+
+DEFAULT_SETTINGS_EXTRA = {
+    "isolation": {
+        # auto    use the kernel sandbox when the kernel allows it
+        # strict  the kernel sandbox is required: no local fallback
+        # local   no namespaces (development only)
+        "mode": "auto",
+        "worker_uid": 1000,
+        "network": "deny",
+        "kill_process_tree": True,
+    },
+    "verification": {
+        # The harness decides the test command.  The agent never chooses it.
+        "commands": [],
+        "per_repo": {},
+        "timeout_s": 900,
+        "required": True,
+        "skip_exit_codes": [77],
+    },
+    "approval": {
+        "require_for_push": True,
+        "require_for_pull_request": True,
+        "ttl_s": 3600,
+        "allowed_approvers": [],
+    },
+}
+
 
 DEFAULT_RULES: List[Dict[str, Any]] = [
     {
@@ -118,7 +151,9 @@ DEFAULT_RULES: List[Dict[str, Any]] = [
 
 
 def default_settings() -> Dict[str, Any]:
-    return copy.deepcopy(DEFAULT_SETTINGS)
+    merged = copy.deepcopy(DEFAULT_SETTINGS)
+    merged.update(copy.deepcopy(DEFAULT_SETTINGS_EXTRA))
+    return merged
 
 
 def default_rules() -> List[Dict[str, Any]]:

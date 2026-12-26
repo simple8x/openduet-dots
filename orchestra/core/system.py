@@ -1,14 +1,11 @@
 """The system: wiring for the whole orchestration core.
 
-    Source -> event -> router (admission) -> ticket + mandate -> worker process
-                                          -> report -> router -> human
+    Source -> event -> router (admission) -> ticket + mandate
+            -> worker (kernel sandbox) -> stage -> verify -> approve -> dispatch
 
 The core holds every credential.  The worker process holds none: it reaches
-the model and the web through the proxy of the core, and it sees only its
-own workspace.
-
-Everything is durable: the state lives in one SQLite file, side effects live
-in a transactional outbox, and every decision is auditable.
+the model and the web through the broker, and it sees only its own
+workspace.
 """
 
 from __future__ import annotations
@@ -20,19 +17,24 @@ from typing import Any, Dict, List, Optional
 
 from .admission import Admission
 from .approvals import Approvals
+from .broker import Broker
+from .isolation import SandboxRunner
 from .models import build_adapter
 from .policy import default_rules, default_settings
-from .proxy import ModelProxy
 from .repos import RepoManager
 from .research import Researcher
 from .router import Router
 from .sources import ReplySink, SourceRegistry
 from .space import Space
+from .state import TaskState
 from .store import Engine, dumps, loads, now, uid
+from .verification import Verifier
 from .watchdog import Watchdog
 from .worker import WorkerRuntime
 
 PROMPTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "prompts")
+
+POLICY_KEYS = ("git", "approval", "verification", "isolation", "mode", "never_merge", "never_auto_merge")
 
 
 class System:
@@ -50,8 +52,13 @@ class System:
         self.admission = Admission(self.engine, self.model)
         self.repos = RepoManager(self.engine, self.settings, os.path.join(self.data_dir, "repos"))
         self.researcher = Researcher(self.settings(), os.path.join(self.data_dir, "research-cache"))
-        self.proxy = ModelProxy(self.model, self.researcher)
-        self.proxy_url = self.proxy.start()
+
+        # The broker holds the credentials and lends them to the workers.
+        self.broker = Broker(self.engine, self.model, self.researcher)
+        self.runner = SandboxRunner(self.settings(), os.path.join(self.data_dir, "bundle"))
+        self.verifier = Verifier(self.engine, self.settings, self.runner)
+        self.state = TaskState(self.engine)
+
         self.workers = WorkerRuntime(
             self.engine,
             self.model,
@@ -60,7 +67,7 @@ class System:
             os.path.join(self.data_dir, "sandboxes"),
             self.researcher,
             self.repos,
-            self.proxy,
+            None,
             self.data_dir,
         )
         self.workers.system_ref = self
@@ -81,9 +88,19 @@ class System:
 
     def set_settings(self, **kwargs: Any) -> Dict[str, Any]:
         merged = self.settings()
+        changed = any(key in kwargs for key in POLICY_KEYS)
         merged.update(kwargs)
+        if changed:
+            merged["policy_revision"] = int(self.policy_revision()) + 1
         self.engine.set_setting("settings", merged)
+        if "isolation" in kwargs:
+            # the runner reads the isolation settings, so it is rebuilt
+            self.runner = SandboxRunner(self.settings(), self.runner.bundle_dir)
+            self.verifier.runner = self.runner
         return merged
+
+    def policy_revision(self) -> int:
+        return int(self.settings().get("policy_revision", 1))
 
     def rules(self) -> List[Dict[str, Any]]:
         stored = self.engine.setting("rules", None)
@@ -111,11 +128,6 @@ class System:
 
     # ---------------------------------------------------------------- token
     def api_token(self) -> str:
-        """The API token.
-
-        From the environment when it is set, otherwise from a private file
-        in the data directory (mode 600).  Never stored in the database.
-        """
         env_name = self.settings().get("server", {}).get("token_env", "ORCHESTRA_API_TOKEN")
         token = os.environ.get(env_name, "")
         if token:
@@ -138,6 +150,7 @@ class System:
     # -------------------------------------------------------------- outbox
     def _register_handlers(self) -> None:
         self.engine.register_handler("worker.start", self._on_worker_start)
+        self.engine.register_handler("worker.dispatch", self._on_worker_dispatch)
         self.engine.register_handler("worker.resume", self._on_worker_resume)
         self.engine.register_handler("worker.stop", self._on_worker_stop)
         self.engine.register_handler("router.report", self._on_router_report)
@@ -146,6 +159,9 @@ class System:
 
     def _on_worker_start(self, payload: Dict[str, Any]) -> None:
         self._run_worker(payload["worker_id"])
+
+    def _on_worker_dispatch(self, payload: Dict[str, Any]) -> None:
+        self.workers.dispatch(payload["ticket_id"], payload.get("approval_id", ""))
 
     def _on_worker_resume(self, payload: Dict[str, Any]) -> None:
         ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (payload["ticket_id"],))
@@ -168,7 +184,6 @@ class System:
         )
 
     def _run_worker(self, worker_id: str, resume: bool = False) -> Any:
-        """Workers run in a thread on a live daemon, inline in tests."""
         if self.settings().get("daemon", {}).get("async_workers", True):
             return self.run_worker_async(worker_id, resume)
         if resume:
@@ -196,10 +211,15 @@ class System:
 
     # ---------------------------------------------------------------- cycle
     def tick(self) -> Dict[str, Any]:
+        # Crash recovery first: a task whose worker died becomes unknown and
+        # is never replayed by itself.
+        recovered = self.state.recover()
         summary = self.router.tick()
         for worker in self.system_workers_idle():
             self._run_worker(worker["id"])
         summary["watchdog"] = self.watchdog.sweep()
+        if recovered:
+            summary["recovered"] = [t["id"] for t in recovered]
         self.engine.bump_metric("ticks")
         return summary
 
@@ -227,11 +247,13 @@ class System:
     def create_task(self, **kwargs: Any) -> Dict[str, Any]:
         return self.router.create_task(**kwargs)
 
+    def cancel_task(self, ticket_id: str, reason: str = "cancelled by a human") -> bool:
+        return self.workers.cancel(ticket_id, reason)
+
     def heartbeat(self, component: str = "daemon") -> None:
         self.engine.write(
             lambda conn: self.engine.log(conn, component, "heartbeat", {"at": now()})
         )
 
     def close(self) -> None:
-        self.proxy.stop()
         self.engine.close()

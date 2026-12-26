@@ -179,6 +179,35 @@ CREATE TABLE IF NOT EXISTS metrics (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS evidence (
+    id             TEXT PRIMARY KEY,
+    ticket_id      TEXT NOT NULL,
+    verdict        TEXT NOT NULL,
+    candidate_sha  TEXT NOT NULL DEFAULT '',
+    tree_sha       TEXT NOT NULL DEFAULT '',
+    base_sha       TEXT NOT NULL DEFAULT '',
+    branch         TEXT NOT NULL DEFAULT '',
+    repo           TEXT NOT NULL DEFAULT '',
+    test_commands  TEXT NOT NULL DEFAULT '[]',
+    exit_codes     TEXT NOT NULL DEFAULT '[]',
+    logs_path      TEXT NOT NULL DEFAULT '',
+    policy_revision INTEGER NOT NULL DEFAULT 0,
+    epoch          INTEGER NOT NULL DEFAULT 0,
+    reviewer_verdict TEXT NOT NULL DEFAULT 'pending',
+    created_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id         TEXT PRIMARY KEY,
+    ticket_id  TEXT NOT NULL,
+    phase      TEXT NOT NULL,
+    sandboxed  INTEGER NOT NULL DEFAULT 0,
+    exit_code  INTEGER,
+    timed_out  INTEGER NOT NULL DEFAULT 0,
+    started_at REAL NOT NULL,
+    ended_at   REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id);
 CREATE INDEX IF NOT EXISTS idx_events_decision ON events(decision);
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status);
@@ -186,6 +215,46 @@ CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
 CREATE INDEX IF NOT EXISTS idx_tickets_kind ON tickets(kind);
 CREATE INDEX IF NOT EXISTS idx_artifacts_ticket ON artifacts(ticket_id);
 """
+
+
+# Columns added after the first release.  They are added with ALTER TABLE
+# so an existing database keeps working.
+TICKET_COLUMNS = {
+    "claimed_by": "TEXT NOT NULL DEFAULT ''",
+    "lease_expires": "REAL",
+    "candidate_sha": "TEXT NOT NULL DEFAULT ''",
+    "base_sha": "TEXT NOT NULL DEFAULT ''",
+    "tree_sha": "TEXT NOT NULL DEFAULT ''",
+    "branch_name": "TEXT NOT NULL DEFAULT ''",
+    "evidence_id": "TEXT NOT NULL DEFAULT ''",
+    "policy_revision": "INTEGER NOT NULL DEFAULT 0",
+    "epoch": "INTEGER NOT NULL DEFAULT 0",
+    "effect_receipt": "TEXT NOT NULL DEFAULT ''",
+    "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
+    "verdict": "TEXT NOT NULL DEFAULT ''",
+}
+
+APPROVAL_COLUMNS = {
+    "repo": "TEXT NOT NULL DEFAULT ''",
+    "branch": "TEXT NOT NULL DEFAULT ''",
+    "base_sha": "TEXT NOT NULL DEFAULT ''",
+    "candidate_sha": "TEXT NOT NULL DEFAULT ''",
+    "evidence_id": "TEXT NOT NULL DEFAULT ''",
+    "action": "TEXT NOT NULL DEFAULT ''",
+    "policy_revision": "INTEGER NOT NULL DEFAULT 0",
+    "epoch": "INTEGER NOT NULL DEFAULT 0",
+    "expires_at": "REAL",
+    "approver": "TEXT NOT NULL DEFAULT ''",
+    "consumed_at": "REAL",
+    "scope": "TEXT NOT NULL DEFAULT ''",
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection, table: str, columns: Dict[str, str]) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(" + table + ")")}
+    for name, spec in columns.items():
+        if name not in existing:
+            conn.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + spec)
 
 
 def now() -> float:
@@ -223,6 +292,8 @@ class Engine:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        _add_missing_columns(self.conn, "tickets", TICKET_COLUMNS)
+        _add_missing_columns(self.conn, "approvals", APPROVAL_COLUMNS)
         self._handlers: Dict[str, Callable[[Dict[str, Any]], None]] = {}
         self.set_setting("schema_version", SCHEMA_VERSION)
 
@@ -285,12 +356,25 @@ class Engine:
                 )
                 sent.append(row["id"])
             except Exception as exc:
+                import traceback
+
                 self.conn.execute(
                     "UPDATE outbox SET status='failed' WHERE id=?", (row["id"],)
                 )
                 self.conn.execute(
                     "INSERT INTO audit(ts, actor, action, detail) VALUES (?,?,?,?)",
-                    (now(), "engine", "outbox.failed", dumps({"id": row["id"], "error": str(exc)})),
+                    (
+                        now(),
+                        "engine",
+                        "outbox.failed",
+                        dumps(
+                            {
+                                "id": row["id"],
+                                "error": str(exc),
+                                "traceback": traceback.format_exc()[-1500:],
+                            }
+                        ),
+                    ),
                 )
         return sent
 

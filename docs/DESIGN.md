@@ -210,6 +210,30 @@ riêng mỗi worker, lệnh nền chuyển sang job sau 5 giây, cấm merge/aut
 issue, admission chỉ nhận việc từ người có tên trong danh sách, token git không
 lọt vào agent.
 
+## 17b. Ranh giới thực thi (v3)
+
+Bốn invariant được đóng ở ranh giới thực thi, không đổi kiến trúc ở mục 2-16.
+Chi tiết: docs/EXECUTION-BOUNDARY.md.
+
+* **ISOLATION** (isolation.py, sandbox_init.py, broker.py): worker là một cây tiến
+  trình trong user/mount/net/pid namespace; chỉ workspace + bundle được mount;
+  network default-deny; model/web đi qua broker unix socket với capability và
+  budget theo run, thu hồi khi run kết thúc; strict mode không có fallback local;
+  timeout/stop giết toàn bộ process tree.
+* **VERIFICATION** (verification.py): lệnh test đến từ harness, chạy trên snapshot
+  `git archive` của tree SHA; verdict PASS/FAIL/SKIP/TIMEOUT/UNKNOWN; evidence bind
+  candidate/tree/base/branch/lệnh/exit code/log/policy revision/epoch. Chỉ PASS mới
+  được tạo commit.
+* **STATE** (state.py): máy trạng thái task với claim và transition compare-and-set;
+  `done` chỉ khi có effect receipt đã verify; `unknown` sau crash không tự replay;
+  recover() chạy ở đầu mỗi tick.
+* **APPROVAL** (approvals.py): duyệt mặc định cho mọi push/PR, không có policy bypass;
+  approval bind 8 trường; consume CAS đúng một lần tại dispatch; push exact SHA đã
+  test rồi đọc lại remote.
+
+Nơi hiện thực: worker.py::_stage_verify_dispatch và worker.py::dispatch là hai
+chặng duy nhất có thể tạo commit và tạo effect.
+
 ## 18. Khi nào kiến trúc này KHÔNG phù hợp
 
 - Một người làm một việc: một phiên đủ, rẻ hơn nhiều.
@@ -220,7 +244,8 @@ lọt vào agent.
 ## 19. Chưa làm trong bản này
 
 - Watchdog độc lập như một agent riêng (mới là giám sát tiến độ trong tiến trình).
-- Worker chạy trên máy/container từ xa; hiện chạy trong workspace cục bộ.
+- Worker chạy trong sandbox kernel của chính máy chủ (user/mount/net/pid namespace);
+  chưa có backend chạy worker trên máy/container từ xa.
 - Nguồn sự kiện thật: CLI, HTTP webhook và lịch; chưa có adapter Slack/Telegram/GitHub
   poll kiểu plugin.
 - Song song hoá nhiều worker: giới hạn max_workers có hiệu lực nhưng vẫn chạy trong

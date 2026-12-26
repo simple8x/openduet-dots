@@ -2,6 +2,10 @@
 
 Bản này ghi lại từng phát hiện của đợt review, cách sửa, và phần còn lại chưa đóng.
 
+Ranh giới thực thi (isolation, verification, state, approval) được mô tả chi tiết
+ở [docs/EXECUTION-BOUNDARY.md](EXECUTION-BOUNDARY.md). Tài liệu này giữ phần tổng
+quan và danh sách phần còn thiếu.
+
 ## 1. Các phát hiện đã sửa
 
 | # | Phát hiện | Cách sửa | Test hồi quy |
@@ -10,33 +14,50 @@ Bản này ghi lại từng phát hiện của đợt review, cách sửa, và p
 | 2 | Worker ghi sang thư mục bên cạnh | so sánh theo thành phần đường dẫn (không phải tiền tố chuỗi), nên "ws-evil" cạnh "ws" bị chặn | ::test_sibling_directory_is_refused |
 | 3 | Token lọt vào shell của worker | môi trường worker dựng lại từ allowlist, không kế thừa; tên biến chứa token/secret/key/password/credential bị loại | ::TestTokenLeak |
 | 4 | Task nghiên cứu được cấp tool ghi file và chạy shell | tool surface theo loại task: code / research / ops; research chỉ đọc, search, fetch, ghi report | ::TestToolSurfaceByKind |
-| 5 | Lệnh test exit 1 nhưng vẫn commit/push và báo DONE | executor ghi lại mọi lệnh fail; core chặn commit/push, ticket fail kèm lý do | ::test_failing_command_blocks_commit_and_push |
-| 6 | Approval bị từ chối nhưng resume vẫn push | resume kiểm tra lại quyết định của người tại đúng điểm thực thi; trạng thái "denied" chặn vĩnh viễn, ghi log resume.refused | ::test_denied_approval_cannot_be_resumed_into_a_push |
+| 5 | Lệnh test exit 1 nhưng vẫn commit/push và báo DONE | **sửa ở tận gốc**: lệnh test do harness chỉ định, chạy trên snapshot bất biến của tree, verdict FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn commit và push | ::test_a_skipped_harness_test_blocks_the_push |
+| 6 | Approval bị từ chối nhưng resume vẫn push | approval bind 8 trường, consume CAS đúng một lần ngay tại dispatch; deny/expire/replay/epoch đổi đều chặn | ::test_denied_approval_cannot_be_resumed_into_a_push |
 | 7 | Token clone nằm trong remote URL và .git/config | URL sạch; credential đi qua GIT_ASKPASS (file 700 ngoài workspace); scrub .git/config sau clone | ::TestGitCredentialHygiene |
 | 8 | API mặc định cho đọc dữ liệu không auth | mọi endpoint (kể cả đọc) cần token; so sánh constant-time; bind mặc định 127.0.0.1 | ::TestApiAuth, test_api.py |
-| 9 | Worker không cách ly khỏi DB và credentials | worker chạy ở **tiến trình riêng**, môi trường allowlist, không có đường dẫn DB, không có key; gọi model và web qua proxy của core (localhost + token ngẫu nhiên) | ::test_worker_process_sees_no_credentials_and_no_database |
+| 9 | Worker không cách ly khỏi DB và credentials | **sửa ở tận gốc**: worker chạy trong sandbox kernel (user/mount/net/pid namespace), chỉ thấy workspace + bundle; không có DB, không có credential, không có `.git`, không có core source | ::test_the_core_source_is_not_visible, ::test_only_the_workspace_and_the_bundle_are_visible |
+| 10 | Worker dùng chung OS user với core, đi vòng để dò đường dẫn DB | uid riêng trong user namespace; capability token theo từng run; network default-deny | ::test_the_run_uses_the_kernel_sandbox, ::test_the_sandbox_has_no_network |
+| 11 | Task research cũng có tool ghi file và chạy shell | tool surface theo loại task + capability của broker theo loại task (research chỉ search/fetch) | ::TestToolSurfaceByKind |
+| 12 | Worker.status=failed / max-turn / cancel / timeout vẫn có thể thành DONE | máy trạng thái với transition CAS; `done` chỉ khi có effect receipt đã verify (đọc lại SHA remote); `unknown` không tự replay | ::test_a_timeout_kills_the_run_and_pushes_nothing |
+| 13 | Push theo tên nhánh mutable | push đúng SHA đã test (`git push origin <sha>:refs/heads/<branch>`), rồi đọc lại remote để xác nhận | ::test_the_push_sends_the_exact_sha |
+| 14 | Timeout/stop chỉ giết tiến trình trực tiếp | kill toàn bộ process tree (killpg + kill, trong pid namespace) | ::test_a_timeout_kills_the_whole_process_tree |
 
 ## 2. Mô hình cách ly hiện tại
 
-    +--------------------------- core process (giữ mọi credential) ----------------+
-    |  DB (SQLite)   token git   API key   search key   token API                    |
-    |       |             |            |           |           |                        |
-    |       |        proxy localhost (127.0.0.1, token ngẫu nhiên)                     |
-    +-------+-------------+------------+-----------+-----------------------------+
+    +----------------------- core process (giữ mọi credential) ------------------+
+    |  DB (SQLite)   token git   API key   search key   token API                |
+    |       |             |            |           |           |                       |
+    |       |        broker unix socket (per-run capability + budget)               |
+    +-------+-------------+------------+-----------+---------------------------+
             |  spec.json (chỉ goal + đường dẫn workspace, không secret)
             v
-    +------------------- worker process (không credential nào) ---------------------+
-    |  env allowlist: PATH, LANG, HOME=workspace, TMPDIR=workspace                 |
-    |  cwd = workspace của task                                                   |
-    |  sandbox: chỉ đọc/ghi trong workspace, không đường dẫn tuyệt đối            |
-    |  tool theo loại task; không có git push, không có DB                         |
-    +------------------------------------------------------------------------------+
+    +------------- worker process (kernel sandbox, không credential nào) ---------+
+    |  unshare --user --mount --net --pid --fork                               |
+    |  user namespace  : uid riêng của lần chạy                                |
+    |  mount namespace : /work (rw) /out (rw) /worker (ro) + /usr,/bin,/lib     |
+    |                    không có DB, token, core source, .git, docker socket    |
+    |  net namespace   : không có interface -> network default-deny              |
+    |  pid namespace   : giết sandbox = giết mọi hậu duệ                        |
+    |  env allowlist   : PATH, LANG, HOME=/work, TMPDIR=/work/.tmp               |
+    |  tool theo loại task; không có git push, không có DB                       |
+    +-----------------------------------------------------------------------------+
 
-Sau khi worker kết thúc, **core** (không phải agent) thực hiện commit → push → mở
-pull request, và chỉ thực hiện khi:
-* không có lệnh nào fail (cổng kiểm chứng),
-* phê duyệt của người vẫn còn hiệu lực (đọc lại ở điểm thực thi),
-* task chưa kết thúc.
+Sau khi worker kết thúc, **core** (không phải agent) thực hiện:
+
+    stage tree -> verify (harness, snapshot bất biến) -> commit -> approval
+              -> dispatch (consume approval 1 lần) -> push exact sha
+              -> đọc lại remote -> effect receipt -> done
+
+Chỉ thực hiện khi **tất cả** điều sau đúng tại điểm dispatch:
+
+* verdict của harness = PASS (FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn),
+* approval còn hiệu lực, đúng epoch, đúng policy revision, đúng candidate SHA,
+* evidence trỏ đúng commit và đúng tree,
+* HEAD nhánh local và base trên remote không đổi,
+* approval được consume bằng compare-and-set, đúng một lần.
 
 ## 3. Điều đã làm khác
 
@@ -44,39 +65,55 @@ pull request, và chỉ thực hiện khi:
   (chmod 600), không lưu trong database.
 - Token git: database chỉ lưu *tên* biến môi trường.
 - Thư mục data/specs (700) chứa spec của worker, xoá ngay sau khi dùng.
-- Lệnh shell của worker: timeout cứng, bị kill, không kế thừa biến môi trường.
+- Lệnh shell của worker: timeout cứng, bị kill **cùng cả process tree**, không
+  kế thừa biến môi trường.
 - Agent không bao giờ merge; token agent không cần quyền merge.
+- Agent làm việc trên bản copy của repo **không có `.git`**; core giữ toàn bộ
+  git metadata và tự stage/commit/push.
+- Lệnh test của harness chạy trong snapshot tách rời, không chạy trong workspace
+  đang sửa.
 
 ## 4. Lỗ hổng còn lại (đã biết, chưa đóng)
 
 - **Prompt injection**: sự kiện không tin cậy điều khiển agent. Admission (3 trích dẫn,
-  người gửi phải trong danh sách) giảm bề mặt tấn công nhưng không loại bỏ. Cần cách ly
-  ở tầng công cụ: agent chỉ được sửa file trong workspace, không được chạm hệ thống thật.
-- **Cùng OS user**: worker và core vẫn chạy cùng user, nên worker có thể dò đường dẫn DB
-  bằng cách đi quanh hệ thống file. Cần user riêng cho worker, hoặc chạy worker trong
-  container không có volume DB. Xem bước cụ thể ở mục 5.
-- **Proxy token**: worker biết token của proxy localhost, nên nó có thể dùng model tự do
-  (tiền). Core đếm token và kiểm tra ngân sách, nhưng chưa có quota cứng theo worker.
+  người gửi phải trong danh sách) + cô lập kernel giảm bề mặt tấn công nhưng không
+  loại bỏ. Agent vẫn có thể viết nội dung tùy ý trong workspace; cổng kiểm chứng
+  và phê duyệt là lớp phòng thủ cuối.
+- **Bản đồ uid đầy đủ**: cần `newuidmap`/`newgidmap` (gói `uidmap`). Ở môi
+  trường không có helper, worker chạy với uid 0 *bên trong* user namespace (vẫn bị
+  giới hạn bởi mount/net/pid namespace và đã drop capability). CI cài `uidmap`.
+- **`/proc` trong sandbox**: không mount được procfs mới bên trong user namespace
+  khi host ghi `/proc` bị khoá. Sandbox chạy không có `/proc`.
+- **Seccomp**: chưa có filter seccomp cứng; mới có namespace + drop capability +
+  `PR_SET_NO_NEW_PRIVS`.
+- **Docker socket**: không được bind vào sandbox. Nhưng nếu Orchestra chạy trong
+  container có `/var/run/docker.sock`, socket nằm trong mount namespace của core —
+  cần cắm volume riêng / `ProtectSystem` ở tầng deploy.
+- **Proxy/broker**: đã có capability theo run, budget và thu hồi khi run kết thúc,
+  nhưng chưa có quota cứng theo *người dùng* hay theo giờ ngoài budget của run.
 - **Chưa có CLI shim**: chưa gắn gh/git vào tài khoản deployment và chặn CLI khác.
 - **Chưa có kiểm tra credential helper** (git credential.*, http.*extraheader).
-- **Chưa có container stateless** cho worker: hiện chạy trong workspace thư mục.
 - **Chi phí**: cost_usd chưa nối bảng giá thật.
 - **Không có giao diện web**: API là đủ, nhưng chưa có dashboard.
 
-## 5. Đóng nốt lỗ hổng "cùng OS user" (khuyến nghị)
+## 5. Lớp phòng thủ cuối cùng ở tầng deploy
 
-Docker (đơn giản nhất): chạy worker trong container riêng không mount thư mục data:
+Bật branch protection trên nhánh chính, không cấp quyền merge cho token của
+agent, và chạy daemon dưới user riêng:
+
+    [Service]
+    User=orchestra
+    ProtectSystem=strict
+    ReadWritePaths=/var/lib/orchestra
+    InaccessiblePaths=/var/lib/orchestra/orchestra.db
+    PrivateTmp=true
+    NoNewPrivileges=true
+    RestrictAddressFamilies=AF_UNIX
+
+Nếu chạy bằng Docker, worker chạy trong container riêng không mount thư mục data:
 
     docker compose exec orchestra \
         su -s /bin/sh orchestra-worker -c "python -m orchestra.cli --data /data/sandboxes run-worker"
 
-systemd: tạo user riêng và giới hạn bằng systemd sandbox:
-
-    [Service]
-    User=orchestra-worker
-    ProtectSystem=strict
-    ReadWritePaths=/var/lib/orchestra/sandboxes
-    InaccessiblePaths=/var/lib/orchestra/orchestra.db
-
-Kèm bảo vệ ở tầng git: bật branch protection trên nhánh chính, không cấp quyền merge
-cho token của agent. Đó là lớp phòng thủ cuối cùng nếu token bị lộ.
+Cấu hình mặc định của bản này: `isolation.mode = strict` khi triển khai thật,
+`auto` khi thử nghiệm.

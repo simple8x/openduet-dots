@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from .gitread import LocalGitReader  # noqa: F401  (re-export)
 from .sandbox import sanitized_env
 from .store import dumps, loads, now
 
@@ -207,6 +208,112 @@ class GitWorkspace:
             return {"ok": False, "error": (res["stderr"] or res["stdout"])[-800:]}
         return {"ok": True, "branch": branch}
 
+    def create_branch_with_base(self, ticket_id: str, slug: str) -> Dict[str, Any]:
+        """Create the branch and remember the base commit it starts from."""
+        path = self.ensure_clone(ticket_id)
+        prefix = self.git_policy.get("branch_prefix", "agent/")
+        branch = prefix + slugify(slug) + "-" + ticket_id.split("_")[-1][:6]
+        base = self.repo.get("base_ref") or self.repo.get("default_branch") or "main"
+        self._git(path, ["fetch", "origin", base])
+        self._git(path, ["checkout", "-B", branch, "origin/" + base])
+        base_sha = self.base_sha(ticket_id, base)
+        return {"branch": branch, "base": base, "base_sha": base_sha, "path": path}
+
+    def stage_tree(self, ticket_id: str) -> str:
+        """Stage the changes and return the immutable tree sha.
+
+        No commit is created here: the commit may only be created after the
+        harness verified this exact tree.
+        """
+        path = self.workspace_dir(ticket_id)
+        self._git(path, ["add", "-A"])
+        res = self._git(path, ["write-tree"])
+        return res["stdout"].strip()
+
+    def commit_tree(self, ticket_id: str, tree_sha: str, parent_sha: str, message: str) -> Dict[str, Any]:
+        """Create the commit object from a verified tree."""
+        path = self.workspace_dir(ticket_id)
+        res = self._git(
+            path,
+            ["commit-tree", tree_sha, "-p", parent_sha, "-m", message],
+            env=self.git_env(),
+        )
+        if not res["ok"]:
+            return {"ok": False, "error": res["stderr"][-400:]}
+        return {"ok": True, "sha": res["stdout"].strip()}
+
+    def point_branch(self, ticket_id: str, branch: str, sha: str) -> Dict[str, Any]:
+        path = self.workspace_dir(ticket_id)
+        res = self._git(path, ["update-ref", "refs/heads/" + branch, sha])
+        return {"ok": res["ok"], "error": res["stderr"][-300:]}
+
+    # ------------------------------------------------------- exact effects
+    def head_sha(self, ticket_id: str) -> str:
+        path = self.workspace_dir(ticket_id)
+        res = self._git(path, ["rev-parse", "HEAD"])
+        return res["stdout"].strip()
+
+    def tree_sha(self, ticket_id: str) -> str:
+        path = self.workspace_dir(ticket_id)
+        res = self._git(path, ["rev-parse", "HEAD^{tree}"])
+        return res["stdout"].strip()
+
+    def base_sha(self, ticket_id: str, base: str = "") -> str:
+        path = self.workspace_dir(ticket_id)
+        base = base or self.repo.get("base_ref") or self.repo.get("default_branch") or "main"
+        res = self._git(path, ["rev-parse", "origin/" + base])
+        if not res["ok"]:
+            res = self._git(path, ["rev-parse", base])
+        return res["stdout"].strip()
+
+    def push_exact(self, ticket_id: str, sha: str, branch: str) -> Dict[str, Any]:
+        """Push an exact commit, not a branch name.
+
+        The remote ref is written from the object we tested.  If the remote
+        branch moved in the meantime, the push is refused by git itself.
+        """
+        if not self.git_policy.get("push", True):
+            return {"ok": False, "error": "push disabled by policy"}
+        path = self.workspace_dir(ticket_id)
+        ref = "refs/heads/" + branch
+        res = self._git(
+            path,
+            ["push", "origin", sha + ":" + ref],
+            timeout=180,
+            env=self.git_env(with_token=True),
+        )
+        if not res["ok"]:
+            return {"ok": False, "error": (res["stderr"] or res["stdout"])[-800:]}
+        return {"ok": True, "branch": branch, "sha": sha, "ref": ref}
+
+    def remote_sha(self, ticket_id: str, branch: str) -> str:
+        """The current sha of a remote branch, empty when it does not exist."""
+        path = self.workspace_dir(ticket_id)
+        if not os.path.isdir(os.path.join(path, ".git")):
+            return ""
+        res = self._git(
+            path,
+            ["ls-remote", "origin", "refs/heads/" + branch],
+            timeout=60,
+            env=self.git_env(with_token=True),
+        )
+        parts = res["stdout"].split()
+        return parts[0] if parts else ""
+
+    def remote_base_sha(self, ticket_id: str, base: str = "") -> str:
+        base = base or self.repo.get("base_ref") or self.repo.get("default_branch") or "main"
+        path = self.workspace_dir(ticket_id)
+        if not os.path.isdir(os.path.join(path, ".git")):
+            return ""
+        res = self._git(
+            path,
+            ["ls-remote", "origin", "refs/heads/" + base],
+            timeout=60,
+            env=self.git_env(with_token=True),
+        )
+        parts = res["stdout"].split()
+        return parts[0] if parts else ""
+
     def open_pull_request(self, ticket_id: str, branch: str, title: str, body: str) -> Dict[str, Any]:
         """Open a PR/MR when the provider allows it.  Never merge."""
         if not self.git_policy.get("open_pr", True):
@@ -261,50 +368,6 @@ class GitWorkspace:
             return {"ok": False, "error": f"HTTP {exc.code}: {detail}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:400]}
-
-
-class LocalGitReader:
-    """Read only git access for a worker process.
-
-    No credentials, no token, sanitised environment: the worker can look at
-    the status and the diff of its own workspace, nothing else.
-    """
-
-    def __init__(self, workspace: str):
-        self.workspace = os.path.abspath(workspace)
-
-    def _git(self, args: List[str], timeout: int = 60) -> Dict[str, Any]:
-        env = sanitized_env(home=self.workspace)
-        try:
-            proc = subprocess.run(
-                ["git"] + args,
-                cwd=self.workspace,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except Exception as exc:
-            return {"ok": False, "stdout": "", "stderr": str(exc)[:200], "code": 1}
-        return {
-            "ok": proc.returncode == 0,
-            "code": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-        }
-
-    def status(self) -> Dict[str, Any]:
-        res = self._git(["status", "--porcelain"])
-        branch = self._git(["rev-parse", "--abbrev-ref", "HEAD"])
-        return {
-            "ok": res["ok"],
-            "changed": [line[3:] for line in res["stdout"].splitlines() if line.strip()],
-            "branch": branch["stdout"].strip(),
-        }
-
-    def diff(self, max_chars: int = 12000) -> str:
-        res = self._git(["diff", "HEAD"])
-        return (res["stdout"] or res["stderr"])[:max_chars]
 
 
 def parse_repo_url(url: str) -> Dict[str, str]:

@@ -52,7 +52,10 @@ ngân sách, xử lý sự cố.
     cd orchestra
     python3 -m orchestra.cli init
     python3 -m orchestra.cli demo            # 5 tin nhắn: 3 cái rác bị bỏ qua, 1 việc thật
-    python3 -m unittest discover -s tests    # 40 test
+    python3 -m unittest discover -s tests    # 74 test
+
+    # 4 regression test phải ĐỎ trước khi sửa (chứng minh test bắt đúng lỗi)
+    ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions
 
 ## Giao việc thật
 
@@ -85,11 +88,17 @@ ngân sách, xử lý sự cố.
     Space (review)                 ticket + mandate + worker (1 transaction)
                                             |
                                             v
-                              agent loop: đọc → sửa → chạy test → báo cáo
+                       agent loop trong sandbox kernel (đọc → sửa → chạy test → báo cáo)
                                             |
-                        core (không phải agent): commit → push → mở PR → báo người
+              core (không phải agent): stage tree → harness test trên snapshot bất biến
                                             |
-                              có hành động rủi ro? --> dừng, chờ người duyệt
+                        PASS? --no--> chặn, ticket failed, không commit, không push
+                        |
+                        yes
+                        v
+                    commit → xin duyệt (bind SHA + evidence) → dừng, chờ người duyệt
+                                            |
+              consume approval (1 lần) → push exact SHA → đọc lại remote → báo người
 
 ## Lệnh
 
@@ -101,13 +110,34 @@ ngân sách, xử lý sự cố.
 
 ## Cách ly thực thi
 
-* Worker chạy ở **tiến trình riêng**: môi trường allowlist (không có token, key, secret
-  nào), không có đường dẫn database, chỉ đọc/ghi trong workspace của task.
-* Worker gọi model và web qua **proxy của core** (localhost + token ngẫu nhiên), nên
-  API key không tồn tại trong tiến trình worker.
-* Agent **không** commit/push. Core thực hiện commit → push → mở pull request, và chỉ khi
-  không có lệnh nào fail và phê duyệt vẫn còn hiệu lực.
-* Tool surface theo loại task: task nghiên cứu không có ghi file, không có shell.
+Bốn invariant ở ranh giới thực thi, chi tiết ở
+[docs/EXECUTION-BOUNDARY.md](docs/EXECUTION-BOUNDARY.md):
+
+* **ISOLATION** — worker và cả lệnh test của harness chạy trong **sandbox kernel
+  thật** (`unshare --user --mount --net --pid`): uid riêng, chỉ workspace được cấp,
+  không DB/token/core source/`.git`/docker socket, **network default-deny**. Worker gọi
+  model/web qua **broker unix socket của core** với capability + budget theo từng run,
+  được thu hồi khi run kết thúc. `isolation.mode=strict` thì không có fallback local.
+  Stop/timeout giết **toàn bộ process tree**.
+* **VERIFICATION** — lệnh test do **harness** chỉ định (`verification.commands`),
+  chạy trên **snapshot bất biến** (`git archive` của tree SHA), không phải trên lệnh
+  tùy ý của agent. Verdict PASS mới được commit; FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn.
+  Evidence bind candidate SHA, tree, base, branch, lệnh, exit code, log, policy rev,
+  epoch.
+* **STATE** — claim và transition là compare-and-set. Worker fail, hết lượt, cancel,
+  timeout, lỗi tiến trình, result thiếu/hỏng **không bao giờ** thành DONE và không
+  dispatch effect. `done` chỉ khi có effect receipt đã verify (đọc lại SHA remote).
+  `unknown` (sau crash) không tự replay.
+* **APPROVAL** — mọi push/PR cần duyệt, không có policy bypass. Approval bind
+  repo/branch/base SHA/candidate SHA/evidence ID/action/policy revision/epoch, được
+  **consume bằng CAS đúng một lần ngay tại dispatch**. Push **đúng SHA đã test**, không
+  push tên nhánh mutable. Head/base đổi, deny, expired, cancel, replay đều chặn.
+
+Các điểm khác:
+
+* Agent làm việc trên bản copy của repo **không có `.git`**; core giữ git metadata.
+* Tool surface và capability theo loại task: task nghiên cứu không có ghi file,
+  không có shell, không có search/fetch cho task code.
 * Token git đi qua GIT_ASKPASS, không nằm trong URL và không nằm trong .git/config.
 
 ## API
@@ -124,18 +154,25 @@ trường ORCHESTRA_API_TOKEN, nếu không có thì hệ thống sinh và ghi v
     orchestra/core/store.py       schema, Engine (single writer), outbox giao dịch
     orchestra/core/admission.py   fast table + judgement + kiểm tra 3 trích dẫn
     orchestra/core/router.py      router: intake, admission, dispatch, trả lời
-    orchestra/core/worker.py      worker: agent loop bền vững, git side effects
+    orchestra/core/worker.py      RANH GIỚI THỰC THI: claim → agent → verify → commit → duyệt → push
+    orchestra/core/isolation.py   sandbox kernel (user/mount/net/pid namespace), kill tree
+    orchestra/core/sandbox_init.py init bên trong namespace: mount, chroot, drop caps
+    orchestra/core/broker.py      unix-socket broker: capability + budget theo run
+    orchestra/core/state.py       máy trạng thái task: claim/transition CAS, recovery
+    orchestra/core/verification.py harness test trên snapshot bất biến + evidence
+    orchestra/core/approvals.py   phê duyệt bị bind, consume CAS một lần
     orchestra/core/tools.py       bề mặt tool: router KHÔNG có tool thực thi
-    orchestra/core/git.py         clone / branch / commit / push / PR
+    orchestra/core/git.py         clone / branch / stage / commit / push exact sha / PR
     orchestra/core/repos.py       sổ đăng ký repo (token chỉ lưu tên biến môi trường)
     orchestra/core/research.py    search provider + fetch + cache
     orchestra/core/scheduler.py   cron, ngân sách, giới hạn song song
     orchestra/core/api.py         HTTP API + webhook (stdlib)
     orchestra/core/daemon.py      vòng lặp always-on
     orchestra/core/watchdog.py    giám sát tiến độ, drift, kill switch
-    orchestra/core/approvals.py   ranh giới phê duyệt
     orchestra/core/space.py       ngữ cảnh dùng chung (goal/decisions/wip/review)
     orchestra/core/models.py      adapter: mock, Anthropic, OpenAI-compatible
+    orchestra/workerpkg/          runtime của worker (không core, không credential)
     orchestra/prompts/            prompt cho router/worker/admission/reply/nghiên cứu
     deploy/                       Dockerfile, compose, systemd, install.sh
-    docs/                         thiết kế, vận hành, git provider, API, bảo mật
+    docs/                         thiết kế, vận hành, git provider, API, bảo mật,
+                                  ranh giới thực thi

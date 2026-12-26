@@ -60,37 +60,7 @@ def find_quote(text: str, markers: List[str]) -> str:
 
 
 # --------------------------------------------------------------- data types
-@dataclass
-class ToolSpec:
-    name: str
-    description: str
-    parameters: Dict[str, Any] = field(default_factory=dict)
-
-    def schema(self) -> Dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": self.parameters.get("properties", {}),
-            "required": self.parameters.get("required", []),
-        }
-
-
-@dataclass
-class ToolCall:
-    id: str
-    name: str
-    arguments: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class ModelTurn:
-    text: str = ""
-    tool_calls: List[ToolCall] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
-
-    @property
-    def is_final(self) -> bool:
-        return not self.tool_calls
+from .tool_types import ModelTurn, ToolCall, ToolSpec  # noqa: F401  (re-export)
 
 
 @dataclass

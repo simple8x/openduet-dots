@@ -1,42 +1,20 @@
-"""Real git behaviour: clone, branch, commit, push, approval gate.
+"""Real git behaviour through the execution boundary.
 
 The tests use a local bare repository as the remote, so the whole path
-(clone, edit, commit, push) runs without network.
+(clone, edit, stage, verify, approve, push) runs without network.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import tempfile
 import unittest
 
+from orchestra.core.sandbox import WorkerSandbox
 from orchestra.core.system import System
-
-
-def make_remote(root: str) -> str:
-    remote = os.path.join(root, "remote.git")
-    subprocess.run(["git", "init", "--bare", "-b", "main", remote], check=True, capture_output=True)
-    seed = os.path.join(root, "seed")
-    subprocess.run(["git", "clone", remote, seed], check=True, capture_output=True)
-    with open(os.path.join(seed, "README.md"), "w", encoding="utf-8") as fh:
-        fh.write("# demo\n")
-    subprocess.run(["git", "-C", seed, "add", "-A"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", seed, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(["git", "-C", seed, "push", "origin", "main"], check=True, capture_output=True)
-    return remote
-
-
-def remote_branches(remote: str) -> list:
-    out = subprocess.run(
-        ["git", "--git-dir", remote, "branch", "--list"], capture_output=True, text=True
-    ).stdout
-    return [line.strip().lstrip("* ").strip() for line in out.splitlines() if line.strip()]
+from orchestra.core.tools import ToolExecutor
+from tests.helpers import make_remote, remote_branches, remote_sha
 
 
 class TestGitWorkflow(unittest.TestCase):
@@ -46,7 +24,11 @@ class TestGitWorkflow(unittest.TestCase):
         settings = self.system.settings()
         settings["daemon"]["async_workers"] = False
         self.system.set_settings(daemon=settings["daemon"])
+        verification = dict(settings.get("verification", {}))
+        verification["commands"] = ["true"]  # the harness decides the test
+        self.system.set_settings(verification=verification)
         self.remote = make_remote(self.tmp)
+        self.main_sha = remote_sha(self.remote, "main")
         self.repo = self.system.repos.add(
             name="demo", url=self.remote, provider="git", default_branch="main"
         )
@@ -54,49 +36,61 @@ class TestGitWorkflow(unittest.TestCase):
     def tearDown(self):
         self.system.close()
 
-    def test_worker_clones_commits_and_pushes_a_branch(self):
-        result = self.system.router.create_task(
-            goal="add an agent note", kind="code", repo="demo", source="test", thread="t1"
+    def _create(self, goal: str = "add an agent note"):
+        return self.system.router.create_task(
+            goal=goal, kind="code", repo="demo", source="test", thread="t-" + goal[:6]
         )
-        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
-        self.assertEqual(ticket["status"], "done")
-        branches = remote_branches(self.remote)
-        self.assertTrue(any(b.startswith("agent/") for b in branches), branches)
-        artifacts = self.system.engine.rows(
-            "SELECT * FROM artifacts WHERE ticket_id=?", (ticket["id"],)
-        )
-        kinds = {a["kind"] for a in artifacts}
-        self.assertIn("commit", kinds)
 
-    def test_push_can_require_a_human_approval(self):
-        policy = self.system.settings()["git"]
-        policy["require_approval_before_push"] = True
-        self.system.set_settings(git=policy)
-        result = self.system.router.create_task(
-            goal="add an agent note", kind="code", repo="demo", source="test", thread="t2"
-        )
-        ticket_id = result["ticket_id"]
-        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+    def _approve(self) -> str:
+        pending = self.system.approvals.pending()
+        self.assertEqual(len(pending), 1)
+        self.system.approvals.decide(pending[0]["id"], True, note="ok")
+        return pending[0]["id"]
+
+    def test_the_worker_stages_and_waits_for_an_approval(self):
+        result = self._create()
+        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
         self.assertEqual(ticket["status"], "awaiting_approval")
-        self.assertEqual(len(self.system.approvals.pending()), 1)
+        self.assertTrue(ticket["candidate_sha"])
+        self.assertTrue(ticket["evidence_id"])
+        # nothing is pushed before the approval
         self.assertFalse(any(b.startswith("agent/") for b in remote_branches(self.remote)))
 
-        approval = self.system.approvals.pending()[0]
-        self.system.approvals.decide(approval["id"], True, note="ok")
-        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
-        self.assertEqual(ticket["status"], "done")
-        self.assertTrue(any(b.startswith("agent/") for b in remote_branches(self.remote)))
-
-    def test_agent_never_merges(self):
-        settings = self.system.settings()
-        self.assertTrue(settings["never_merge"])
-        self.assertTrue(settings["never_auto_merge"])
-        result = self.system.router.create_task(
-            goal="add an agent note", kind="code", repo="demo", source="test", thread="t3"
-        )
+    def test_an_approved_task_pushes_the_exact_commit(self):
+        result = self._create()
+        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
+        candidate = ticket["candidate_sha"]
+        self._approve()
+        after = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
+        self.assertEqual(after["status"], "done")
         branches = remote_branches(self.remote)
-        self.assertNotIn("main", [b for b in branches if b.startswith("agent/")])
-        self.assertTrue(self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],)))
+        self.assertTrue(any(b.startswith("agent/") for b in branches), branches)
+        branch = [b for b in branches if b.startswith("agent/")][0]
+        self.assertEqual(remote_sha(self.remote, branch), candidate)
+        import json
+
+        receipt = json.loads(after["effect_receipt"])
+        self.assertEqual(receipt["pushed_sha"], candidate)
+        self.assertEqual(receipt["remote_sha"], candidate)
+        self.assertTrue(receipt["verified"])
+
+    def test_every_push_needs_an_approval(self):
+        result = self._create("needs approval")
+        pending = self.system.approvals.pending()
+        self.assertEqual(len(pending), 1)
+        approval = pending[0]
+        # the approval binds the commit, the base and the evidence
+        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
+        self.assertEqual(approval["candidate_sha"], ticket["candidate_sha"])
+        self.assertEqual(approval["evidence_id"], ticket["evidence_id"])
+        self.assertEqual(approval["base_sha"], ticket["base_sha"])
+        self.assertEqual(approval["repo"], "demo")
+        self.assertFalse(any(b.startswith("agent/") for b in remote_branches(self.remote)))
+
+    def test_the_agent_never_merges(self):
+        self._create("no merge")
+        self._approve()
+        self.assertEqual(remote_sha(self.remote, "main"), self.main_sha)
 
     def test_research_task_writes_a_report_file(self):
         result = self.system.router.create_task(
@@ -114,9 +108,6 @@ class TestToolsExecutor(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="orchestra-tools-")
         self.system = System(data_dir=os.path.join(self.tmp, "data"))
-        from orchestra.core.sandbox import WorkerSandbox
-        from orchestra.core.tools import ToolExecutor
-
         self.sandbox = WorkerSandbox(os.path.join(self.tmp, "ws"))
         self.ticket = {"id": "tkt_x", "goal": "g", "kind": "code"}
         self.executor = ToolExecutor(

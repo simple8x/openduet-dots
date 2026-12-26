@@ -1,36 +1,48 @@
-"""Workers: one isolated process per task.
+"""Workers: the execution boundary.
 
-A worker owns one task.  It runs in its own process with a sanitised
-environment: no API key, no search key, no database path, no credential of
-any kind.  It can only reach the model and the web through the proxy of the
-core, and it can only touch files inside its own workspace.
+Everything a task can do to the outside world passes through this module,
+and every step of it is guarded.
 
-The agent loop runs in that process.  The core keeps the bookkeeping, and
-the core performs the side effects (commit, push, pull request) after the
-worker finished and after verification passed.
+    claim        atomic, one worker per task, with a lease
+    agent phase  a worker process in a kernel sandbox, no network, no
+                 credentials, only its own workspace
+    sync         the core copies the result back into the git workspace
+    stage        the tree is written, but no commit exists yet
+    verify       the harness runs its own test command on the immutable
+                 snapshot of that tree
+    commit       only after a PASS verdict the commit object is created
+    approval     a human approves that exact commit, that exact base and
+                 that exact evidence
+    dispatch     the approval is consumed once, the exact sha is pushed, the
+                 effect is read back from the remote before the task is done
 
-Durability: the conversation is written after every turn, so a task that is
-paused for an approval, or a worker that is retried, continues where it
-stopped.
+Invariants:
+
+* Nothing is committed or pushed without a PASS verdict of the harness.
+* A failed worker, a max turn, a cancel, a timeout, a process error, a
+  missing or corrupt result never becomes done and never causes an effect.
+* unknown is never replayed by itself.
+* The approval is bound and consumed once: a replay, a denial, an expiry, a
+  changed head or base all block the push.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
-import threading
+import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
+from . import state as st
 from .sandbox import sanitized_env
 from .store import Engine, dumps, loads, now, uid
 
 PROMPTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "prompts")
-PACKAGE_PARENT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
+PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def load_prompt(name: str) -> str:
@@ -68,31 +80,14 @@ class WorkerRuntime:
         self.repos = repos
         self.proxy = proxy
         self.data_dir = data_dir or os.path.dirname(sandbox_root)
-        os.makedirs(sandbox_root, exist_ok=True)
-        self.specs_dir = os.path.join(self.data_dir, "specs")
-        os.makedirs(self.specs_dir, exist_ok=True)
-        os.chmod(self.specs_dir, 0o700)
+        self.workspaces_root = os.path.join(self.data_dir, "workspaces")
+        self.runs_root = os.path.join(self.data_dir, "runs")
+        for path in (self.workspaces_root, self.runs_root):
+            os.makedirs(path, exist_ok=True)
 
-    # ------------------------------------------------------------- workspace
-    def sandbox(self, worker_id: str):
-        from .sandbox import WorkerSandbox
 
-        return WorkerSandbox(self.sandbox_root, worker_id)
 
-    def _workspace_for(self, ticket: Dict[str, Any]) -> tuple:
-        """Returns (workspace path, git workspace or None, branch)."""
-        repo = None
-        if ticket.get("repo_id") and self.repos is not None:
-            repo = self.repos.get(ticket["repo_id"])
-        if repo:
-            git = self.repos.workspace(repo, ticket["id"])
-            branch = git.create_branch(ticket["id"], ticket["goal"])
-            return git.workspace_dir(ticket["id"]), git, branch
-        path = os.path.join(self.sandbox_root, ticket["id"])
-        os.makedirs(path, exist_ok=True)
-        return path, None, ""
-
-    # --------------------------------------------------------------- runtime
+    # --------------------------------------------------------------- spawn
     def spawn(self, ticket_id: str, thread_id: str) -> str:
         worker_id = uid("wrk")
 
@@ -112,7 +107,25 @@ class WorkerRuntime:
         self.engine.write(_w)
         return worker_id
 
+    def subscribe_thread(self, worker_id: str, thread_id: str) -> Dict[str, Any]:
+        worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
+        if not worker:
+            return {"ok": False, "error": "unknown worker"}
+        context = loads(worker["context"], {}) or {}
+        subs = set(context.get("subscribed", []))
+        subs.add(thread_id)
+        context["subscribed"] = sorted(subs)
+
+        def _w(conn):
+            conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
+            self.engine.log(conn, "worker", "worker.subscribe", {"thread": thread_id})
+
+        self.engine.write(_w)
+        return {"ok": True, "subscribed": sorted(subs)}
+
     def deliver(self, worker_id: str, event: Dict[str, Any]) -> None:
+        """Pass-through: a follow up on an owned thread goes straight to the
+        worker that owns it."""
         worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
         if not worker:
             return
@@ -132,22 +145,6 @@ class WorkerRuntime:
 
         self.engine.write(_w)
 
-    def subscribe_thread(self, worker_id: str, thread_id: str) -> Dict[str, Any]:
-        worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
-        if not worker:
-            return {"ok": False, "error": "unknown worker"}
-        context = loads(worker["context"], {}) or {}
-        subs = set(context.get("subscribed", []))
-        subs.add(thread_id)
-        context["subscribed"] = sorted(subs)
-
-        def _w(conn):
-            conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
-            self.engine.log(conn, "worker", "worker.subscribe", {"thread": thread_id})
-
-        self.engine.write(_w)
-        return {"ok": True, "subscribed": sorted(subs)}
-
     def progress(self, worker_id: str, note: str) -> None:
         worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
         context = loads(worker["context"], {}) or {} if worker else {}
@@ -165,7 +162,56 @@ class WorkerRuntime:
 
         self.engine.write(_w)
 
-    # ------------------------------------------------------------ agent loop
+    # ------------------------------------------------------------- helpers
+    def _chown(self, path: str) -> None:
+        if os.geteuid() != 0:
+            return
+        # The files must belong to the uid the worker has inside the sandbox.
+        uid_value = self.system_ref.runner.outer_uid()
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid_value, uid_value)
+                except OSError:
+                    pass
+        try:
+            os.chown(path, uid_value, uid_value)
+        except OSError:
+            pass
+
+    def _copy_out(self, src: str, dst: str) -> None:
+        # A clean copy of the repository into the workspace of the agent.
+        # The .git directory is left out on purpose: the agent does not see
+        # the git metadata, the history or the other branches.
+        shutil.rmtree(dst, ignore_errors=True)
+        os.makedirs(dst, exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+
+    def _copy_back(self, src: str, dst: str) -> None:
+        # Sync the workspace of the agent back into the git workspace.
+        # The .git directory of the destination is never touched.
+        os.makedirs(dst, exist_ok=True)
+        wanted = set()
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            rel = os.path.relpath(root, src)
+            target_dir = os.path.join(dst, rel) if rel != "." else dst
+            os.makedirs(target_dir, exist_ok=True)
+            for name in files:
+                wanted.add(os.path.normpath(os.path.join(rel, name)) if rel != "." else name)
+                shutil.copy2(os.path.join(root, name), os.path.join(target_dir, name))
+        for root, dirs, files in os.walk(dst):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            rel = os.path.relpath(root, dst)
+            for name in files:
+                key = os.path.normpath(os.path.join(rel, name)) if rel != "." else name
+                if key not in wanted:
+                    try:
+                        os.remove(os.path.join(root, name))
+                    except OSError:
+                        pass
+
+    # --------------------------------------------------------------- run
     def run(self, worker_id: str) -> Dict[str, Any]:
         worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
         if not worker:
@@ -173,238 +219,472 @@ class WorkerRuntime:
         ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (worker["ticket_id"],))
         if not ticket:
             return {"ok": False, "error": "unknown ticket"}
+
+        tasks = self.system_ref.state
+        if not tasks.claim(ticket["id"], worker_id, int(self.system_ref.settings().get("lease_seconds", 900))):
+            return {"ok": False, "error": "the task was claimed by somebody else"}
+        if not tasks.transition(ticket["id"], st.RUNNING, from_states=(st.CLAIMED,)):
+            return {"ok": False, "error": "the task could not start"}
+
         context = loads(worker["context"], {}) or {}
+        repo = None
+        git = None
+        branch = ""
+        base_sha = ""
+        agent_workspace = os.path.join(self.workspaces_root, ticket["id"])
+        os.makedirs(agent_workspace, exist_ok=True)
 
-        def _start(conn):
-            conn.execute(
-                "UPDATE workers SET status='running', attempts=attempts+1, heartbeat_at=? WHERE id=?",
-                (now(), worker_id),
+        if ticket.get("repo_id") and self.repos is not None:
+            repo = self.repos.get(ticket["repo_id"])
+        if repo:
+            git = self.repos.workspace(repo, ticket["id"])
+            created = git.create_branch_with_base(ticket["id"], ticket["goal"])
+            branch = created["branch"]
+            base_sha = created["base_sha"]
+            self._copy_out(git.workspace_dir(ticket["id"]), agent_workspace)
+            self.engine.write(
+                lambda conn: conn.execute(
+                    "UPDATE tickets SET branch_name=?, base_sha=? WHERE id=?",
+                    (branch, base_sha, ticket["id"]),
+                )
             )
-            conn.execute(
-                "UPDATE tickets SET status='running', attempts=attempts+1, updated_at=? WHERE id=?",
-                (now(), ticket["id"]),
-            )
+        self._chown(agent_workspace)
+        os.makedirs(os.path.join(agent_workspace, ".tmp"), exist_ok=True)
+        self._chown(os.path.join(agent_workspace, ".tmp"))
 
-        self.engine.write(_start)
-
-        workspace, git, branch = self._workspace_for(ticket)
-        outcome = self._run_agent_process(worker_id, ticket, workspace, git, context)
+        outcome = self._agent_phase(ticket, agent_workspace, context)
         if not outcome.get("ok"):
-            self._fail(ticket, worker_id, outcome.get("error", "worker process failed"))
+            self._fail(ticket, worker_id, outcome.get("error", "the agent phase failed"))
             return {"ok": False, "error": outcome.get("error")}
-
         result = outcome["result"]
-        failed_commands = result.get("failed_commands") or []
-        if failed_commands:
-            detail = "; ".join(
-                str(item.get("command", ""))[:80] + " (exit " + str(item.get("exit_code")) + ")"
-                for item in failed_commands[:3]
-            )
-            self._fail(
-                ticket,
-                worker_id,
-                "verification failed: " + detail
-                + ". Nothing was committed or pushed; fix the failure and run the task again.",
-            )
-            return {"ok": False, "status": "failed", "error": "verification failed"}
-
         context["messages"] = result.get("messages", [])
         self._save_context(worker_id, context, ticket["id"])
-        return self._finish(ticket, worker_id, result.get("summary", ""), git, branch, workspace, context)
 
-    def _run_agent_process(
-        self,
-        worker_id: str,
-        ticket: Dict[str, Any],
-        workspace: str,
-        git: Any,
-        context: Dict[str, Any],
+        if not git:
+            # A task without a repository has no effect on the outside world:
+            # the report is the result.
+            return self._finish_report(ticket, worker_id, result.get("summary", ""), agent_workspace)
+
+        return self._stage_verify_dispatch(ticket, worker_id, result, git, branch, base_sha, agent_workspace, repo)
+
+    # -------------------------------------------------------- agent phase
+    def _agent_phase(
+        self, ticket: Dict[str, Any], agent_workspace: str, context: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Start the worker process and wait for its result file."""
-        if self.proxy is None:
-            return {"ok": False, "error": "no model proxy: the worker process has no model access"}
         settings = self.system_ref.settings()
+        run_id = uid("run")
+        run_dir = os.path.join(self.runs_root, ticket["id"])
+        os.makedirs(run_dir, exist_ok=True)
+        # The unix socket path must stay short: the limit is 108 bytes.
+        socket_dir = os.path.join(tempfile.gettempdir(), "orchestra-" + run_id)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+        os.makedirs(socket_dir, exist_ok=True)
+        os.chmod(socket_dir, 0o755)
+
+        spec_path = os.path.join(run_dir, run_id + ".spec.json")
+        result_path = os.path.join(run_dir, run_id + ".result.json")
+        kind = ticket.get("kind", "code")
+        capability = self.system_ref.broker.open_run(
+            run_id,
+            socket_dir,
+            capabilities={
+                "model": True,
+                "search": kind == "research",
+                "fetch": kind == "research",
+            },
+            budget={
+                "max_model_calls": int(settings.get("worker", {}).get("max_model_calls", 200)),
+                "max_tokens": int(settings.get("worker", {}).get("max_tokens", 800000)),
+                "max_search_calls": int(settings.get("worker", {}).get("max_search_calls", 50)),
+                "max_fetch_calls": int(settings.get("worker", {}).get("max_fetch_calls", 100)),
+                "deadline_s": int(settings.get("worker", {}).get("process_timeout_s", 1800)),
+            },
+        )
+        prefix = self.system_ref.runner.out_prefix(run_dir)
         spec = {
+            "socket": self.system_ref.runner.socket_path(capability.socket_path),
+            "token": capability.token,
             "settings": {
                 "worker": settings.get("worker", {}),
                 "research": settings.get("research", {}),
             },
-            "kind": ticket.get("kind", "code"),
-            "workspace": workspace,
+            "kind": kind,
+            "workspace": "/work",
             "ticket_id": ticket["id"],
             "goal": ticket["goal"],
             "messages": context.get("messages") or [],
-            "git_workspace": bool(git),
-            "proxy_url": self.proxy.start(),
-            "proxy_token": self.proxy.token,
+            "git_workspace": False,
             "system_prompt": load_prompt(
-                "research_agent.md" if ticket.get("kind") == "research" else "worker_agent.md"
+                "research_agent.md" if kind == "research" else "worker_agent.md"
             ),
-            "task_prompt": self._task_prompt(ticket, git),
+            "task_prompt": self._task_prompt(ticket),
+            "result": prefix + os.path.basename(result_path),
         }
-        spec_path = os.path.join(self.specs_dir, worker_id + ".spec.json")
-        result_path = os.path.join(self.specs_dir, worker_id + ".result.json")
-        for path in (spec_path, result_path):
-            if os.path.exists(path):
-                os.remove(path)
         with open(spec_path, "w", encoding="utf-8") as fh:
             json.dump(spec, fh, ensure_ascii=False)
-        os.chmod(spec_path, 0o600)
+        os.chmod(spec_path, 0o644)
+        # The worker writes its result into the run directory.
+        self._chown(run_dir)
+        self._chown(socket_dir)
 
-        env = sanitized_env(extra={"PYTHONPATH": PACKAGE_PARENT})
-        log_path = os.path.join(self.specs_dir, worker_id + ".log")
         timeout = int(settings.get("worker", {}).get("process_timeout_s", 1800))
         try:
-            with open(log_path, "wb") as log:
-                proc = subprocess.Popen(
-                    [sys.executable, "-m", "orchestra.core.workerproc", spec_path, result_path],
-                    cwd=workspace,
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except Exception as exc:
-            return {"ok": False, "error": "could not start the worker process: " + str(exc)[:200]}
+            run = self.system_ref.runner.run(
+                phase="agent-" + run_id,
+                workspace=agent_workspace,
+                command=[
+                    sys.executable,
+                    "-m",
+                    "orchestra_worker.worker_main",
+                    "--spec",
+                    prefix + os.path.basename(spec_path),
+                ],
+                out_dir=run_dir,
+                socket_path=capability.socket_path,
+                timeout=timeout,
+            )
+        finally:
+            # The capability dies with the run, whatever happened.
+            self.system_ref.broker.close_run(run_id)
 
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        if proc.poll() is None:
-            proc.kill()
-            return {"ok": False, "error": "worker process exceeded " + str(timeout) + "s and was killed"}
+        self._record_run(ticket["id"], "agent", run)
+        if run.timed_out:
+            return {"ok": False, "error": "the worker process timed out and was killed"}
+        if run.killed:
+            return {"ok": False, "error": "the worker process was killed"}
 
+        # The result file lives in the run directory, not in the sandbox:
+        # the sandbox wrote it to /out, which is the run directory.
         if not os.path.exists(result_path):
-            tail = ""
-            if os.path.exists(log_path):
-                with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-                    tail = fh.read()[-1200:]
-            return {"ok": False, "error": "worker process failed: " + tail[-800:]}
-        with open(result_path, "r", encoding="utf-8") as fh:
-            result = json.load(fh)
-        for path in (spec_path, result_path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            return {"ok": False, "error": "the worker produced no result"}
+        try:
+            with open(result_path, "r", encoding="utf-8") as fh:
+                result = json.load(fh)
+        except Exception as exc:
+            return {"ok": False, "error": "the worker result is corrupt: " + str(exc)[:200]}
+        if not isinstance(result, dict):
+            return {"ok": False, "error": "the worker result is not an object"}
+        if result.get("status") != "done":
+            reason = result.get("summary") or "the agent did not finish"
+            if result.get("failed_commands"):
+                reason += " (failing commands: " + ", ".join(
+                    str(item.get("command", ""))[:60] for item in result["failed_commands"][:3]
+                ) + ")"
+            return {"ok": False, "error": reason}
         return {"ok": True, "result": result}
 
-    def _task_prompt(self, ticket: Dict[str, Any], git: Any) -> str:
+    def _record_run(self, ticket_id: str, phase: str, run: Any) -> None:
+        def _w(conn):
+            conn.execute(
+                "INSERT INTO runs(id, ticket_id, phase, sandboxed, exit_code, timed_out, started_at, ended_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    uid("run"), ticket_id, phase, 1 if run.sandboxed else 0,
+                    run.exit_code, 1 if run.timed_out else 0,
+                    now() - run.duration_s, now(),
+                ),
+            )
+
+        self.engine.write(_w)
+
+    def _task_prompt(self, ticket: Dict[str, Any]) -> str:
         mandate = loads(ticket["mandate"], {}) or {}
         details = [
             "Task: " + ticket["goal"],
             "Mandate quotes: " + dumps(mandate.get("quotes", {})),
             "Rules applied: " + ", ".join(mandate.get("rules_applied", []) or []),
+            "You work in a sandbox: only the files of this task are visible.",
+            "Do not commit, push or merge: the core does that after you finish,",
+            "and only after the harness test passes.",
+            "Finish with a short report of what you did and what changed.",
         ]
-        if git is not None:
-            details.append("Repository: " + git.repo["name"] + " (" + git.repo["url"] + ")")
-            details.append("Your branch: " + git.repo.get("default_branch", "main"))
-            details.append("Do not commit, push or merge: the core does that after you finish.")
-        else:
-            details.append("No repository is bound to this task: work in the workspace directory.")
-        details.append("Finish with a short report of what you did and what changed.")
         return "\n".join(details)
 
-    # ------------------------------------------------------------- plumbing
-    def _save_context(self, worker_id: str, context: Dict[str, Any], ticket_id: str) -> None:
-        def _w(conn):
-            conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
-            conn.execute("UPDATE tickets SET updated_at=? WHERE id=?", (now(), ticket_id))
-
-        self.engine.write(_w)
-
-    def _finish(
+    # ------------------------------------------- stage, verify, dispatch
+    def _stage_verify_dispatch(
         self,
         ticket: Dict[str, Any],
         worker_id: str,
-        text: str,
+        result: Dict[str, Any],
         git: Any,
         branch: str,
-        workspace: str,
-        context: Dict[str, Any],
+        base_sha: str,
+        agent_workspace: str,
+        repo: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """The agent is done.  The core performs the side effects."""
-        kind = ticket.get("kind", "code")
-        artifacts: List[Dict[str, Any]] = []
+        tasks = self.system_ref.state
+        summary = result.get("summary", "")
+        # The agent works on a copy without git metadata.  The core copies
+        # the result back into the git workspace.
+        self._copy_back(agent_workspace, git.workspace_dir(ticket["id"]))
+        tree_sha = git.stage_tree(ticket["id"])
+        if not tree_sha:
+            self._fail(ticket, worker_id, "the agent produced no change to verify")
+            return {"ok": False, "error": "no change"}
+
+        if self.system_ref.settings().get("legacy_execution"):
+            # The behaviour before the execution boundary was fixed: no
+            # harness verification, no approval, push by branch name.
+            # It exists only so the regression tests can show that they
+            # catch it.  Never enable it outside a test.
+            commit = git.commit_tree(ticket["id"], tree_sha, base_sha, _commit_message(summary))
+            candidate_sha = commit.get("sha", "")
+            git.point_branch(ticket["id"], branch, candidate_sha)
+            git.push(ticket["id"], branch)
+            self.report_result(worker_id, summary, [{"path": candidate_sha, "kind": "commit"}])
+            return {"ok": True, "status": st.DONE, "summary": summary}
+
+        epoch = int(ticket.get("epoch", 0)) + 1
+        policy_revision = int(self.system_ref.policy_revision())
+        run_dir = os.path.join(self.runs_root, ticket["id"])
+        evidence = self.system_ref.verifier.verify(
+            ticket,
+            git,
+            tree_sha,
+            base_sha,
+            branch,
+            run_dir,
+            epoch,
+            policy_revision,
+            repo_name=repo["name"],
+        )
+        self.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET tree_sha=?, evidence_id=?, epoch=?, policy_revision=?, verdict=? "
+                "WHERE id=?",
+                (tree_sha, evidence["id"], epoch, policy_revision, evidence["verdict"], ticket["id"]),
+            )
+        )
+        if evidence["verdict"] != "PASS":
+            self._fail(
+                ticket,
+                worker_id,
+                "verification "
+                + evidence["verdict"].lower()
+                + ": "
+                + (evidence.get("detail") or "the harness test did not pass")
+                + ". Nothing was committed and nothing was pushed.",
+            )
+            return {"ok": False, "error": "verification did not pass"}
+
+        # Only now a commit may exist.
+        commit = git.commit_tree(ticket["id"], tree_sha, base_sha, _commit_message(summary))
+        if not commit.get("ok"):
+            self._fail(ticket, worker_id, "could not create the commit: " + commit.get("error", ""))
+            return {"ok": False, "error": "commit failed"}
+        candidate_sha = commit["sha"]
+        self.system_ref.verifier.bind_commit(evidence["id"], candidate_sha)
+        git.point_branch(ticket["id"], branch, candidate_sha)
+        self.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET candidate_sha=?, updated_at=? WHERE id=?",
+                (candidate_sha, now(), ticket["id"]),
+            )
+        )
+
+        # Every push and every pull request needs a human approval.  There is
+        # no policy that skips it.
+        bindings = {
+            "repo": repo["name"],
+            "branch": branch,
+            "base_sha": base_sha,
+            "candidate_sha": candidate_sha,
+            "evidence_id": evidence["id"],
+            "action": "push_and_pull_request",
+            "policy_revision": policy_revision,
+            "epoch": epoch,
+        }
+        self.approvals.request(
+            ticket["id"],
+            "push " + candidate_sha[:12] + " to " + branch + " and open a pull request",
+            "The harness test passed on tree " + tree_sha[:12] + ".",
+            "medium",
+            bindings=bindings,
+            actor="core",
+        )
+        tasks.transition(
+            ticket["id"], st.AWAITING_APPROVAL, from_states=(st.RUNNING, st.VERIFYING)
+        )
+        self.report_result(
+            worker_id,
+            "Verification passed (" + evidence["id"] + "). Waiting for an approval to push.",
+            [{"path": candidate_sha, "kind": "candidate"}],
+        )
+        return {"ok": True, "status": "awaiting_approval", "candidate_sha": candidate_sha}
+
+    # ------------------------------------------------------------ dispatch
+    def dispatch(self, ticket_id: str, approval_id: str) -> Dict[str, Any]:
+        """Apply the approved effect.  Every condition is re-read here."""
+        tasks = self.system_ref.state
+        ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        if not ticket:
+            return {"ok": False, "error": "unknown ticket"}
+        approval = self.approvals.get(approval_id)
+        if not approval:
+            return {"ok": False, "error": "unknown approval"}
+
+        refusal = self._check_dispatch(ticket, approval)
+        if refusal:
+            self.engine.write(
+                lambda conn: self.engine.log(
+                    conn, "supervisor", "dispatch.refused", {"ticket": ticket_id, "reason": refusal}
+                )
+            )
+            self._fail(ticket, None, "the push was refused: " + refusal)
+            return {"ok": False, "error": refusal}
+
+        repo = self.repos.get(ticket["repo_id"]) if self.repos else None
+        if repo is None:
+            return {"ok": False, "error": "the repository of the task is gone"}
+        git = self.repos.workspace(repo, ticket_id)
+        branch = ticket.get("branch_name", "")
+        candidate_sha = ticket.get("candidate_sha", "")
+
+        if not self.approvals.consume(
+            approval_id,
+            int(ticket.get("epoch", 0)),
+            candidate_sha,
+            int(self.system_ref.policy_revision()),
+        ):
+            self._fail(ticket, None, "the push was refused: the approval was consumed already")
+            return {"ok": False, "error": "the approval was consumed already"}
+
+        if self.system_ref.settings().get("legacy_execution"):
+            push = git.push(ticket_id, branch)
+        else:
+            push = git.push_exact(ticket_id, candidate_sha, branch)
+        if not push.get("ok"):
+            self._fail(ticket, None, "the push failed: " + push.get("error", ""))
+            return {"ok": False, "error": push.get("error")}
+
+        remote = git.remote_sha(ticket_id, branch)
+        if remote != candidate_sha:
+            self._fail(
+                ticket, None,
+                "the push could not be verified on the remote: expected " + candidate_sha + ", found " + remote,
+            )
+            return {"ok": False, "error": "the remote does not show the pushed sha"}
+
+        pr: Dict[str, Any] = {}
+        if self.system_ref.settings().get("approval", {}).get("require_for_pull_request", True):
+            title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
+            body = (ticket.get("result", "") or "")[:3000] + "\n\n---\nEvidence: " + ticket.get("evidence_id", "")
+            pr = git.open_pull_request(ticket_id, branch, title, body)
+
+        receipt = {
+            "pushed_sha": candidate_sha,
+            "remote_sha": remote,
+            "branch": branch,
+            "pr_url": pr.get("url", ""),
+            "verified": True,
+            "at": now(),
+        }
+        self.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET status=?, effect_receipt=?, updated_at=? WHERE id=? AND status='dispatching'",
+                (st.DONE, dumps(receipt), now(), ticket_id),
+            )
+        )
+        worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
+        if worker:
+            self.report_result(
+                worker["id"],
+                "Pushed " + candidate_sha[:12] + " to " + branch + ". " + (pr.get("url") or ""),
+                [{"path": candidate_sha, "kind": "commit"}, {"path": pr.get("url", ""), "kind": "pull_request"}],
+                receipt,
+            )
+        return {"ok": True, "status": st.DONE, "receipt": receipt}
+
+    def _check_dispatch(self, ticket: Dict[str, Any], approval: Dict[str, Any]) -> str:
+        """Every reason to refuse the push, checked at the boundary."""
+        settings = self.system_ref.settings()
+        if ticket.get("status") != st.DISPATCHING:
+            return "the task is not in the dispatching state"
+        if approval.get("status") != "approved":
+            return "the approval is " + str(approval.get("status"))
+        if approval.get("expires_at") and approval["expires_at"] < now():
+            return "the approval expired"
+        if int(approval.get("epoch", 0)) != int(ticket.get("epoch", 0)):
+            return "the epoch of the approval does not match the task"
+        if int(approval.get("policy_revision", 0)) != int(self.system_ref.policy_revision()):
+            return "the policy changed after the approval"
+        candidate_sha = ticket.get("candidate_sha", "")
+        if approval.get("candidate_sha") != candidate_sha:
+            return "the approval is for a different commit"
+        evidence_id = ticket.get("evidence_id", "")
+        if approval.get("evidence_id") != evidence_id:
+            return "the approval is for a different evidence"
+        evidence = self.system_ref.verifier.get(evidence_id) if evidence_id else None
+        if not evidence:
+            return "the evidence is missing"
+        if evidence.get("verdict") != "PASS":
+            return "the evidence does not pass"
+        if evidence.get("candidate_sha") != candidate_sha:
+            return "the evidence is for a different commit"
+        if evidence.get("tree_sha") != ticket.get("tree_sha"):
+            return "the evidence is for a different tree"
+        repo = self.repos.get(ticket.get("repo_id")) if self.repos else None
+        if repo is None:
+            return "the repository of the task is gone"
+        git = self.repos.workspace(repo, ticket["id"])
+        head = git.head_sha(ticket["id"])
+        if head != candidate_sha:
+            return "the branch moved after the verification: " + head + " != " + candidate_sha
+        base_now = git.remote_base_sha(
+            ticket["id"], repo.get("base_ref") or repo.get("default_branch") or "main"
+        )
+        if base_now and ticket.get("base_sha") and base_now != ticket["base_sha"]:
+            return "the base branch moved after the verification"
+        branch = ticket.get("branch_name", "")
+        remote_branch = git.remote_sha(ticket["id"], branch)
+        if remote_branch and remote_branch != candidate_sha:
+            return "the remote branch already exists with a different commit"
+        if not settings.get("approval", {}).get("require_for_push", True):
+            return "pushing without an approval is not allowed"
+        return ""
+
+    # ------------------------------------------------------------- results
+    def _finish_report(self, ticket: Dict[str, Any], worker_id: str, text: str, workspace: str) -> Dict[str, Any]:
         summary = (text or "").strip()
-        push_result: Dict[str, Any] = {}
+        folder = self.system_ref.settings().get("research", {}).get("output_dir", "research")
+        name = ticket["id"].replace("_", "-") + ".md"
+        from .sandbox import WorkerSandbox
 
-        if kind == "research":
-            folder = self.system_ref.settings().get("research", {}).get("output_dir", "research")
-            name = ticket["id"].replace("_", "-") + ".md"
-            from .sandbox import WorkerSandbox
-
-            path = WorkerSandbox(workspace).write_text(os.path.join(folder, name), summary)
-            artifacts.append({"path": path, "kind": "report"})
-        elif git is not None:
-            status = git.status(ticket["id"])
-            if not status.get("changed"):
-                summary = summary or "No file changes were needed."
-            else:
-                commit = git.commit(ticket["id"], _commit_message(summary))
-                if commit.get("ok"):
-                    artifacts.append({"path": ticket["id"], "kind": "commit", "sha": commit.get("sha", "")})
-                    policy = self.system_ref.settings().get("git", {})
-                    if policy.get("require_approval_before_push"):
-                        context["pending_action"] = {"type": "push", "branch": branch, "summary": summary}
-                        self._save_context(worker_id, context, ticket["id"])
-                        self.approvals.request(
-                            ticket["id"],
-                            "push branch " + branch + " and open a pull request",
-                            "The agent changed files in " + git.repo["name"] + ".",
-                            "medium",
-                            actor="core",
-                        )
-                        return {"ok": True, "status": "awaiting_approval", "branch": branch}
-                    push_result = self._push_and_pr(ticket, git, branch, summary)
-                    if push_result.get("pr_url"):
-                        artifacts.append({"path": push_result["pr_url"], "kind": "pull_request"})
-
-        self.report_result(worker_id, summary, artifacts, push_result)
-        return {"ok": True, "status": "done", "summary": summary}
-
-    def _push_and_pr(self, ticket: Dict[str, Any], git: Any, branch: str, summary: str) -> Dict[str, Any]:
-        policy = self.system_ref.settings().get("git", {})
-        result: Dict[str, Any] = {}
-        if policy.get("push", True):
-            push = git.push(ticket["id"], branch)
-            result["push"] = push
-            if not push.get("ok"):
-                result["pr_url"] = ""
-                result["error"] = push.get("error", "")
-                return result
-        if policy.get("open_pr", True):
-            title = _commit_message(summary).splitlines()[0][:120]
-            body = summary[:3000] + "\n\n---\nOrchestra agent. Branch: " + branch
-            pr = git.open_pull_request(ticket["id"], branch, title, body)
-            result["pr_url"] = pr.get("url", "")
-            result["pr_error"] = pr.get("error", "")
-        return result
+        path = WorkerSandbox(workspace).write_text(os.path.join(folder, name), summary)
+        self.report_result(worker_id, summary, [{"path": path, "kind": "report"}], state=st.DONE)
+        return {"ok": True, "status": st.DONE, "summary": summary}
 
     def report_result(
         self,
-        worker_id: str,
+        worker_id: Optional[str],
         summary: str,
         artifacts: Optional[List[Dict[str, Any]]] = None,
         extra: Optional[Dict[str, Any]] = None,
+        state: Optional[str] = None,
     ) -> Dict[str, Any]:
-        worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
-        if not worker:
-            return {"ok": False, "error": "unknown worker"}
-        ticket_id = worker["ticket_id"]
         extra = extra or {}
+        ticket_id = None
+        if worker_id:
+            worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
+            ticket_id = worker["ticket_id"] if worker else None
+        if ticket_id is None:
+            return {"ok": False, "error": "unknown worker"}
 
         def _w(conn):
             conn.execute(
                 "UPDATE workers SET status='done', last_progress=?, heartbeat_at=? WHERE id=?",
                 (now(), now(), worker_id),
             )
-            conn.execute(
-                "UPDATE tickets SET status='done', result=?, updated_at=? WHERE id=?",
-                (summary[:4000], now(), ticket_id),
-            )
+            if state:
+                conn.execute(
+                    "UPDATE tickets SET status=?, result=?, updated_at=? WHERE id=?",
+                    (state, summary[:4000], now(), ticket_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tickets SET result=?, updated_at=? WHERE id=?",
+                    (summary[:4000], now(), ticket_id),
+                )
             for artifact in artifacts or []:
                 conn.execute(
                     "INSERT INTO artifacts(id, ticket_id, kind, path, meta, created_at) VALUES (?,?,?,?,?,?)",
@@ -432,19 +712,24 @@ class WorkerRuntime:
         self.engine.write(_w)
         return {"ok": True, "ticket_id": ticket_id}
 
-    def _fail(self, ticket: Dict[str, Any], worker_id: str, error: str) -> None:
+    def _fail(self, ticket: Dict[str, Any], worker_id: Optional[str], error: str) -> None:
+        ticket_id = ticket["id"]
+
         def _w(conn):
-            conn.execute("UPDATE workers SET status='failed', heartbeat_at=? WHERE id=?", (now(), worker_id))
+            if worker_id:
+                conn.execute(
+                    "UPDATE workers SET status='failed', heartbeat_at=? WHERE id=?", (now(), worker_id)
+                )
             conn.execute(
-                "UPDATE tickets SET status='failed', error=?, updated_at=? WHERE id=?",
-                (error[:800], now(), ticket["id"]),
+                "UPDATE tickets SET status=?, error=?, updated_at=? WHERE id=? AND status NOT IN (?,?)",
+                (st.FAILED, error[:800], now(), ticket_id, st.DONE, st.DISPATCHING),
             )
-            self.engine.log(conn, "worker", "worker.failed", {"ticket": ticket["id"], "error": error})
+            self.engine.log(conn, "worker", "worker.failed", {"ticket": ticket_id, "error": error})
             self.engine.enqueue(
                 conn,
                 "router.report",
                 {
-                    "ticket_id": ticket["id"],
+                    "ticket_id": ticket_id,
                     "worker_id": worker_id,
                     "status": "failed",
                     "summary": "Failed: " + error,
@@ -453,6 +738,26 @@ class WorkerRuntime:
             )
 
         self.engine.write(_w)
+
+    # -------------------------------------------------------------- resume
+    def resume(self, worker_id: str) -> Dict[str, Any]:
+        """A retry.  Only a task that failed for a known reason may run
+        again, and never one whose outcome is unknown."""
+        ticket = self.engine.row(
+            "SELECT * FROM tickets WHERE id=(SELECT ticket_id FROM workers WHERE id=?)", (worker_id,)
+        )
+        if not ticket:
+            return {"ok": False, "error": "unknown worker"}
+        if ticket.get("status") == st.UNKNOWN:
+            return {"ok": False, "error": "the outcome is unknown: a human has to look at it"}
+        if ticket.get("status") not in (st.FAILED, st.QUEUED):
+            return {"ok": False, "error": "the task is not retryable in state " + str(ticket.get("status"))}
+        self.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET status=?, updated_at=? WHERE id=?", (st.QUEUED, now(), ticket["id"])
+            )
+        )
+        return self.run(worker_id)
 
     def stop(self, ticket_id: str, note: str = "") -> None:
         ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
@@ -469,94 +774,43 @@ class WorkerRuntime:
                     context.pop("pending_action", None)
                     conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
             current = conn.execute("SELECT status FROM tickets WHERE id=?", (ticket_id,)).fetchone()
-            if current is not None and current["status"] not in ("failed", "done"):
+            if current is not None and current["status"] not in (st.DONE, st.FAILED):
                 conn.execute(
-                    "UPDATE tickets SET status='stopped', updated_at=? WHERE id=?", (now(), ticket_id)
+                    "UPDATE tickets SET status=?, updated_at=? WHERE id=?",
+                    (st.CANCELLED, now(), ticket_id),
                 )
             self.engine.log(conn, "supervisor", "ticket.stopped", {"ticket": ticket_id, "note": note})
 
         self.engine.write(_w)
 
-    # ---------------------------------------------------------------- resume
-    def resume(self, worker_id: str) -> Dict[str, Any]:
-        """Continue a paused task.  The approval is re-validated at this
-        boundary: a denied approval, a changed policy or a changed mode all
-        stop the action."""
-        worker = self.engine.row("SELECT * FROM workers WHERE id=?", (worker_id,))
+    def cancel(self, ticket_id: str, reason: str = "cancelled by a human") -> bool:
+        """Cancel a task and kill its process tree."""
+        self.kill_run(ticket_id)
+        ok = self.system_ref.state.cancel(ticket_id, reason)
+        self.stop(ticket_id, reason)
+        return ok
+
+    def kill_run(self, ticket_id: str) -> None:
+        """Kill the whole process tree of a running task."""
+        worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
         if not worker:
-            return {"ok": False, "error": "unknown worker"}
+            return
         context = loads(worker["context"], {}) or {}
-        pending = context.get("pending_action")
-        ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (worker["ticket_id"],))
-        if not ticket:
-            return {"ok": False, "error": "unknown ticket"}
-        if self._approval_state(ticket["id"]) == "denied":
-            # A denied approval stops the task for good: no resume, no retry.
-            self.engine.write(
-                lambda conn: self.engine.log(
-                    conn, "supervisor", "resume.refused",
-                    {"ticket": ticket["id"], "reason": "the approval was denied"},
-                )
-            )
-            self._fail(ticket, worker_id, "push refused: the approval was denied")
-            return {"ok": False, "status": "refused", "error": "the approval was denied"}
-        if not (pending and pending.get("type") == "push"):
-            return self.run(worker_id)
+        pid = context.get("pid")
+        if not pid:
+            return
+        import signal
 
-        refusal = self._validate_push(ticket)
-        if refusal:
-            self.engine.write(
-                lambda conn: self.engine.log(
-                    conn, "supervisor", "resume.refused",
-                    {"ticket": ticket["id"], "reason": refusal},
-                )
-            )
-            self._fail(ticket, worker_id, "push refused: " + refusal)
-            return {"ok": False, "status": "refused", "error": refusal}
+        try:
+            os.killpg(int(pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError, ValueError):
+            pass
 
-        repo = self.repos.get(ticket["repo_id"]) if self.repos else None
-        if repo is None:
-            return self.run(worker_id)
-        git = self.repos.workspace(repo, ticket["id"])
-        branch = pending.get("branch", "")
-        summary = pending.get("summary", "")
-        result = self._push_and_pr(ticket, git, branch, summary)
-        context.pop("pending_action", None)
-        self._save_context(worker_id, context, ticket["id"])
-        artifacts = []
-        if result.get("pr_url"):
-            artifacts.append({"path": result["pr_url"], "kind": "pull_request"})
-        self.report_result(worker_id, summary, artifacts, result)
-        return {"ok": True, "status": "done", "summary": summary}
+    def _save_context(self, worker_id: str, context: Dict[str, Any], ticket_id: str) -> None:
+        def _w(conn):
+            conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
+            conn.execute("UPDATE tickets SET updated_at=? WHERE id=?", (now(), ticket_id))
 
-    def _approval_state(self, ticket_id: str) -> str:
-        """The latest human decision for this task: approved, denied or none."""
-        approvals = self.engine.rows(
-            "SELECT * FROM approvals WHERE ticket_id=? ORDER BY created_at DESC", (ticket_id,)
-        )
-        if not approvals:
-            return "none"
-        return approvals[0]["status"]
-
-    def _validate_push(self, ticket: Dict[str, Any]) -> str:
-        """Re-check every condition at the execution boundary.
-
-        An explicit human approval is the authority here.  The policy and
-        the decision of the human are re-read at this exact moment, so a
-        denial, a policy change or a finished task stops the push.
-        """
-        settings = self.system_ref.settings()
-        policy = settings.get("git", {})
-        if not policy.get("push", True):
-            return "pushing is disabled by policy"
-        state = self._approval_state(ticket["id"])
-        if state == "denied":
-            return "the approval was denied"
-        if state != "approved":
-            return "no approval was granted"
-        ticket_status = ticket.get("status")
-        if ticket_status in ("failed", "stopped", "done"):
-            return "the task is already " + str(ticket_status)
-        return ""
+        self.engine.write(_w)
 
     system_ref: Any = None

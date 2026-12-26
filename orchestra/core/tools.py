@@ -19,8 +19,12 @@ import os
 import re
 from typing import Any, Callable, Dict, List, Optional
 
-from .models import ToolSpec
-from .sandbox import WorkerSandbox
+try:
+    from .tool_types import ToolSpec
+    from .sandbox import WorkerSandbox
+except ImportError:  # the worker bundle runs without the core package
+    from tool_types import ToolSpec
+    from sandbox import WorkerSandbox
 
 CODE_TOOLS = [
     "list_dir",

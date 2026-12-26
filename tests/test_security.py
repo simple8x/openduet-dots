@@ -1,6 +1,6 @@
 """Regression tests for the security findings.
 
-Every test here reproduces one finding from the review of this system:
+Every test here reproduces one finding from a review of this system:
 
 1. the worker could read files outside the workspace
 2. the worker could write into a neighbouring directory
@@ -21,60 +21,10 @@ import subprocess
 import tempfile
 import unittest
 
-from orchestra.core.models import ModelTurn, ToolCall
 from orchestra.core.sandbox import WorkerSandbox, sanitized_env
 from orchestra.core.system import System
 from orchestra.core.tools import ToolExecutor
-
-
-class ScriptedAdapter:
-    """A model whose turns are scripted, so a test can drive the agent."""
-
-    name = "scripted"
-
-    def __init__(self, turns):
-        self.turns = list(turns)
-        self.index = 0
-
-    def complete(self, messages, tools):
-        turn = self.turns[min(self.index, len(self.turns) - 1)]
-        self.index += 1
-        return ModelTurn(
-            text=turn.get("text", ""),
-            tool_calls=[ToolCall(**c) for c in turn.get("tool_calls", [])],
-        )
-
-    def admit(self, ctx):
-        from orchestra.core.models import Decision
-
-        return Decision(action="ignore")
-
-    def reply(self, ctx):
-        return ctx.result.get("summary", "")
-
-
-def make_remote(root: str) -> str:
-    remote = os.path.join(root, "remote.git")
-    subprocess.run(["git", "init", "--bare", "-b", "main", remote], check=True, capture_output=True)
-    seed = os.path.join(root, "seed")
-    subprocess.run(["git", "clone", remote, seed], check=True, capture_output=True)
-    with open(os.path.join(seed, "README.md"), "w", encoding="utf-8") as fh:
-        fh.write("# demo\n")
-    subprocess.run(["git", "-C", seed, "add", "-A"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", seed, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(["git", "-C", seed, "push", "origin", "main"], check=True, capture_output=True)
-    return remote
-
-
-def remote_branches(remote: str):
-    out = subprocess.run(
-        ["git", "--git-dir", remote, "branch", "--list"], capture_output=True, text=True
-    ).stdout
-    return [line.strip().lstrip("* ").strip() for line in out.splitlines() if line.strip()]
+from tests.helpers import ScriptedAdapter, make_remote, remote_branches
 
 
 class SecurityBase(unittest.TestCase):
@@ -84,6 +34,8 @@ class SecurityBase(unittest.TestCase):
         settings = self.system.settings()
         settings["daemon"]["async_workers"] = False
         self.system.set_settings(daemon=settings["daemon"])
+        self.remote = ""
+        self.repo = None
 
     def tearDown(self):
         self.system.close()
@@ -98,6 +50,23 @@ class SecurityBase(unittest.TestCase):
             ticket_id="tkt_x",
             goal="g",
         )
+
+    def add_repo(self, name="demo"):
+        self.remote = make_remote(self.tmp)
+        self.repo = self.system.repos.add(
+            name=name, url=self.remote, provider="git", default_branch="main"
+        )
+        return self.remote
+
+    def harness(self, command):
+        settings = self.system.settings()
+        verification = dict(settings.get("verification", {}))
+        verification["commands"] = [command]
+        self.system.set_settings(verification=verification)
+
+    def use_model(self, turns):
+        self.system.model = ScriptedAdapter(turns)
+        self.system.broker.model = self.system.model
 
 
 class TestSandboxEscape(SecurityBase):
@@ -183,84 +152,161 @@ class TestToolSurfaceByKind(SecurityBase):
 
 
 class TestVerificationGate(SecurityBase):
-    def _setup_repo(self):
-        remote = make_remote(self.tmp)
-        self.system.repos.add(name="demo", url=remote, provider="git", default_branch="main")
-        return remote
-
-    def test_failing_command_blocks_commit_and_push(self):
-        remote = self._setup_repo()
-        self.system.model = ScriptedAdapter(
+    def test_a_failing_harness_test_blocks_commit_and_push(self):
+        self.add_repo()
+        self.harness("exit 1")
+        self.use_model(
             [
                 {
                     "tool_calls": [
                         {
                             "id": "c1",
-                            "name": "run_command",
-                            "arguments": {"command": "exit 1"},
+                            "name": "write_file",
+                            "arguments": {"path": "code.py", "content": "print('hi')\n"},
                         }
                     ]
                 },
                 {"text": "All done, tests pass."},
             ]
         )
-        self.system.proxy.model = self.system.model
         result = self.system.router.create_task(
             goal="change something", kind="code", repo="demo", source="test", thread="t1"
         )
         ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
         self.assertEqual(ticket["status"], "failed")
-        self.assertIn("verification failed", ticket["error"])
-        branches = remote_branches(remote)
-        self.assertFalse(any(b.startswith("agent/") for b in branches), branches)
-        self.assertFalse(
-            self.system.engine.rows("SELECT * FROM artifacts WHERE ticket_id=?", (ticket["id"],))
+        self.assertIn("verification", (ticket["error"] or "").lower())
+        self.assertFalse(any(b.startswith("agent/") for b in remote_branches(self.remote)))
+        # no commit was created at all
+        self.assertEqual(ticket["candidate_sha"], "")
+        self.assertEqual(self.system.engine.rows("SELECT * FROM artifacts WHERE ticket_id=?", (ticket["id"],)), [])
+
+    def test_the_verdict_is_bound_to_the_candidate_tree(self):
+        self.add_repo()
+        self.harness("true")
+        self.use_model(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": {"path": "code.py", "content": "print('hi')\n"},
+                        }
+                    ]
+                },
+                {"text": "Changed the code."},
+            ]
         )
+        result = self.system.router.create_task(
+            goal="change something", kind="code", repo="demo", source="test", thread="t2"
+        )
+        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
+        evidence = self.system.verifier.get(ticket["evidence_id"])
+        self.assertEqual(evidence["verdict"], "PASS")
+        self.assertEqual(evidence["tree_sha"], ticket["tree_sha"])
+        self.assertEqual(evidence["candidate_sha"], ticket["candidate_sha"])
+        self.assertEqual(evidence["base_sha"], ticket["base_sha"])
+        self.assertEqual(evidence["test_commands"], ["true"])
 
 
 class TestApprovalBoundary(SecurityBase):
-    def _setup(self):
-        remote = make_remote(self.tmp)
-        self.system.repos.add(name="demo", url=remote, provider="git", default_branch="main")
-        policy = self.system.settings()["git"]
-        policy["require_approval_before_push"] = True
-        self.system.set_settings(git=policy)
-        return remote
-
-    def test_denied_approval_cannot_be_resumed_into_a_push(self):
-        remote = self._setup()
+    def test_a_denied_approval_cannot_be_dispatched(self):
+        self.add_repo()
+        self.harness("true")
+        self.use_model(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": {"path": "code.py", "content": "print('hi')\n"},
+                        }
+                    ]
+                },
+                {"text": "Changed the code."},
+            ]
+        )
         result = self.system.router.create_task(
             goal="change something", kind="code", repo="demo", source="test", thread="t1"
         )
         ticket_id = result["ticket_id"]
-        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
-        self.assertEqual(ticket["status"], "awaiting_approval")
         pending = self.system.approvals.pending()
         self.assertEqual(len(pending), 1)
-
         self.system.approvals.decide(pending[0]["id"], False, note="not now")
-        worker = self.system.engine.row(
-            "SELECT * FROM workers WHERE ticket_id=?", (ticket_id,)
-        )
-        # The reviewer called resume directly, at the execution boundary.
-        self.system.workers.resume(worker["id"])
 
-        branches = remote_branches(remote)
-        self.assertFalse(any(b.startswith("agent/") for b in branches), branches)
+        # Even a direct dispatch at the execution boundary must refuse.
+        outcome = self.system.workers.dispatch(ticket_id, pending[0]["id"])
+        self.assertFalse(outcome.get("ok"))
+        self.assertFalse(any(b.startswith("agent/") for b in remote_branches(self.remote)))
         ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
-        self.assertIn(ticket["status"], ("failed", "stopped"))
+        self.assertNotEqual(ticket["status"], "done")
         actions = [r["action"] for r in self.system.engine.audit_rows(100)]
-        self.assertIn("resume.refused", actions)
+        self.assertTrue(
+            "dispatch.refused" in actions or "approval.refused" in actions, actions
+        )
 
-    def test_approved_approval_pushes(self):
-        remote = self._setup()
+    def test_an_approval_can_be_consumed_only_once(self):
+        self.add_repo()
+        self.harness("true")
+        self.use_model(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": {"path": "code.py", "content": "print('hi')\n"},
+                        }
+                    ]
+                },
+                {"text": "Changed the code."},
+            ]
+        )
         result = self.system.router.create_task(
             goal="change something", kind="code", repo="demo", source="test", thread="t2"
         )
         pending = self.system.approvals.pending()[0]
         self.system.approvals.decide(pending["id"], True, note="ok")
-        branches = remote_branches(remote)
-        self.assertTrue(any(b.startswith("agent/") for b in branches), branches)
+        # the approval was consumed by the dispatch that the decision started
+        ticket = self.system.engine.row("SELECT * FROM tickets WHERE id=?", (result["ticket_id"],))
+        self.assertEqual(ticket["status"], "done")
+        second = self.system.workers.dispatch(result["ticket_id"], pending["id"])
+        self.assertFalse(second.get("ok"))
+        self.assertEqual(
+            self.system.engine.row("SELECT status FROM approvals WHERE id=?", (pending["id"],))["status"],
+            "consumed",
+        )
+
+    def test_an_expired_approval_is_refused(self):
+        self.add_repo()
+        self.harness("true")
+        self.use_model(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": {"path": "code.py", "content": "print('hi')\n"},
+                        }
+                    ]
+                },
+                {"text": "Changed the code."},
+            ]
+        )
+        result = self.system.router.create_task(
+            goal="change something", kind="code", repo="demo", source="test", thread="t3"
+        )
+        pending = self.system.approvals.pending()[0]
+        self.system.approvals.decide(pending["id"], True, note="ok")
+        self.system.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE approvals SET expires_at=? WHERE id=?", (1, pending["id"])
+            )
+        )
+        outcome = self.system.workers.dispatch(result["ticket_id"], pending["id"])
+        self.assertFalse(outcome.get("ok"))
 
 
 class TestGitCredentialHygiene(SecurityBase):
@@ -314,34 +360,37 @@ class TestWorkerIsolation(SecurityBase):
     def test_worker_process_sees_no_credentials_and_no_database(self):
         os.environ["ORCHESTRA_GITHUB_TOKEN"] = "ghp_supersecret"
         try:
-            self.system.model = ScriptedAdapter(
+            self.use_model(
                 [
                     {
                         "tool_calls": [
                             {
                                 "id": "c1",
                                 "name": "run_command",
-                                "arguments": {"command": "env; echo ---; pwd"},
+                                "arguments": {"command": "env; echo ---; ls /"},
                             }
                         ]
                     },
                     {"text": "done"},
                 ]
             )
-            self.system.proxy.model = self.system.model
             result = self.system.router.create_task(
                 goal="look around", kind="code", source="test", thread="t1"
             )
-            ticket_id = result["ticket_id"]
-            worker = self.system.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
+            worker = self.system.engine.row(
+                "SELECT * FROM workers WHERE ticket_id=?", (result["ticket_id"],)
+            )
             context = json.loads(worker["context"])
-            tool_output = ""
+            output = ""
             for message in context.get("messages", []):
                 if message.get("role") == "tool":
-                    tool_output += message.get("content", "")
-            self.assertNotIn("ghp_supersecret", tool_output)
-            self.assertNotIn("ORCHESTRA_GITHUB_TOKEN", tool_output)
-            self.assertNotIn("orchestra.db", tool_output)
+                    output += message.get("content", "")
+            self.assertNotIn("ghp_supersecret", output)
+            self.assertNotIn("ORCHESTRA_GITHUB_TOKEN", output)
+            self.assertNotIn("orchestra.db", output)
+            # the core source and the database are not visible in the sandbox
+            self.assertNotIn("orchestra/core", output)
+            self.assertNotIn("data/runs", output)
         finally:
             os.environ.pop("ORCHESTRA_GITHUB_TOKEN", None)
 

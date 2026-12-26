@@ -1,0 +1,65 @@
+name: orchestra
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: unit and regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tools the sandbox needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends uidmap bubblewrap git ripgrep
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: The whole suite
+        run: python3 -m unittest discover -s tests -v
+      - name: The kernel sandbox
+        run: |
+          sudo apt-get install -y --no-install-recommends uidmap
+          python3 -m unittest tests.test_isolation -v
+
+  regressions-are-red-before-the-fix:
+    name: the regressions fail without the fix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: The old behaviour must fail the regression tests
+        run: |
+          set +e
+          ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions -v 2>&1 | tee legacy.log
+          set -e
+          # Every reported defect must show up as a failure.
+          for name in \
+            test_shell_cannot_read_a_file_outside_the_workspace \
+            test_a_skipped_harness_test_blocks_the_push \
+            test_a_commit_after_the_verification_is_refused \
+            test_a_timeout_kills_the_run_and_pushes_nothing
+          do
+            grep -q "FAIL: .*$name" legacy.log || { echo "MISSING REGRESSION: $name"; exit 1; }
+          done
+          echo "all four regressions reproduce without the fix"
+
+  in-docker:
+    name: the same suite inside a container
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -f deploy/Dockerfile -t orchestra:ci .
+      - name: Run the suite in the container
+        run: |
+          docker run --rm --privileged \
+            -v "$PWD:/src" -w /src \
+            -e PYTHONPATH=/src \
+            orchestra:ci python3 -m unittest discover -s tests -v
