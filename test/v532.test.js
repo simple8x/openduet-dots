@@ -257,15 +257,32 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
     execFileSync('setpriv', ['--reuid', U, '--regid', U, '--clear-groups', 'env', `HOME=${home}`, `GIT_CONFIG_GLOBAL=${cfg}`, 'git', 'clone', '-q', '--no-hardlinks', canon, path.join(repos, 'demo')]);
     for (const [k, v] of [['user.name', 'openduet'], ['user.email', 'openduet@localhost']]) execFileSync('setpriv', ['--reuid', U, '--regid', U, '--clear-groups', 'git', '-C', path.join(repos, 'demo'), 'config', k, v]);
     const nodeRoot = path.dirname(path.dirname(process.execPath));
-    // --cap-add ALL: bwrap mặc định bỏ capability kể cả với root (runner Ubuntu 24.04), setpriv cần CAP_SETUID để đổi sang
-    // tài khoản dịch vụ; setpriv bỏ hết capability ngay sau đó (test kiểm CapBnd = 0).
-    const outer = ['bwrap', '--die-with-parent', '--cap-add', 'ALL', '--ro-bind', '/', '/', '--bind', '/proc', '/proc', '--dev', '/dev', '--perms', '1777', '--tmpfs', '/tmp', '--tmpfs', '/home', '--tmpfs', '/root',
-      ...(nodeRoot.startsWith('/tmp/') ? ['--ro-bind', path.dirname(nodeRoot), path.dirname(nodeRoot)] : []),
-      '--bind', state, state, '--bind', path.join(app, 'data'), path.join(app, 'data'), '--bind', home, home, '--',
-      'setpriv', '--reuid', U, '--regid', U, '--clear-groups', '--no-new-privs', '--bounding-set=-all', '--inh-caps=-all'];
+    // Giả lập bằng mount namespace riêng (unshare, không dùng bwrap: AppArmor của runner Ubuntu 24.04 bỏ capability của bwrap
+    // nên setpriv không đổi được uid). Thứ tự như systemd: ReadWritePaths giữ ghi được, /tmp riêng (PrivateTmp), /home và
+    // /root trống (ProtectHome), mọi mount còn lại chỉ đọc (ProtectSystem=strict; /proc, /sys, /dev, /run giữ nguyên),
+    // rồi setpriv sang tài khoản dịch vụ với NoNewPrivs và bounding set rỗng. PrivateDevices KHÔNG giả lập ở đây.
+    const keep = path.join(state, '.nodekeep'); const nodeDir = nodeRoot.startsWith('/tmp/') ? path.dirname(nodeRoot) : '';
+    const emu = path.join(base, 'emu.sh');
+    fs.writeFileSync(emu, `#!/bin/sh
+set -e
+for d in ${JSON.stringify(state)} ${JSON.stringify(path.join(app, 'data'))} ${JSON.stringify(home)}; do mount --bind "$d" "$d"; done
+NODEDIR=${JSON.stringify(nodeDir)}; KEEP=${JSON.stringify(keep)}
+if [ -n "$NODEDIR" ]; then mkdir -p "$KEEP"; mount --bind "$NODEDIR" "$KEEP"; fi
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=0755 tmpfs /home
+mount -t tmpfs -o mode=0700 tmpfs /root
+if [ -n "$NODEDIR" ]; then mkdir -p "$NODEDIR"; mount --bind "$KEEP" "$NODEDIR"; fi
+findmnt -rno TARGET | sort -u | while read -r m; do
+  case "$m" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/tmp) continue;; esac
+  case "$m" in ${JSON.stringify(state)}|${JSON.stringify(path.join(app, 'data'))}|${JSON.stringify(home)}) continue;; esac
+  mount -o remount,bind,ro "$m" 2>/dev/null || true
+done
+exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
+`, { mode: 0o755 });
+    const outer = ['unshare', '--mount', '--propagation', 'private', '/bin/sh', emu];
     // Phép thử quyền ngay trong môi trường đó: không ghi được repo đã duyệt, /usr, /etc; ghi được bản clone.
     const probe = spawnSync(outer[0], [...outer.slice(1), '/bin/sh', '-c', `grep -E '^(NoNewPrivs|CapBnd|CapEff)' /proc/self/status; id -u; (echo x >> ${canon}/a.txt) 2>/dev/null && echo CANON-WRITE; (touch /usr/od532) 2>/dev/null && echo USR-WRITE; (touch ${repos}/demo/ok) && echo CLONE-WRITE; rm -f ${repos}/demo/ok`], { encoding: 'utf8' });
-    assert.match(probe.stdout, /NoNewPrivs:\s*1/, `bwrap ngoài không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
+    assert.match(probe.stdout, /NoNewPrivs:\s*1/, `môi trường giả lập không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
     assert.ok(!/CANON-WRITE|USR-WRITE/.test(probe.stdout), probe.stdout); assert.match(probe.stdout, /CLONE-WRITE/);
     s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: repos, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required' } });
     const sec = await s.req('GET', '/api/security');
