@@ -15,12 +15,12 @@ Mỗi cổng có bất biến, gốc lỗi, điểm cưỡng chế chung và tes
 - **Vì sao cả lớp lỗi không còn:** bộ phân loại không còn đường nào trả về sửa code cho lời tự do (taskspec chỉ chọn giữa
   read/research/watch), nên câu nào cũng không thể "lọt" thành sửa; và kể cả có việc sửa nào được dựng sai, Worker
   (`authority`) và engine (`editGranted`) từ chối chạy.
-- **Chỗ cưỡng chế:** `core/taskspec.js:21` (classify), `core/worker.js:124` (authority), `:142` (start), `:375` (answer
-  approve/revise/retry), `:492` (resume), `:170`/`:432` (gắn quyền vào run), `orchestrator.js:793` (từ chối bước ghi khi
+- **Chỗ cưỡng chế:** `core/taskspec.js:21` (classify), `core/worker.js:124` (authority), `:142` (start), `:379` (answer
+  approve/revise/retry), `:496` (resume), `:170`/`:436` (gắn quyền vào run), `orchestrator.js:793` (từ chối bước ghi khi
   run không mang quyền), `core/goals.js:33`/`:38` (việc con: chỉ kế thừa quyền của việc cha /work hoặc lệnh rõ trên dòng),
   `core/coordinator.js:107` (lời tiếp nối dùng cùng cổng), `server.js:370`/`:564` (lịch, nút Nhận).
 - `/goal` là mục tiêu nhiều phần CHỈ ĐỌC; mục tiêu sửa là `/work` kèm danh sách. Việc cha của mục tiêu không bao giờ tự chạy
-  agent (`core/worker.js:136`, `:491`).
+  agent (`core/worker.js:136`, `:495`).
 - **Test:** biến thể sinh tự động (18 động từ × 10 khung câu = 180 câu, có/không phủ định, câu hỏi, danh sách, Việt/Anh)
   qua classify và qua Coordinator; lời tiếp nối ở 5 trạng thái × 3 câu; bypass ở start/Chạy tiếp/retry/sửa tiếp với 5 dạng
   grant hỏng; engine từ chối bước ghi.
@@ -32,7 +32,7 @@ Mỗi cổng có bất biến, gốc lỗi, điểm cưỡng chế chung và tes
 - **Bất biến:** xác nhận thành công khi và chỉ khi không còn tác dụng sống: run ở trạng thái chạy (hoặc việc working với run
   trạng thái lạ: fail closed), hiệu ứng (push/PR) đang chạy, tự merge đang chờ, lần quét CI đang chạy. Khi đang dừng: không
   việc con, việc sửa CI hay lịch nào được khởi chạy; lần quét cũ không sinh việc kể cả khi Bật lại ngay (epoch).
-- **Chỗ cưỡng chế:** `core/worker.js:479` (confirmStopped), `core/watch.js:30` (idle) + `server.js:682` (chờ quét CI),
+- **Chỗ cưỡng chế:** `core/worker.js:483` (confirmStopped), `core/watch.js:30` (idle) + `server.js:682` (chờ quét CI),
   `core/watch.js` recheck (epoch, Dừng tất cả), `core/worker.js:124` (việc sửa CI mang epoch lúc tạo).
 - **Test:** mọi tổ hợp 4 kiểu việc × 5 trạng thái × 8 trạng thái run × 4 cờ (640 ca); race: Dừng (rồi Bật lại ngay) giữa
   lúc đọc check, đọc log, đọc lại SHA: không sinh việc; mục tiêu không khởi chạy việc con khi đang dừng.
