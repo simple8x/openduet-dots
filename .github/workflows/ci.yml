@@ -29,7 +29,9 @@ jobs:
       - name: root (E2 hồi quy, B3 giả lập dịch vụ)
         run: |
           id odtest >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin odtest
-          sudo env "PATH=$PATH" node --test --test-concurrency=1 test/v531.test.js test/v532.test.js
+          # Tài khoản sandbox (65534, odtest) phải đọc được thư mục app; /home/runner không cho người khác vào: chạy từ bản sao.
+          sudo rm -rf /opt/od-ci && sudo cp -a "$GITHUB_WORKSPACE" /opt/od-ci && sudo chmod -R a+rX /opt/od-ci
+          cd /opt/od-ci && sudo env "PATH=$PATH" node --test --test-concurrency=1 test/v531.test.js test/v532.test.js
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

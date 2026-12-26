@@ -263,7 +263,7 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
       'setpriv', '--reuid', U, '--regid', U, '--clear-groups', '--no-new-privs', '--bounding-set=-all', '--inh-caps=-all'];
     // Phép thử quyền ngay trong môi trường đó: không ghi được repo đã duyệt, /usr, /etc; ghi được bản clone.
     const probe = spawnSync(outer[0], [...outer.slice(1), '/bin/sh', '-c', `grep -E '^(NoNewPrivs|CapBnd|CapEff)' /proc/self/status; id -u; (echo x >> ${canon}/a.txt) 2>/dev/null && echo CANON-WRITE; (touch /usr/od532) 2>/dev/null && echo USR-WRITE; (touch ${repos}/demo/ok) && echo CLONE-WRITE; rm -f ${repos}/demo/ok`], { encoding: 'utf8' });
-    assert.match(probe.stdout, /NoNewPrivs:\s*1/); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
+    assert.match(probe.stdout, /NoNewPrivs:\s*1/, `bwrap ngoài không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
     assert.ok(!/CANON-WRITE|USR-WRITE/.test(probe.stdout), probe.stdout); assert.match(probe.stdout, /CLONE-WRITE/);
     s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: repos, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required' } });
     const sec = await s.req('GET', '/api/security');
