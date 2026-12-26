@@ -12,6 +12,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const SL = require('./strict-launcher');
+const { writeFileAtomic } = require('./store');
 
 const list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -59,7 +60,7 @@ function prepare({ appDir, dataDir, env = process.env }) {
   const runDir = path.join(launcherDir, 'run');
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const rt = runtimeDir();
-  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null };
+  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null, workspaceBindings: {} };
   const norm = SL.normalizePolicy(policy); // ném lỗi nếu root/bind/đường dẫn chỉ-đọc không hợp lệ
   const realBwrap = env.OPENDUET_BWRAP_REAL || findOnPath('bwrap', env.PATH, launcherDir);
   const policyFile = path.join(launcherDir, 'policy.json');
@@ -69,8 +70,29 @@ function prepare({ appDir, dataDir, env = process.env }) {
   fs.chmodSync(shim, 0o700);
   env.PATH = `${launcherDir}${path.delimiter}${env.PATH || ''}`;
   env.TMPDIR = tmpDir;
-  Object.assign(cfg, { tmpDir, real: realBwrap, launcherDir, runDir, roots: norm.roots, writableBinds: norm.binds, roPaths: norm.ro.filter((r) => r !== rt), runtimeRo: rt ? [rt] : [] });
+  Object.assign(cfg, { tmpDir, real: realBwrap, launcherDir, runDir, policyFile, workspaceDir: norm.workspaceDir, roots: norm.roots, writableBinds: norm.binds, roPaths: norm.ro.filter((r) => r !== rt), runtimeRo: rt ? [rt] : [] });
   return cfg;
+}
+
+// Rebuild the protected binding map from the actual registered repositories,
+// not from a repo-controlled symlink. Existing mismatched links stay denied.
+// Called before engine load on restart and after registry changes.
+function syncWorkspaceBindings(cfg, repos) {
+  if (!cfg.policyFile || !cfg.workspaceDir) return;
+  const bindings = Object.create(null);
+  for (const repo of repos) {
+    if (!/^repo_[a-z0-9]+$/i.test(repo.id || '')) continue;
+    try {
+      const cwd = fs.realpathSync(repo.cwd);
+      const expected = path.join(cfg.workspaceDir, repo.id);
+      const link = path.join(cwd, '.openduet-worktrees');
+      if (fs.lstatSync(link).isSymbolicLink() && fs.realpathSync(link) === expected &&
+          fs.realpathSync(expected) === expected && fs.statSync(expected).isDirectory()) bindings[cwd] = expected;
+    } catch { /* no approved mapping */ }
+  }
+  const policy = JSON.parse(fs.readFileSync(cfg.policyFile, 'utf8'));
+  policy.workspaceBindings = bindings;
+  writeFileAtomic(cfg.policyFile, JSON.stringify(policy));
 }
 
 // Tự kiểm qua ĐÚNG đường engine dùng (sandbox.wrap -> shim -> bwrap), trong một thư mục làm việc tạm nằm trong workspace
@@ -213,4 +235,4 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   return out;
 }
 
-module.exports = { prepare, probe, findOnPath, runtimeDir };
+module.exports = { prepare, probe, findOnPath, runtimeDir, syncWorkspaceBindings };

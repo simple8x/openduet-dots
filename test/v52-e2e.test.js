@@ -176,9 +176,21 @@ test('v5.2 P1 production: thiếu cấu hình bắt buộc thì không khởi đ
   assert.equal(prod.exitCode, 1);
   for (const name of ['OPENDUET_LOGIN_MAX_FAILS', 'OPENDUET_CONNECTOR_TIMEOUT_SEC', 'OPENDUET_STOP_CONFIRM_SEC', 'OPENDUET_RETENTION_DAYS']) assert.match(prod.log, new RegExp(name));
   const full = { OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '3', OPENDUET_LOGIN_LOCK_SEC: '60', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '20', OPENDUET_RETENTION_DAYS: 'unbounded' };
-  const ok = await boot({ env: full });
-  assert.match(ok.log, /Chế độ {7}: production/);
-  assert.equal((await ok.state()).security.mode, 'production');
+  const downgrade = await boot({ env: full, expectExit: true });
+  assert.equal(downgrade.exitCode, 1);
+  assert.match(downgrade.log, /Production yêu cầu OPENDUET_SANDBOX_PROFILE=strict/);
+  const root = tmp('od-production-root-');
+  const noSandbox = await boot({ env: strictEnv(root, { ...full, OPENDUET_BWRAP_REAL: '/khong/co/bwrap' }), expectExit: true });
+  assert.equal(noSandbox.exitCode, 1);
+  assert.match(noSandbox.log, /strict production/i);
+  if (realBwrap || process.env.OD_REQUIRE_BWRAP === '1') {
+    const ok = await boot({ env: strictEnv(root, { ...full, OPENDUET_SANDBOX: 'required' }) });
+    assert.match(ok.log, /Chế độ {7}: production/);
+    const sec = (await ok.state()).security;
+    assert.equal(sec.mode, 'production');
+    assert.equal(sec.sandbox.verified, true, JSON.stringify(sec.sandbox.check));
+    assert.equal(sec.sandbox.profile, 'strict');
+  }
   for (const bad of [{ OPENDUET_ENV: 'staging' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '0' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '-5' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: 'abc' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '99999999' }, { OPENDUET_RETENTION_DAYS: 'mãi' }, { OPENDUET_TRUSTED_PROXIES: 'không-phải-ip' }]) {
     const r = await boot({ env: { ...full, ...bad }, expectExit: true });
     assert.equal(r.exitCode, 1, JSON.stringify(bad));

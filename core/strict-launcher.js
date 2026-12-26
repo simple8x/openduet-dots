@@ -128,7 +128,7 @@ function normalizePolicy(policy) {
     for (const root of roots) if (inside(r, root) || inside(root, r)) refuse(`Bind ghi chồng lấn workspace root (${r}).`);
     return { path: r, purpose: String(b.purpose).trim() };
   });
-  return { app, data, tmp, home, ro, roots, binds, prot, workspaceDir, network: policy.network, uid: policy.uid };
+  return { app, data, tmp, home, ro, roots, binds, prot, workspaceDir, workspaceBindings: policy.workspaceBindings || {}, network: policy.network, uid: policy.uid };
 }
 
 // v5.3.2 (B1/B2, review độc lập v5.3.1): loại workspace xác định bằng METADATA GIT, không bằng tên thư mục.
@@ -155,7 +155,8 @@ function externalWorkspaceTarget(canonical, P) {
   if (!st.isSymbolicLink()) return null;
   const target = checkWritable(link, P.prot, 'Workspace riêng của repo');
   if (!P.workspaceDir || path.dirname(target) !== P.workspaceDir || !/^repo_[a-z0-9]+$/i.test(path.basename(target)) ||
-      inside(canonical, target) || inside(target, canonical) || !fs.statSync(target).isDirectory()) refuse('Workspace symlink không phải thư mục riêng được duyệt của repo.');
+      inside(canonical, target) || inside(target, canonical) || !fs.statSync(target).isDirectory() ||
+      P.workspaceBindings[canonical] !== target) refuse('Workspace symlink không phải thư mục riêng được duyệt của repo.');
   return target;
 }
 function verifyWorktree(top, P) {

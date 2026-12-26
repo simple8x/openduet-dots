@@ -12,6 +12,12 @@ function writeFileAtomic(file, text, mode = 0o600) {
   const fd = fs.openSync(tmp, 'w', mode);
   try { fs.writeFileSync(fd, text, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
+  // Linux production: commit the rename too, not just the temporary file,
+  // before authorizing an irreversible effect from persisted state.
+  if (process.platform === 'linux') {
+    const dir = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  }
 }
 
 const REASONS = { unreadable: 'không đọc được', json: 'không phải JSON hợp lệ', schema: 'sai schema', missing: 'bị thiếu trong khi bản cài đã có dữ liệu' };

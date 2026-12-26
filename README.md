@@ -6,7 +6,7 @@ Kiến trúc và lý do: `ARCHITECTURE-v5.md`.
 
 ## Chạy
 ```
-node server.js        # in ra mã PIN; đặt OPENDUET_PIN để cố định
+OPENDUET_ENV=development node server.js  # chỉ chạy thử; đặt OPENDUET_PIN để cố định
 ```
 Mở trình duyệt, nhập PIN, thêm repo ở **Cài đặt**, giao việc ở khung chat.
 
@@ -29,7 +29,7 @@ Loại hành động: `local` (code trong nhánh cô lập, mặc định làm l
 ## Bảo mật khi triển khai (v5.3)
 - **Chế độ:** `OPENDUET_ENV` = `production` (mặc định khi không đặt) hoặc `development` (chỉ để chạy thử/test, phải đặt rõ). Production không khởi động nếu thiếu: `OPENDUET_LOGIN_MAX_FAILS` + `OPENDUET_LOGIN_LOCK_SEC`, `OPENDUET_CONNECTOR_TIMEOUT_SEC`, `OPENDUET_STOP_CONFIRM_SEC`, `OPENDUET_RETENTION_DAYS` (số ngày hoặc `unbounded`). Mọi giá trị do bạn chọn; giá trị sai thì không khởi động.
 - **Sandbox:** mỗi repo phải chọn `trusted` hoặc `untrusted`.
-  - `OPENDUET_SANDBOX_PROFILE=engine` (mặc định): hành vi engine như cũ; repo `untrusted` không bao giờ chạy. Không chạy server bằng root ở hồ sơ này: bwrap của engine giữ nguyên quyền root cho code trong sandbox.
+  - `OPENDUET_SANDBOX_PROFILE=engine` (mặc định trong development; production từ chối): hành vi engine như cũ; repo `untrusted` không bao giờ chạy. Không chạy server bằng root ở hồ sơ này: bwrap của engine giữ nguyên quyền root cho code trong sandbox.
   - `OPENDUET_SANDBOX_PROFILE=strict`: OpenDuet bọc bubblewrap bằng bộ khởi chạy riêng (`core/strict-launcher.js`):
     - bắt buộc `OPENDUET_STRICT_WORKSPACE_ROOTS` (thư mục cha chứa repo, đường dẫn tuyệt đối, cách nhau bằng dấu phẩy); thư mục làm việc và thư mục git chung (sau realpath) phải nằm trong root;
     - hệ thống file theo danh sách cho phép: `/usr`, `/bin`, `/sbin`, `/lib*`, vài file `/etc`, thư mục cài Node, và `OPENDUET_STRICT_RO_PATHS` (chỉ đọc, vd thư mục chứa công cụ); không mount app, `data/`, `/run`, `/var`; HOME, `/tmp`, `/var/tmp`, `/dev/shm` là tmpfs;
@@ -37,7 +37,7 @@ Loại hành động: `local` (code trong nhánh cô lập, mặc định làm l
     - không quyền (`--cap-drop ALL`, tách user; server chạy root thì trong sandbox là uid 65534), tách pid/ipc/uts, phiên mới;
     - môi trường: danh sách chặn bí mật xét trước, rồi danh sách cho phép (`OPENDUET_STRICT_ENV_ALLOW` không được chứa tên giống bí mật);
     - mạng `OPENDUET_STRICT_NETWORK=none` (mặc định) hoặc `host`.
-    Lúc khởi động server tự kiểm từng mục (đọc/ghi file host, HOME, app, data; Unix socket; socket trừu tượng; TCP; môi trường), mỗi mục passed/failed/not_tested.
+    Lúc khởi động server tự kiểm từng mục (đọc/ghi file host, HOME, app, data; Unix socket; socket trừu tượng; TCP; môi trường), mỗi mục passed/failed/not_tested. Production bắt buộc strict và mọi mục đạt; dùng bố cục và tệp tự kiểm từ deploy/setup-layout.sh.
   - Repo `untrusted` chỉ chạy khi: hồ sơ strict + mạng `none` + tự kiểm đạt hết + mọi vai dùng **agent API** + thư mục repo trong workspace root. Agent API gọi model từ tiến trình server; code của repo (lệnh test, git hook) chạy trong sandbox không mạng. Agent CLI chạy chung sandbox với code nó sinh ra nên không tách được mạng (giới hạn của engine): repo không tin cậy với agent CLI bị từ chối.
   - Ở strict + mạng `none`, `git push`/`gh` (tạo PR, connector GitHub) không có mạng nên không chạy được.
   - `OPENDUET_SANDBOX=required` khiến server không khởi động khi thiếu bubblewrap.

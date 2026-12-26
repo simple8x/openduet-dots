@@ -90,6 +90,7 @@ process.on('exit', () => { try { if (fs.readFileSync(LOCK_FILE, 'utf8') === Stri
 
 // v5.2 (P0): chính sách khởi chạy phải có hiệu lực TRƯỚC khi nạp engine (sandbox.js thử bwrap ngay lúc nạp).
 let LAUNCH;
+if (RUN_MODE === 'production' && process.env.OPENDUET_SANDBOX_PROFILE !== 'strict') die('Production yêu cầu OPENDUET_SANDBOX_PROFILE=strict; không được hạ xuống engine.');
 try { LAUNCH = launcher.prepare({ appDir: __dirname, dataDir: DATA_DIR }); } catch (err) { die(err.message); }
 // v5.3 (P0): nhãn tiến trình (OD_RUN_TAG) đặt vào env của server TRƯỚC khi engine sinh bất kỳ tiến trình con nào.
 const tracker = new ProcTracker({ runDir: LAUNCH.runDir });
@@ -128,6 +129,7 @@ function startRecovery(err) {
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(0));
 }
 
+launcher.syncWorkspaceBindings(LAUNCH, loaded.state.repos || []);
 const engine = require('./orchestrator');
 const { scrubSecrets, logSafe } = require('./redact');
 const { PROVIDERS, normalizeConnection, checkKey, publicConnection, listModels } = require('./api-agent');
@@ -316,7 +318,7 @@ function onTaskChange(task) {
   if (task.state === 'done') postChat('claude', task.answer ? `${task.title}\n\n${task.answer}` : `${task.title}: ${task.result || 'xong.'}`, task.id);
   if (task.state === 'stopped' && task.blocked) postChat('claude', `${task.title}: dừng vì ${task.blocked.reason}`, task.id);
 }
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => state.approvalRevision || 0 });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow] });
 const coordinator = new Coordinator({
   getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git,
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
@@ -591,6 +593,7 @@ async function handleWrite(method, pathname, body) {
     const repo = checkRepo(body);
     linkWorkspaces(repo);
     state.repos.push(repo);
+    launcher.syncWorkspaceBindings(LAUNCH, state.repos);
     saveState();
     broadcast('repos', state.repos);
     return ok(repo, 201);
@@ -599,10 +602,11 @@ async function handleWrite(method, pathname, body) {
   if (rm) {
     const old = getRepo(rm[1]);
     if (!old) return notFound('Không có repo này.');
-    if (method === 'PUT') { const next = checkRepo(body, old); linkWorkspaces(next); Object.assign(old, next); old.rev = (old.rev || 0) + 1; /* v5.3.2 (B4): mọi lần sửa repo, kể cả sửa rồi sửa lại, làm mất hiệu lực các lần duyệt đang chờ */ saveState(); broadcast('repos', state.repos); return ok(old); }
+    if (method === 'PUT') { const next = checkRepo(body, old); linkWorkspaces(next); Object.assign(old, next); old.rev = (old.rev || 0) + 1; /* v5.3.2 (B4): mọi lần sửa repo, kể cả sửa rồi sửa lại, làm mất hiệu lực các lần duyệt đang chờ */ launcher.syncWorkspaceBindings(LAUNCH, state.repos); saveState(); broadcast('repos', state.repos); return ok(old); }
     if (method === 'DELETE') {
       if (state.tasks.some((t) => t.repoId === old.id && ACTIVE_TASK(t))) throw httpError(409, 'Repo còn việc đang chạy hoặc chờ bạn.');
       state.repos = state.repos.filter((r) => r !== old);
+      launcher.syncWorkspaceBindings(LAUNCH, state.repos);
       if (state.settings.defaultRepo === old.id) state.settings.defaultRepo = null;
       saveState(); broadcast('repos', state.repos);
       return ok();

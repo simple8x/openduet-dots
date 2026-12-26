@@ -85,6 +85,12 @@ test('audit B3: external worktree symlink binds only the approved per-repo direc
   fs.mkdirSync(target, { recursive: true }); fs.mkdirSync(other);
   fs.symlinkSync(target, path.join(w.repo, '.openduet-worktrees'));
   w.policy.roots.push(ext); w.policy.workspaceDir = ext;
+  const policyFile = path.join(w.root, 'policy.json');
+  fs.writeFileSync(policyFile, JSON.stringify(w.policy));
+  const syncBindings = require('../core/launcher').syncWorkspaceBindings;
+  syncBindings({ policyFile, workspaceDir: ext }, [{ id: 'repo_test1', cwd: w.repo }, { id: 'repo_other', cwd: w.repo }]);
+  w.policy.workspaceBindings = JSON.parse(fs.readFileSync(policyFile)).workspaceBindings;
+  assert.deepEqual(w.policy.workspaceBindings, { [w.repo]: target });
   const created = w.build(w.repo, ['git', 'worktree', 'add', '-b', 'od/test', path.join(target, 'run_test')], { trustedCaller: true });
   assert.equal(bindOf(created.args, target), '--bind');
   assert.equal(bindOf(created.args, other), null); assert.equal(bindOf(created.args, ext), null);
@@ -97,6 +103,11 @@ test('audit B3: external worktree symlink binds only the approved per-repo direc
   fs.unlinkSync(path.join(w.repo, '.openduet-worktrees'));
   fs.symlinkSync(ext, path.join(w.repo, '.openduet-worktrees'));
   refused(() => w.build(w.repo, ['git', 'worktree', 'add'], { trustedCaller: true }), /Workspace symlink/);
+  fs.unlinkSync(path.join(w.repo, '.openduet-worktrees'));
+  fs.symlinkSync(other, path.join(w.repo, '.openduet-worktrees'));
+  refused(() => w.build(w.repo, ['git', 'worktree', 'add'], { trustedCaller: true }), /Workspace symlink/);
+  syncBindings({ policyFile, workspaceDir: ext }, [{ id: 'repo_test1', cwd: w.repo }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(policyFile)).workspaceBindings, {}, 'recovery refuses a redirected symlink');
 });
 
 test('v5.3.2 B2: worktree xác minh bằng metadata git; giả mạo (tên run_*, .git trỏ về .git chung, chưa đăng ký, sai chỗ, symlink, đường dẫn tương đối, nhiều dòng, repo lồng) đều bị từ chối', () => {
