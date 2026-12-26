@@ -8,7 +8,8 @@ const { scrubSecrets } = require('../redact');
 const STATES = ['proposed', 'queued', 'working', 'needs_you', 'stopped', 'done'];
 const KINDS = ['work', 'fix', 'ask', 'research', 'goal'];
 const OUTCOMES = ['done', 'failed', 'cancelled', 'blocked', 'unknown'];
-const ORIGINS = ['user', 'schedule', 'checkin'];
+// v5.4: ci = việc tự sửa lỗi CI khi bạn đã cấp quyền cho repo (ciAutofix). Như schedule: chỉ làm việc đảo ngược được.
+const ORIGINS = ['user', 'schedule', 'checkin', 'ci'];
 
 const newId = (p) => `${p}_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`;
 const nowIso = () => new Date().toISOString();

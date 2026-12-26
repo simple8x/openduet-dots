@@ -37,4 +37,7 @@ function inspect(cwd) {
   return { cwd: real, identity: real ? identity(real) : null, branch: real ? currentBranch(real) : null };
 }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir };
+// v5.4: URL remote origin (để broker biết owner/repo). Chỉ đọc cấu hình, chạy như mọi lệnh đọc khác.
+function remoteUrl(cwd) { return realDir(cwd) ? tryGit(cwd, ['remote', 'get-url', 'origin']) || null : null; }
+
+module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl };

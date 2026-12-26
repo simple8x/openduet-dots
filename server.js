@@ -142,6 +142,9 @@ const git = require('./core/git');
 const { Worker } = require('./core/worker');
 const { Coordinator } = require('./core/coordinator');
 const { Goals } = require('./core/goals');
+const { GitHubBroker } = require('./core/broker');
+const { CiWatch } = require('./core/watch');
+const adapters = require('./core/adapters');
 const { connectors } = require('./core/connectors');
 const { Proactive, validTimes, dueSlot, HHMM } = require('./core/proactive');
 // v5.3.1 (E2): server chạy bằng root mà không hạ quyền được cho sandbox -> không khởi động (fail-closed).
@@ -324,11 +327,19 @@ let goals = null;
 const onTaskChangeAll = (task) => { onTaskChange(task); if (goals && (task.parentId || task.kind === 'goal')) setImmediate(() => goals.tick()); };
 const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow] });
 goals = new Goals({ getTasks: () => state.tasks, getTask, worker, onChange: onTaskChangeAll, journal });
+// v5.4: broker GitHub chỉ đọc (tiến trình server, có mạng) và theo dõi CI theo SHA. Tín hiệu lưu trong state.
+const broker = new GitHubBroker({ timeoutMs: CONNECTOR_TIMEOUT_SEC ? CONNECTOR_TIMEOUT_SEC * 1000 : null, ...(process.env.OD_TEST_GH && RUN_MODE === 'development' ? { runner: require(process.env.OD_TEST_GH) } : {}) /* gh giả chỉ cho test, chỉ development */ });
+state.ci ||= {};
+let ciWatch = null;
 const coordinator = new Coordinator({
-  getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git, goals,
+  getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git, goals, watch: { start: (t, r) => ciWatch.start(t, r) },
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
 });
 worker.recover(state.tasks);
+ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemory, createTask: (o) => coordinator.createTask(o), worker, journal, onChange: onTaskChangeAll });
+// Chu kỳ quét CI chỉ khi bạn đặt (không có số mặc định).
+const CI_WATCH_SEC = envInt('OPENDUET_CI_WATCH_SEC');
+if (CI_WATCH_SEC) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
 if (state.tasks.some((t) => t.approvalInDoubt)) flushState();
 for (const t of state.tasks) lastState.set(t.id, t.state);
 
@@ -416,6 +427,8 @@ function checkRepo(b, old = {}) {
     defaultAgent: String(b.defaultAgent ?? old.defaultAgent ?? 'auto'), roles, models, apiMaxTurns,
     apiDailyTokens: int(b.apiDailyTokens, old.apiDailyTokens), maxRetries: engine.clampRetries(b.maxRetries ?? old.maxRetries),
     useWorktree: (b.useWorktree ?? old.useWorktree) !== false, persona: String(b.persona ?? old.persona ?? '').slice(0, 2000), connectors: conns,
+    // v5.4: cho phép tự sửa CI (nhánh riêng + test; merge/PR vẫn chờ bạn). Chỉ bạn bật, mặc định tắt.
+    ciAutofix: (b.ciAutofix ?? old.ciAutofix) === true,
   };
 }
 function checkSettings(b) {
@@ -512,7 +525,7 @@ const notFound = (msg) => ({ status: 404, body: { error: msg } });
 // Ngoại lệ có chủ đích, không qua idempotency: /api/login, /api/logout (xác thực; không đổi trạng thái nghiệp vụ).
 const WRITE_ROUTES = [
   'POST /api/chat', 'POST /api/tasks/:id/{answer,stop,resume,accept,dismiss,feedback}', 'POST /api/stop_all', 'POST /api/resume_all',
-  'POST /api/checkin', 'POST /api/brief', 'POST /api/memory/{goals,rules,facts}', 'POST /api/memory/facts/:id/confirm', 'DELETE /api/memory/:kind/:id',
+  'POST /api/checkin', 'POST /api/brief', 'POST /api/watch/poll', 'POST /api/memory/{goals,rules,facts}', 'POST /api/memory/facts/:id/confirm', 'DELETE /api/memory/:kind/:id',
   'POST /api/repos', 'PUT /api/repos/:id', 'DELETE /api/repos/:id', 'PUT /api/settings', 'POST /api/connections', 'PATCH /api/connections/:id', 'DELETE /api/connections/:id',
 ];
 async function handleWrite(method, pathname, body) {
@@ -575,6 +588,7 @@ async function handleWrite(method, pathname, body) {
     if (isPaused()) throw httpError(409, 'Đang dừng tất cả.', 'paused');
     return ok(await proactive.checkIn('user'));
   }
+  if (method === 'POST' && pathname === '/api/watch/poll') return ok({ results: await ciWatch.poll() });
   if (method === 'POST' && pathname === '/api/brief') {
     if (isPaused()) throw httpError(409, 'Đang dừng tất cả.', 'paused');
     return ok({ text: postBrief() });
@@ -741,6 +755,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/brief') return sendJson(res, 200, { text: T.brief(state.tasks, { since: state.settings.lastBriefAt, usage: usageToday() }) });
     if (pathname === '/api/routes') return sendJson(res, 200, { writes: WRITE_ROUTES, exempt: [...IDEM_EXEMPT] });
+    // v5.4: backend thực thi và định tuyến theo vai cho từng repo (UI cấu hình backend thật; không tự chuyển).
+    if (pathname === '/api/backends') {
+      const deps = { installed: (id) => orchestrator.agents.some((a) => a.id === id && a.installed), getConnection };
+      return sendJson(res, 200, { backends: [...adapters.CLI, 'mock', ...connections.map((c) => `api:${c.id}`)].map((id) => adapters.describe(id, deps)), repos: state.repos.map((r) => ({ id: r.id, name: r.name, ...adapters.route(r, deps) })) });
+    }
+    if (pathname === '/api/memory/notes') return sendJson(res, 200, { notes: memory.notes(q.get('repo') || null) });
+    if (pathname === '/api/ci') return sendJson(res, 200, { watches: state.ci.watches || {}, signals: state.ci.signals || {} });
     const tm = pathname.match(/^\/api\/tasks\/(task_[A-Za-z0-9]+)\/(diff|log)$/);
     if (tm) {
       const task = getTask(tm[1]);

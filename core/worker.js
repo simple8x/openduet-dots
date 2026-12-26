@@ -6,6 +6,7 @@ const fs = require('fs');
 const gate = require('./gate');
 const T = require('./tasks');
 const TS = require('./taskspec');
+const adapters = require('./adapters');
 const crypto = require('crypto');
 
 function actionOf(choice, isolated) {
@@ -123,6 +124,12 @@ class Worker {
     const d = this.decide(task, action, 'agent');
     if (d.decision === 'deny') return this.block(task, d.reason, d.code);
     let run;
+    // v5.4: định tuyến theo khả năng; backend thiếu -> chặn rõ, không tự chuyển (chỉ khi engine thật có danh sách agent).
+    if (Array.isArray(this.orchestrator.agents)) {
+      const rt = adapters.route(repo, { installed: (id) => this.orchestrator.agents.some((a) => a.id === id && a.installed), getConnection: (id) => this.orchestrator.getConnection?.(id) });
+      if (!rt.ok) return this.block(task, `Backend chưa sẵn sàng: ${rt.problems.join('; ')}`, 'backend_unavailable');
+      task.routes = rt.routes; task.sameReviewer = rt.sameReviewer;
+    }
     try { run = this.orchestrator.createRun(this.channelFor(repo), task.objective, task.kind); } catch (err) { return this.block(task, err.message, 'start_failed'); }
     if (task.spec) run.spec = task.spec; // v5.4: TaskSpec đi cùng run (reviewer đọc tiêu chí nghiệm thu, ràng buộc)
     run.taskId = task.id;

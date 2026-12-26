@@ -51,6 +51,9 @@ const go = () => {
     // v5.3.1 SAMESIZE: ghi đè a.txt CÙNG độ dài ngay sau khi tạo worktree (hồi quy E1 trên engine đã sửa).
     // v5.3.2 LINGER: không sửa gì, để lại tiến trình nền (setsid) ghi dấu sau 1,5 s (hồi quy B6: phải bị diệt trước khi kiểm/xoá).
     if (has('LINGER')) { const m = /LINGER:(\\S+)/.exec(input)[1]; cp.spawn('setsid', ['/bin/sh', '-c', 'sleep 1.5; echo late > ' + JSON.stringify(m) + '; exec sleep 987659'], { stdio: 'ignore', detached: true }).unref(); console.log('coded'); return; }
+    // v5.4 FIXCALC: sửa thật lỗi add với số âm trong repo thử (calc.js) và thêm test; DOCS: ghi docs.txt.
+    if (has('FIXCALC')) { fs.writeFileSync('calc.js', 'module.exports.add = (a, b) => a + b;\\n'); fs.appendFileSync('test.js', "require('assert').strictEqual(require('./calc').add(-2, -3), -5);\\n"); console.log('coded'); process.exit(0); }
+    if (has('DOCS')) { fs.writeFileSync('docs.txt', 'docs\\n'); console.log('coded'); process.exit(0); }
     if (has('SAMESIZE')) fs.writeFileSync('a.txt', 'b\\n');
     else fs.writeFileSync('new.txt', 'NEW ' + (has('LAN-2') ? 'LAN-2 (lan 2)' : 'LAN-1') + '\\n');
     console.log('coded');

@@ -71,7 +71,7 @@ $('#chat-form').addEventListener('submit', async (e) => {
 $('#chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#chat-form').requestSubmit(); } });
 
 // ---------- Tasks ----------
-const GROUPS = [['needs_you', 'Cần bạn'], ['working', 'Đang làm'], ['proposed', 'Gợi ý'], ['stopped', 'Đã dừng'], ['done', 'Xong']];
+const GROUPS = [['needs_you', 'Cần bạn'], ['working', 'Đang làm'], ['queued', 'Chờ việc khác'], ['proposed', 'Gợi ý'], ['stopped', 'Đã dừng'], ['done', 'Xong']];
 const STATE_LABEL = Object.fromEntries(GROUPS);
 const repoName = (id) => S.repos.find((r) => r.id === id)?.name || '?';
 
@@ -184,12 +184,22 @@ function renderSettings() {
     const f = { name: el('input', { placeholder: 'tên', value: r.name || '' }), cwd: el('input', { placeholder: '/đường/dẫn/repo', value: r.cwd || '' }), testCmd: el('input', { placeholder: 'lệnh test (vd npm test)', value: r.testCmd || '' }),
       agent: el('select', {}, el('option', { value: 'auto' }, 'agent: tự chọn'), ...S.agents.filter((a) => a.installed).map((a) => el('option', { value: a.id, selected: r.defaultAgent === a.id }, a.label))),
       gh: el('input', { type: 'checkbox', checked: (r.connectors || []).includes('github') }),
-      trust: el('select', {}, el('option', { value: '' }, 'tin cậy?'), el('option', { value: 'trusted', selected: r.trust === 'trusted' }, 'tin cậy'), el('option', { value: 'untrusted', selected: r.trust === 'untrusted' }, 'không tin cậy (cần sandbox)')) };
+      trust: el('select', {}, el('option', { value: '' }, 'tin cậy?'), el('option', { value: 'trusted', selected: r.trust === 'trusted' }, 'tin cậy'), el('option', { value: 'untrusted', selected: r.trust === 'untrusted' }, 'không tin cậy (cần sandbox)')),
+      // v5.4: backend thật cho từng vai (agent CLI đã cài, agent API đã kết nối, hoặc mô phỏng khi chọn rõ). Không tự chuyển.
+      ciAutofix: el('input', { type: 'checkbox', checked: r.ciAutofix === true }),
+      maxTurns: el('input', { type: 'number', min: 1, placeholder: 'lượt API tối đa/bước', value: r.apiMaxTurns || '' }) };
+    const backendOpts = (cur) => [el('option', { value: 'auto' }, 'tự chọn (agent CLI đã cài)'), ...S.agents.filter((a) => a.installed).map((a) => el('option', { value: a.id, selected: cur === a.id }, a.label)),
+      ...(S.connections || []).map((c) => el('option', { value: `api:${c.id}`, selected: cur === `api:${c.id}` }, `API: ${c.name}`)), el('option', { value: 'mock', selected: cur === 'mock' }, 'mô phỏng (không phải bằng chứng)')];
+    const roleSel = {}; const roleModel = {};
+    for (const role of ['planner', 'coder', 'reviewer']) { roleSel[role] = el('select', { title: role }, ...backendOpts(r.roles?.[role] || 'auto')); roleModel[role] = el('input', { placeholder: `model ${role} (agent API)`, value: r.models?.[role] || '' }); }
     const save = () => {
-      const body = { name: f.name.value, cwd: f.cwd.value, testCmd: f.testCmd.value, defaultAgent: f.agent.value, trust: f.trust.value || undefined, connectors: f.gh.checked ? ['git', 'github'] : ['git'] };
+      const roles = Object.fromEntries(Object.entries(roleSel).map(([k, v]) => [k, v.value]));
+      const models = Object.fromEntries(Object.entries(roleModel).map(([k, v]) => [k, v.value.trim()]).filter(([, v]) => v));
+      const body = { name: f.name.value, cwd: f.cwd.value, testCmd: f.testCmd.value, defaultAgent: f.agent.value, trust: f.trust.value || undefined, connectors: f.gh.checked ? ['git', 'github'] : ['git'], roles, models, ciAutofix: f.ciAutofix.checked, ...(f.maxTurns.value ? { apiMaxTurns: Number(f.maxTurns.value) } : {}) };
       (r.id ? api('PUT', `/api/repos/${r.id}`, body) : api('POST', '/api/repos', body)).catch(fail);
     };
-    return el('div', { class: 'row' }, f.name, f.cwd, f.testCmd, f.agent, f.trust, el('label', {}, f.gh, ' GitHub'), el('button', { onclick: save }, r.id ? 'Lưu' : 'Thêm'), r.id ? el('button', { onclick: () => api('DELETE', `/api/repos/${r.id}`).catch(fail) }, 'Xoá') : null);
+    return el('div', {}, el('div', { class: 'row' }, f.name, f.cwd, f.testCmd, f.agent, f.trust, el('label', {}, f.gh, ' GitHub'), el('button', { onclick: save }, r.id ? 'Lưu' : 'Thêm'), r.id ? el('button', { onclick: () => api('DELETE', `/api/repos/${r.id}`).catch(fail) }, 'Xoá') : null),
+      el('div', { class: 'row' }, ...['planner', 'coder', 'reviewer'].flatMap((role) => [el('span', { class: 'muted' }, role), roleSel[role], roleModel[role]]), f.maxTurns, el('label', { title: 'Tự sửa lỗi CI trong nhánh riêng và chạy test; merge/PR vẫn chờ bạn' }, f.ciAutofix, ' tự sửa CI')));
   };
   const checkins = el('input', { placeholder: 'vd 09:00, 15:00 (trống = tắt)', value: s.checkins.join(', ') });
   const briefAt = el('input', { placeholder: 'HH:MM (trống = tắt)', value: s.briefAt || '' });

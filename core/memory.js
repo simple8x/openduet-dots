@@ -12,7 +12,9 @@ const clean = (t, max = 500) => String(t ?? '').replace(/\s+/g, ' ').trim().slic
 
 class Memory {
   constructor(data = {}) {
-    this.data = { goals: data.goals || [], rules: data.rules || [], facts: data.facts || [] };
+    // v5.4: notes = trí nhớ theo project (repo): quyết định, chặn, bằng chứng; luôn có nguồn và thời điểm. KHÔNG phải quyền:
+    // Gate chỉ đọc rules (luật do bạn tạo), không bao giờ đọc notes.
+    this.data = { goals: data.goals || [], rules: data.rules || [], facts: data.facts || [], notes: Array.isArray(data.notes) ? data.notes : [] };
   }
 
   addGoal(text, source) {
@@ -55,6 +57,19 @@ class Memory {
   }
 
   rules() { return this.data.rules; }
+
+  addNote({ repoId, kind, text, source, links = [], key = null }) {
+    if (!['decision', 'blocker', 'evidence', 'fact', 'resolved'].includes(kind)) throw Object.assign(new Error('kind không hợp lệ.'), { status: 400 });
+    if (!['user', 'agent', 'ci'].includes(source)) throw Object.assign(new Error('source không hợp lệ.'), { status: 400 });
+    const t = clean(text, 300);
+    if (!t || !repoId) throw Object.assign(new Error('Ghi chú trống hoặc thiếu repo.'), { status: 400 });
+    if (key && this.data.notes.some((n) => n.key === key && n.kind === kind)) return null; // một tín hiệu, một ghi chú
+    const n = { id: id('note'), repoId: String(repoId), kind, text: t, source, links: links.filter((l) => /^https:\/\/github\.com\//.test(l)).slice(0, 5), key, at: new Date().toISOString() };
+    this.data.notes.push(n);
+    return n;
+  }
+
+  notes(repoId) { return this.data.notes.filter((n) => !repoId || n.repoId === repoId); }
 
   // Phần bộ nhớ đưa vào brief của worker: chỉ thứ bạn nói hoặc đã xác nhận.
   brief(repoId) {

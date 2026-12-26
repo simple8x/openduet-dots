@@ -64,6 +64,7 @@ function decide({ action, task, by = 'agent', rules = [], target = null }) {
   // Luật cứng, không luật nào nới được:
   if (task?.origin === 'checkin') return out('review', 'unasked', 'Việc tự phát hiện chỉ được đọc và gợi ý.');
   if (task?.origin === 'schedule' && cls !== 'local') return out('review', 'unattended', 'Việc chạy theo lịch khi bạn vắng: không làm hành động có hậu quả.');
+  if (task?.origin === 'ci' && cls !== 'local') return out('review', 'unattended', 'Việc tự sửa CI: chỉ sửa trong nhánh riêng và chạy test; merge/PR luôn chờ bạn.');
   if (cls === 'outbound') return out('review', 'outbound', 'Đẩy ra ngoài máy luôn chờ bạn.');
   if (mode === 'allow') return out('pass', null, '');
   return fromRule ? out('review', 'rule_ask', `Luật của bạn: hỏi trước với loại "${cls}".`) : out('review', 'default_ask', `Loại "${cls}" mặc định hỏi trước.`);

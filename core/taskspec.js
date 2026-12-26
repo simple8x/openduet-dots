@@ -39,7 +39,7 @@ function classify(raw) {
 // Đường dẫn file nhắc trong mục tiêu (phạm vi gợi ý, không phải quyền).
 function pathsIn(s) {
   return [...new Set((String(s).match(/(?:^|\s|`)([\w.-]+(?:\/[\w.-]+)+|[\w-]+\.(?:js|ts|py|go|rs|md|json|yml|yaml|sh|css|html))(?=[\s`,.;:)]|$)/g) || [])
-    .map((x) => x.replace(/^[\s`]+/, '')))].slice(0, 20);
+    .map((x) => x.replace(/^[\s`]+/, '').replace(/[.]+$/, '')))].slice(0, 20);
 }
 
 const sentences = (s) => String(s).split(/\n|(?<=[.;])\s+/).map((x) => x.replace(ITEM, '$1').trim()).filter(Boolean);
