@@ -20,8 +20,10 @@ const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 const inside = (dir, target) => target === dir || target.startsWith(dir + path.sep);
 const isProtected = (realPath) => inside(DATA_DIR, realPath);
 
-function bwrapArgs(cwd) {
+// v5.4.3: roBinds = thư mục gắn CHỈ ĐỌC trong sandbox (vd snapshot nguồn để test): ghi vào đó lỗi EROFS, kể cả cùng uid.
+function bwrapArgs(cwd, roBinds = []) {
   const args = ['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/', '--proc', '/proc'];
+  for (const p of roBinds) args.push('--ro-bind', p, p);
   if (!inside(APP_DIR, cwd)) args.push('--ro-bind', APP_DIR, APP_DIR);
   args.push('--tmpfs', DATA_DIR, '--chdir', cwd, '--');
   return args;
@@ -56,10 +58,14 @@ else {
   }
 }
 
-function wrap(cmd, args, cwd) {
+function wrap(cmd, args, cwd, { roBinds = [] } = {}) {
   if (status.failClosed) throw Object.assign(new Error(`Sandbox fail-closed: ${status.reason}`), { code: 'sandbox_fail_closed' });
-  if (!status.active) return [cmd, args];
-  return launch([...bwrapArgs(fs.realpathSync(cwd)), cmd, ...args]);
+  if (!status.active) {
+    // Không có sandbox thì không cưỡng chế được chỉ đọc: người gọi cần chỉ đọc phải tự từ chối (không chạy giả như có).
+    if (roBinds.length) throw Object.assign(new Error('Không có sandbox để gắn thư mục chỉ đọc.'), { code: 'ro_unavailable' });
+    return [cmd, args];
+  }
+  return launch([...bwrapArgs(fs.realpathSync(cwd), roBinds.map((p) => fs.realpathSync(p))), cmd, ...args]);
 }
 
 // Biến OPENDUET_* (có PIN) không bao giờ truyền xuống tiến trình con.

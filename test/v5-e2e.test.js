@@ -200,6 +200,7 @@ test('v5 e2e: PR là outbound: không bao giờ tự làm, chỉ chạy khi bạ
   fs.rmSync(path.join(repo, 'new.txt')); git(repo, 'commit', '-qam', 'rm');
   const rule = (await s.state()).memory.rules[0];
   await s.req('DELETE', `/api/memory/rules/${rule.id}`);
+  git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main'); // v5.4.3: PR chỉ khi commit gốc trên remote đã xác minh (= commit gốc đã test)
   t = await s.wait((await s.say('/work Việc PR 2')).json.taskId, ['needs_you']);
   assert.ok(t.question.options.some((o) => o.id === 'pr'));
   assert.ok(!fs.existsSync(path.join(path.dirname(s.dir), 'home', 'gh.args')), 'chưa gọi gh trước khi bạn chọn');

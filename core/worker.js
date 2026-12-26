@@ -21,7 +21,7 @@ const refuse = (code, error) => ({ status: 409, body: { error, code } });
 // Trạng thái run còn tiến trình/luồng có thể đang chạy (dừng được, chưa xác nhận dừng).
 const LIVE_RUN = new Set(['pending_start', 'planning', 'running']);
 // Trạng thái run đã yên (không còn tiến trình). Việc working mà run ở trạng thái lạ/thiếu: coi như còn sống (fail closed).
-const SETTLED_RUN = new Set(['pending_plan_approval', 'await_merge', 'failed', 'stopped', 'done', 'merged', 'rejected']);
+const SETTLED_RUN = new Set(['pending_plan_approval', 'await_merge', 'failed', 'stopped', 'done', 'merged', 'rejected', 'unknown']);
 
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
@@ -53,7 +53,10 @@ class Worker {
     // v5.4.2: + commit gốc đã test của run và đầu nhánh đích hiện tại: nhánh đích đi tiếp thì duyệt cũ hết hiệu lực.
     let baseHead = null;
     try { if (task.run?.baseBranch && task.run?.repoCwd) baseHead = this.git.headOf(task.run.repoCwd, task.run.baseBranch) || null; } catch { baseHead = null; }
-    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null, task.run?.baseSha || null, baseHead];
+    // v5.4.3: + commit đã pin và ref nhánh của run: nhánh bị đổi sau review thì duyệt cũ hết hiệu lực.
+    let branchRef = null;
+    try { if (task.run?.branchName && task.run?.repoCwd) branchRef = this.git.headOf(task.run.repoCwd, task.run.branchName) || null; } catch { branchRef = null; }
+    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null, task.run?.baseSha || null, baseHead, task.run?.reviewedCommit || null, branchRef];
   }
 
   // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
@@ -123,6 +126,14 @@ class Worker {
   // ở từng bước ghi. Việc chỉ đọc không bao giờ có bước ghi. Việc sửa CI còn cần quyền tự sửa CI vẫn bật và cùng epoch.
   authority(task) {
     if (!['work', 'fix'].includes(task.kind)) return null;
+    // v5.4.3 (quyền trần): quyền của mục tiêu tổ tiên là trần. Mục tiêu không có quyền sửa (vd /goal) hay đánh dấu
+    // deny-write thì không việc con/cháu nào sửa được, kể cả khi mang grant (dòng /work, lời tiếp nối /work, grant giả).
+    const seen = new Set();
+    for (let p = task.parentId ? this.getTask(task.parentId) : null; p && !seen.has(p.id); p = p.parentId ? this.getTask(p.parentId) : null) {
+      seen.add(p.id);
+      if (p.kind === 'goal' && (p.grant?.edit !== true || p.denyWrite === true)) return { code: 'authority_ceiling', reason: 'Mục tiêu cha không cho sửa code (chỉ đọc); việc con không được sửa. Muốn sửa, giao việc mới bằng /work.' };
+    }
+    if (task.parentId && !this.getTask(task.parentId) && task.grant?.via) return { code: 'authority_ceiling', reason: 'Không tìm thấy mục tiêu cấp quyền cho việc con này.' };
     if (task.grant?.edit !== true) return { code: 'edit_not_granted', reason: 'Việc này sửa code nhưng chưa được bạn cho phép sửa (cần lệnh /work, /fix hoặc bấm chọn sửa code).' };
     if (task.origin === 'ci' || task.grant.by === 'ci_autofix') {
       const repo = this.getRepo(task.repoId);
@@ -279,6 +290,8 @@ class Worker {
       if (!ev?.tree) return deny('no_evidence', 'Chưa có vân tay nhánh đã review.');
       const eb = T.evidenceBlock(run); // v5.4: REJECT hoặc bằng chứng không gắn đúng tree -> không merge/PR, kể cả bạn chọn
       if (eb) return deny(eb.code, eb.why);
+      // v5.4.3: commit đã pin phải là commit trong bằng chứng (engine còn kiểm ref/HEAD/cây/tổ tiên ngay trước merge/push).
+      if (!run.reviewedCommit || run.evidence?.commit !== run.reviewedCommit) return deny('stale_evidence', 'Commit đã review không khớp bằng chứng; cần test và review lại.');
       // v5.4.1: bằng chứng phải đúng là bằng chứng lúc hỏi/lúc quyết định tự merge (không bị thay sau đó).
       if (run.evidence && 'verdict' in run.evidence && ev.evidenceId !== run.evidence.id) return deny('stale_evidence', 'Bằng chứng đã đổi sau khi hỏi bạn; hãy xem câu hỏi mới.');
       let cur = null;
@@ -310,7 +323,9 @@ class Worker {
         task.artifact = { kind: 'pr', baseBranch: run.baseBranch || null, sha: run.branchName ? this.git.headOf(run.repoCwd, run.branchName) : null, url: run.prUrl || null, at: T.nowIso() };
       }
     } catch (err) {
-      this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'failed', code: err.code || 'error' });
+      this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: err.code === 'merge_unknown' ? 'unknown' : 'failed', code: err.code || 'error' });
+      // v5.4.3: tác động có thể đã xảy ra nhưng không xác nhận được: UNKNOWN, không hỏi duyệt lại, không tự làm lại.
+      if (err.code === 'merge_unknown') { run.status = 'unknown'; this.block(task, err.message, 'effect_unknown'); return { status: 409, body: { error: err.message, code: err.code, started: true, unknown: true } }; }
       // v5.3.2: đã bắt đầu thao tác (có thể đã có tác dụng một phần): đánh dấu để lần duyệt này không bao giờ được dùng lại.
       return { status: 409, body: { error: err.message, code: err.code || 'effect_failed', started: true } };
     }
@@ -402,6 +417,7 @@ class Worker {
       let r;
       try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
       if (r.status === 200) return r;
+      if (r.body.started && r.body.unknown) { this.onChange(task); return r; }
       if (r.body.started) { this.askMerge(task); this.onChange(task); r.body.question = task.question; return r; }
       reopen(r);
       if (r.body.code === 'stale_evidence') { this.askMerge(task); this.onChange(task); r.body.question = task.question; }

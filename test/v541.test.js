@@ -144,11 +144,11 @@ test('v5.4.1 P1 VERDICT: chỉ nhận đúng MỘT dòng VERDICT và phải là 
 function mworld(evidence) {
   const w = world({ git: { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: () => 'B', isAncestor: () => false, realDir: (d) => d } }); // v5.4.2: nhánh đích đúng commit gốc đã test
   const t = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: w.dir, repoIdentity: 'ID1' });
-  t.run = { id: 'run_1', taskId: t.id, status: 'await_merge', repoCwd: w.dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: w.dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE' };
+  t.run = { id: 'run_1', taskId: t.id, status: 'await_merge', repoCwd: w.dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: w.dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE', reviewedCommit: 'C' };
   w.tasks.push(t);
   return { ...w, t };
 }
-const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reviewTree: 'TREE', ...o });
+const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C', ...o }); // v5.4.3: đủ phần
 
 test('v5.4.1 P1 UNKNOWN: không có Merge/PR; chọn ép bị từ chối (review_unknown)', async () => {
   const m = mworld(ev({ verdict: 'UNKNOWN' }));
@@ -167,7 +167,7 @@ test('v5.4.1 bằng chứng bất biến: sửa bằng chứng sau khi hỏi (vd
   m.t.run.evidence = { ...m.t.run.evidence, verdict: 'ACCEPT', reasons: ['đã sửa tay trong state'] }; // nội dung đổi, giữ id cũ (vd sửa file state)
   assert.equal((await m.worker.answer(m.t, { questionId: q.id, choice: 'merge' })).body.code, 'stale_evidence');
   const m2 = mworld(ev()); m2.worker.askMerge(m2.t); const q2 = m2.t.question;
-  m2.t.run.evidence = ev({ test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reasons: ['lần review khác'] });
+  m2.t.run.evidence = ev({ reasons: ['lần review khác'] });
   assert.equal((await m2.worker.answer(m2.t, { questionId: q2.id, choice: 'merge' })).body.code, 'stale_evidence');
   assert.equal(m.calls.merge + m2.calls.merge, 0);
   const ok = mworld(ev()); ok.worker.askMerge(ok.t);

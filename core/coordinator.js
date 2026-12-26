@@ -70,7 +70,7 @@ class Coordinator {
     if (p.intent === 'goal' && this.goals) {
       const children = TS.splitGoal(p.text);
       // v5.4.2: mục tiêu chỉ được sửa code khi bạn gõ /work kèm danh sách; /goal là mục tiêu nhiều phần chỉ đọc.
-      const parent = this.createTask({ objective: p.text, kind: 'goal', repo, state: 'working', title: T.oneLine(p.text.split('\n')[0], 72), extra: { goalEdit: p.edit === true, ...(p.edit === true ? { grant: { edit: true, by: 'user_command', at: T.nowIso() } } : {}), spec: TS.buildSpec({ text: p.text, intent: 'goal', repoId: repo.id, edit: p.edit === true }), budget: budgetOf(p.text) } });
+      const parent = this.createTask({ objective: p.text, kind: 'goal', repo, state: 'working', title: T.oneLine(p.text.split('\n')[0], 72), extra: { goalEdit: p.edit === true, ...(p.edit === true ? { grant: { edit: true, by: 'user_command', at: T.nowIso() } } : { denyWrite: true }), spec: TS.buildSpec({ text: p.text, intent: 'goal', repoId: repo.id, edit: p.edit === true }), budget: budgetOf(p.text) } });
       if (!children.length) children.push({ text: p.text, deps: [] });
       this.goals.plan(parent, children, (o) => this.createTask({ ...o, repo }));
       this.worker.onChange(parent);

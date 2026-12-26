@@ -13,6 +13,7 @@ const { wrap, childEnv, sandbox: SANDBOX } = require('./sandbox');
 
 const IS_WIN = process.platform === 'win32';
 const WT_DIR = '.openduet-worktrees';
+const STRICT = process.env.OPENDUET_SANDBOX_PROFILE === 'strict';
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const KILL_GRACE_MS = 3000;
 // Không đặt = không giới hạn thời gian mỗi bước.
@@ -295,6 +296,129 @@ function refreshBase(run) {
   return true;
 }
 
+// v5.4.3 (git effect theo SHA): cố định nội dung được test/review thành MỘT commit trên nhánh của run. Mọi hiệu ứng (merge,
+// push) dùng chính SHA này, không dùng tên nhánh (có thể bị đổi). Trả SHA; worktree phải sạch sau khi commit.
+function pinCommit(run) {
+  commitWork(run);
+  if (runGit(run.worktreePath, ['status', '--porcelain'])) throw Object.assign(new Error('Worktree còn thay đổi không commit được.'), { code: 'pin_mismatch' });
+  return runGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']);
+}
+function pinReviewed(run) {
+  const sha = pinCommit(run);
+  run.reviewedCommit = sha;
+  run.reviewedTree = runGit(run.worktreePath, ['rev-parse', `${sha}^{tree}`]);
+  return sha;
+}
+// Kiểm ngay tại ranh giới hiệu ứng: worktree sạch, HEAD worktree == ref nhánh == SHA đã pin, cây của SHA == cây đã review,
+// commit gốc đã test là tổ tiên của SHA. Lệch bất kỳ: ném lỗi (không merge/push gì).
+function verifyPinned(run) {
+  const sha = run.reviewedCommit;
+  if (!sha || !/^[0-9a-f]{40,64}$/.test(sha)) throw Object.assign(new Error('Chưa có commit đã review được pin; cần test và review lại.'), { code: 'pin_mismatch' });
+  if (runGit(run.worktreePath, ['status', '--porcelain'])) throw Object.assign(new Error('Nhánh có thay đổi sau review; cần test và review lại.'), { code: 'stale_target' });
+  const head = tryGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']);
+  const ref = tryGit(run.repoCwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${run.branchName}^{commit}`]);
+  if (head !== sha || ref !== sha) throw Object.assign(new Error('Nhánh của run không còn trỏ đúng commit đã review; cần test và review lại.'), { code: 'pin_mismatch' });
+  if (!run.reviewedTree || !run.baseSha) throw Object.assign(new Error('Thiếu cây đã review hoặc commit gốc đã test: không xác minh được đích.'), { code: 'pin_mismatch' });
+  if (runGit(run.repoCwd, ['rev-parse', `${sha}^{tree}`]) !== run.reviewedTree) throw Object.assign(new Error('Cây của commit đã pin khác cây đã review.'), { code: 'stale_target' });
+  {
+    try { runGit(run.repoCwd, ['merge-base', '--is-ancestor', run.baseSha, sha]); } catch { throw Object.assign(new Error('Commit gốc đã test không nằm trong lịch sử của commit đã review.'), { code: 'base_not_ancestor' }); }
+  }
+  return sha;
+}
+
+// v5.4.3 (bằng chứng trên nguồn chỉ đọc): dựng snapshot của đúng commit đã pin từ kho object (không chép file đang mở),
+// gắn chỉ đọc trong sandbox lúc test; output build ở vùng ghi riêng (OD_BUILD_DIR, TMPDIR). Thư mục bị .gitignore (vd
+// node_modules) được nối bằng symlink tới worktree: không thuộc cây bằng chứng nên không ảnh hưởng điều được chứng minh.
+const chmodTree = (dir, fn) => {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) continue;
+    if (e.isDirectory()) chmodTree(p, fn);
+    try { fs.chmodSync(p, fn(fs.lstatSync(p).mode)); } catch { /* bỏ qua */ }
+  }
+  try { fs.chmodSync(dir, fn(fs.lstatSync(dir).mode)); } catch { /* bỏ qua */ }
+};
+// Toàn bộ ghi vào snapshot do tiến trình server làm (node fs); git chỉ ĐỌC object (ls-tree, cat-file --batch), nên chạy được
+// ở mọi hồ sơ sandbox (kể cả strict, nơi git của engine chỉ ghi được worktree). Snapshot nằm cạnh worktree, trong thư mục
+// worktree của repo (đã loại khỏi git status): ở hồ sơ strict, mọi thư mục không phải worktree đã xác minh đều gắn chỉ đọc
+// cho lệnh test; ở hồ sơ engine, sandbox gắn --ro-bind riêng cho snapshot.
+function gitObjects(run, commit) {
+  const ls = execFileSync(...gitArgv(run.worktreePath, ['ls-tree', '-r', '-z', '--full-tree', commit]), { cwd: run.worktreePath, maxBuffer: 256 * 1024 * 1024, env: childEnv({}) });
+  const entries = ls.toString('utf8').split('\0').filter(Boolean).map((line) => {
+    const tab = line.indexOf('\t'); const [mode, type, sha] = line.slice(0, tab).split(' ');
+    return { mode, type, sha, path: line.slice(tab + 1) };
+  });
+  const blobs = entries.filter((e) => e.type === 'blob');
+  const out = new Map();
+  if (blobs.length) {
+    const buf = execFileSync(...gitArgv(run.worktreePath, ['cat-file', '--batch']), { cwd: run.worktreePath, input: blobs.map((e) => e.sha).join('\n') + '\n', maxBuffer: 2 * 1024 * 1024 * 1024, env: childEnv({}) });
+    let i = 0;
+    for (const e of blobs) {
+      const nl = buf.indexOf(10, i); const head = buf.slice(i, nl).toString('utf8').split(' ');
+      if (head[0] !== e.sha || head[1] !== 'blob') throw new Error('Đọc object git không khớp.');
+      const size = Number(head[2]); out.set(e.sha, buf.slice(nl + 1, nl + 1 + size)); i = nl + 1 + size + 1;
+    }
+  }
+  return { entries, blobs: out };
+}
+function gitArgv(cwd, args) { return wrap('git', args, cwd); }
+const blobHash = (algo, data) => crypto.createHash(algo).update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data])).digest('hex');
+function makeTestSnapshot(run) {
+  const commit = pinCommit(run);
+  const tree = runGit(run.worktreePath, ['rev-parse', `${commit}^{tree}`]);
+  const { entries, blobs } = gitObjects(run, commit);
+  const root = fs.mkdtempSync(path.join(path.dirname(run.worktreePath), `.test-${run.id}-`));
+  const src = path.join(root, 'src'); const build = path.join(root, 'build');
+  fs.mkdirSync(src, { mode: 0o755 }); fs.mkdirSync(build); fs.chmodSync(build, 0o777); fs.chmodSync(root, 0o755);
+  for (const e of entries) {
+    if (e.path.split('/').some((x) => x === '..' || x === '.git' || !x)) throw new Error(`Đường dẫn lạ trong cây: ${e.path}`);
+    const dest = path.join(src, e.path);
+    fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o755 });
+    if (e.type === 'commit') { fs.mkdirSync(dest, { recursive: true }); continue; } // submodule: thư mục rỗng
+    const data = blobs.get(e.sha);
+    if (e.mode === '120000') fs.symlinkSync(data.toString('utf8'), dest);
+    else fs.writeFileSync(dest, data, { mode: e.mode === '100755' ? 0o555 : 0o444 });
+  }
+  const ignored = (tryGit(run.worktreePath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']) || '').split('\0').filter(Boolean);
+  for (const raw of ignored) {
+    const rel = raw.replace(/\/+$/, '');
+    if (!rel || rel.split('/').includes('..') || path.isAbsolute(rel)) continue;
+    const link = path.join(src, rel);
+    if (!fs.existsSync(path.dirname(link)) || fs.existsSync(link)) continue;
+    try { fs.symlinkSync(path.join(run.worktreePath, rel), link); } catch { /* không nối được: test thiếu phụ thuộc thì tự lỗi */ }
+  }
+  chmodTree(src, (m) => m & ~0o222); // phòng thủ thêm; cưỡng chế thật là mount chỉ đọc trong sandbox
+  const algo = String(tree).length === 64 ? 'sha256' : 'sha1';
+  const prefix = path.relative(run.worktreePath, run.workCwd || run.worktreePath);
+  return { root, src, build, cwd: prefix && !prefix.startsWith('..') ? path.join(src, prefix) : src, tree, commit, entries, algo };
+}
+// Snapshot y hệt cây đã test: đúng tập đường dẫn của cây (cộng symlink phụ thuộc bị ignore), đúng nội dung và kiểu file.
+function snapshotUnchanged(run, snap) {
+  try {
+    const want = new Map(snap.entries.map((e) => [e.path, e]));
+    const seen = new Set();
+    const walk = (dir, rel) => {
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        const r = rel ? `${rel}/${d.name}` : d.name; const p = path.join(dir, d.name);
+        const e = want.get(r);
+        if (d.isDirectory()) { if (e && e.type !== 'commit') return false; if (!e && walk(p, r) === false) return false; continue; }
+        if (!e) { if (d.isSymbolicLink() && fs.readlinkSync(p).startsWith(run.worktreePath + path.sep)) continue; return false; }
+        seen.add(r);
+        if (e.mode === '120000') { if (!d.isSymbolicLink() || blobHash(snap.algo, Buffer.from(fs.readlinkSync(p))) !== e.sha) return false; continue; }
+        if (!d.isFile() || blobHash(snap.algo, fs.readFileSync(p)) !== e.sha) return false;
+        if (((fs.statSync(p).mode & 0o111) !== 0) !== (e.mode === '100755')) return false;
+      }
+      return true;
+    };
+    if (walk(snap.src, '') === false) return false;
+    return snap.entries.every((e) => e.type === 'commit' || seen.has(e.path));
+  } catch { return false; }
+}
+function dropTestSnapshot(snap) {
+  if (!snap) return;
+  try { chmodTree(snap.root, (m) => m | 0o200); fs.rmSync(snap.root, { recursive: true, force: true }); } catch { /* bỏ qua */ }
+}
+
 // Dấu vân tay nội dung nhánh (v4.9, DeskDive "fresh evidence"): tree git của toàn bộ worktree, kể cả file chưa commit
 // (tôn trọng .gitignore), tính bằng một index tạm nên không đụng index/commit thật của nhánh.
 function worktreeTree({ worktreePath }) {
@@ -365,23 +489,25 @@ function mergeRun(run) {
     throw new Error('Repo đang có một merge dở dang, hãy xử lý xong trước.');
   }
   assertFresh(run);
-  // v5.4.2 (bất biến ở tầng engine, ngay trước lệnh merge): đầu nhánh đích == commit gốc đã test của run, và cây của
-  // commit nhánh == cây đã test và review. Khi đó merge --no-ff cho đúng cây đã test (nhánh đích là tổ tiên của nhánh).
+  // v5.4.2/v5.4.3 (bất biến ở tầng engine, ngay trước lệnh merge): đầu nhánh đích == commit gốc đã test của run; nhánh của run
+  // trỏ đúng commit đã review (pin), cây đúng, commit gốc là tổ tiên. Merge chính SHA đã pin, không dùng tên nhánh; KHÔNG
+  // commit thêm gì lúc merge (thay đổi sau review = không merge).
   if (run.baseSha) {
     const head = runGit(repoCwd, ['rev-parse', '--verify', 'HEAD']);
     if (head !== run.baseSha) throw Object.assign(new Error('Nhánh đích không còn ở commit gốc đã test. Bấm Test và review lại.'), { code: 'stale_base' });
   }
-  commitWork(run);
-  if (run.reviewedTree && runGit(worktreePath, ['rev-parse', 'HEAD^{tree}']) !== run.reviewedTree) {
-    throw Object.assign(new Error('Commit của nhánh không đúng cây đã test và review.'), { code: 'stale_target' });
-  }
+  const sha = verifyPinned(run);
   try {
-    runGit(repoCwd, ['merge', '--no-ff', branchName, '-m', `Merge ${branchName}: ${title}`]);
+    runGit(repoCwd, ['merge', '--no-ff', sha, '-m', `Merge ${branchName} @ ${sha.slice(0, 12)}: ${title}`]);
   } catch (err) {
     const conflicts = tryGit(repoCwd, ['diff', '--name-only', '--diff-filter=U']);
     if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) runGit(repoCwd, ['merge', '--abort']);
     throw new Error(conflicts ? `Xung đột ở: ${conflicts.split('\n').join(', ')}. Đã huỷ merge, nhánh vẫn còn.` : err.message);
   }
+  // v5.4.3: kiểm lại SAU tác động: commit merge phải có cha 1 = commit gốc đã test, cha 2 = commit đã pin. Lệch (ai đó đổi nhánh
+  // đích giữa lúc kiểm và lúc merge) thì KHÔNG báo xong: kết quả không rõ, không tự làm lại, không dọn nhánh.
+  const p1 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'HEAD^1']); const p2 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'HEAD^2']);
+  if (p1 !== run.baseSha || p2 !== sha) throw Object.assign(new Error('Không xác nhận được merge đúng commit đã duyệt trên commit gốc đã test; kết quả không rõ, cần bạn kiểm tra.'), { code: 'merge_unknown' });
   cleanupWorktree(run);
 }
 
@@ -413,7 +539,7 @@ function killTree(child, signal) {
 }
 
 // Prompt đi qua stdin: không vướng giới hạn độ dài dòng lệnh và không bị shell Windows diễn giải.
-function spawnCommand({ cmd, args = [], cwd, input = '', shell = false, env, onChunk, registerStop }) {
+function spawnCommand({ cmd, args = [], cwd, input = '', shell = false, env, onChunk, registerStop, roBinds = [] }) {
   return new Promise((resolve) => {
     let output = '';
     let stdout = '';
@@ -434,7 +560,7 @@ function spawnCommand({ cmd, args = [], cwd, input = '', shell = false, env, onC
     try {
       // POSIX: tự gọi /bin/sh để cả lệnh test cũng nằm trong sandbox.
       const direct = shell && !IS_WIN ? ['/bin/sh', ['-c', cmd]] : [cmd, args];
-      const [file, argv] = wrap(...direct, cwd);
+      const [file, argv] = wrap(...direct, cwd, { roBinds });
       child = spawn(file, argv, { cwd, shell: IS_WIN, detached: !IS_WIN, windowsHide: true, env: childEnv(env) });
     } catch (err) {
       note = `Lỗi khởi chạy "${cmd}": ${err.message}`;
@@ -785,7 +911,7 @@ class Orchestrator {
     const emit = throttle((out) => { if (step.status === 'running') this.onStepOutput(run.id, step.id, out); }, 250);
     const onChunk = (out) => { step.output = out; emit(out); };
     const registerStop = (stop, kill) => this.registerStop(run.id, stop, kill);
-    const cwd = step.web ? scratchDir() : run.workCwd;
+    const cwd = step.cwd || (step.web ? scratchDir() : run.workCwd); // v5.4.3: bước test chạy trong snapshot chỉ đọc
 
     const canWrite = step.role === 'coder' || step.role === 'fixer';
     // v5.4.2 (ranh giới thực thi của quyền sửa): bước ghi chỉ chạy khi run mang quyền sửa do Worker gắn từ quyền của việc
@@ -806,7 +932,7 @@ class Orchestrator {
     if (step.agentId === 'mock') {
       result = await runMockStep(step, run, onChunk, registerStop);
     } else if (step.agentId === 'shell') {
-      result = await spawnCommand({ cmd: step.cmd || run.testCmd, cwd, shell: true, onChunk, registerStop });
+      result = await spawnCommand({ cmd: step.cmd || run.testCmd, cwd, shell: true, onChunk, registerStop, env: step.env, roBinds: step.roBinds || [] });
     } else if (step.agentId.startsWith('api:')) {
       const conn = this.getConnection(step.agentId.slice(4));
       if (!conn) throw new Error('API key của bước này đã bị xoá.');
@@ -1014,13 +1140,18 @@ class Orchestrator {
     try {
       if (!run.baseBranch) throw new Error('Run tách từ detached HEAD nên không có nhánh đích cho PR.');
       assertFresh(run); // v4.9: không đẩy ra remote nội dung chưa được test/review
-      commitWork(run);
+      const sha = verifyPinned(run); // v5.4.3: push chính SHA đã review, không commit thêm gì
       const exec = async (cmd, args) => {
         const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
         if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: ${res.output.trim().slice(-600) || `mã ${res.code}`}`);
         return res.stdout;
       };
-      await exec('git', ['push', '-u', 'origin', run.branchName]);
+      // v5.4.3: commit gốc của PR trên remote phải đúng commit gốc đã test; chưa xác minh được thì HOLD, không push gì.
+      const remoteBase = (await exec('git', ['ls-remote', 'origin', `refs/heads/${run.baseBranch}`])).trim().split(/\s+/)[0] || null;
+      if (!run.baseSha || remoteBase !== run.baseSha) throw Object.assign(new Error(`HOLD: nhánh ${run.baseBranch} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(run.baseSha || '?').slice(0, 12)}); không tạo PR.`), { code: 'pr_base_unverified' });
+      await exec('git', ['push', 'origin', `${sha}:refs/heads/${run.branchName}`]);
+      const remoteHead = (await exec('git', ['ls-remote', 'origin', `refs/heads/${run.branchName}`])).trim().split(/\s+/)[0] || null;
+      if (remoteHead !== sha) throw Object.assign(new Error('Nhánh trên remote không trỏ đúng commit đã review; không tạo PR.'), { code: 'pin_mismatch' });
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
       const out = await exec('gh', ['pr', 'create', '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]);
       run.prUrl = (out.match(/https:\/\/\S+/) || [''])[0];
@@ -1177,21 +1308,27 @@ class Orchestrator {
     // v5.4 (reviewer độc lập): ngữ cảnh riêng, KHÔNG có hội thoại, ghi chú hay tóm tắt của writer; chỉ mục tiêu, tiêu chí
     // nghiệm thu, diff và bằng chứng test đo được. Kết luận có cấu trúc: VERDICT: ACCEPT | REJECT | UNKNOWN.
     const ev0 = run.testEvidence || null;
+    // v5.4.3: nội dung được review là MỘT commit đã pin (cùng commit đã test nếu không có gì đổi giữa test và review).
+    let preCommit = null;
+    if (run.worktreePath && !isMock) { try { preCommit = pinCommit(run); } catch { preCommit = null; } }
     const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer);
     const rev = await this.runStep(run, review, reviewPrompt(run, ev0, isMock));
     if (run.status === 'stopped') return;
     run.summary = rev.stdout.trim().split('\n').slice(-5).join('\n').slice(0, 480);
     run.reviewedTree = run.worktreePath ? tryWorktreeTree(run) : null;
+    const postCommit = preCommit ? tryGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']) : null;
+    const clean = preCommit ? tryGit(run.worktreePath, ['status', '--porcelain']) === '' : false;
+    run.reviewedCommit = preCommit && postCommit === preCommit && clean ? preCommit : null;
     // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
     // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
-    const verdict = rev.code === 0 && preTree === run.reviewedTree ? parseVerdict(rev.stdout) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
+    const verdict = rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
     run.evidence = sealEvidence({ // v5.4.1: niêm phong (mã băm nội dung), đóng băng trong bộ nhớ
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
       verdict: verdict.verdict, reasons: verdict.reasons,
-      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base } : null,
-      reviewTree: run.reviewedTree, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
+      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base, commit: ev0.commit || null, readOnly: ev0.readOnly === true } : null,
+      reviewTree: run.reviewedTree, commit: run.reviewedCommit || null, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
     });
     run.staleTree = false;
 
@@ -1211,18 +1348,46 @@ class Orchestrator {
     run.noProgress = false;
     for (let attempt = 1; ; attempt++) {
       run.attempt = attempt;
-      const test = this.addStep(run, 'tester', attempt === 1 ? 'Chạy kiểm thử' : `Chạy lại kiểm thử (lần ${attempt})`, run.testCmd ? 'shell' : 'mock', { attempt });
+      // v5.4.3: có worktree + lệnh test + agent thật -> test trên snapshot chỉ đọc của đúng commit đã pin.
+      const snapMode = Boolean(run.worktreePath && run.testCmd && run.agents.coder !== 'mock');
+      let snap = null;
+      if (snapMode) {
+        try { snap = makeTestSnapshot(run); } catch (err) {
+          const failed = this.addStep(run, 'tester', 'Chạy kiểm thử', 'shell', { attempt });
+          Object.assign(failed, { status: 'failed', output: `[Không dựng được snapshot để test] ${safeReason(err)}`, finishedAt: nowIso() });
+          this.onRunUpdate(run);
+          return false;
+        }
+      }
+      const test = this.addStep(run, 'tester', attempt === 1 ? 'Chạy kiểm thử' : `Chạy lại kiểm thử (lần ${attempt})`, run.testCmd ? 'shell' : 'mock',
+        { attempt, ...(snap ? { cwd: snap.cwd, roBinds: SANDBOX.active && !STRICT ? [snap.src] : [], env: { OD_BUILD_DIR: snap.build, TMPDIR: snap.build } } : {}) });
       // v5.4.2 (gốc lỗi): đối tượng được test phải được cố định TRƯỚC khi test (chụp tree), rồi xác nhận không đổi sau
       // test. Bằng chứng ghi "tree X đã test" chỉ khi trước == sau; test làm đổi tree thì không tree nào được coi là đã test.
-      const treeBefore = treeOf();
+      const treeBefore = snap ? snap.tree : treeOf();
       const baseBefore = run.baseSha || null;
-      const res = await this.runStep(run, test);
+      let res;
+      try { res = await this.runStep(run, test); } finally {
+        if (snap && res && res.code === 0 && run.status !== 'stopped') {
+          // Bất biến: chỉ đọc được cưỡng chế (sandbox), snapshot y hệt sau test, và worktree vẫn đúng commit đã test, sạch.
+          const sOk = snapshotUnchanged(run, snap);
+          const head = tryGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']);
+          const clean = tryGit(run.worktreePath, ['status', '--porcelain']) === '';
+          // Chỉ đọc được cưỡng chế khi sandbox chạy: hồ sơ engine gắn --ro-bind snapshot; hồ sơ strict gắn chỉ đọc mọi thư mục
+          // không phải worktree đã xác minh (snapshot nằm trong repo gốc, ngoài worktree).
+          const enforced = SANDBOX.active;
+          const ok = enforced && sOk && head === snap.commit && clean && (run.baseSha || null) === baseBefore;
+          run.testEvidence = { command: run.testCmd, exit: 0, mock: false, tree: ok ? snap.tree : null, treeBefore: snap.tree, treeAfter: sOk ? snap.tree : null, commit: snap.commit, base: baseBefore, readOnly: enforced, at: nowIso() };
+        }
+        dropTestSnapshot(snap);
+      }
       if (run.status === 'stopped') return false;
       if (res.code === 0) {
+        if (snap) return true;
         const treeAfter = treeOf();
         const same = treeBefore !== null && treeBefore === treeAfter && (run.baseSha || null) === baseBefore;
         // v5.4 (hợp đồng bằng chứng): kết quả test gắn với ĐÚNG tree, commit gốc và lệnh đã chạy. Mock không phải bằng chứng.
-        run.testEvidence = { command: run.testCmd || null, exit: 0, mock: !run.testCmd, tree: same ? treeBefore : null, treeBefore, treeAfter, base: baseBefore, at: nowIso() };
+        // Không có snapshot chỉ đọc (không worktree hay mock): không phải bằng chứng đủ để merge (readOnly false, không commit).
+        run.testEvidence = { command: run.testCmd || null, exit: 0, mock: !run.testCmd, tree: same ? treeBefore : null, treeBefore, treeAfter, commit: null, base: baseBefore, readOnly: false, at: nowIso() };
         return true;
       }
       if (attempt > run.maxRetries || run.noProgress) return false;
@@ -1270,6 +1435,11 @@ module.exports = {
   getWorkDiff, // v5.3.1: xuất để test hồi quy E1
   snapshotTree,
   createWorktree, // v5.4.2: xuất để test hồi quy pin của việc sửa CI
+  pinReviewed, // v5.4.3
+  verifyPinned,
+  makeTestSnapshot, // v5.4.3: xuất để test hồi quy lớp kiểm snapshot
+  snapshotUnchanged,
+  dropTestSnapshot,
   refreshBase,
   parseVerdict,
   unchangedVerified,

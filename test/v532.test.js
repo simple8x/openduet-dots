@@ -213,7 +213,7 @@ function wworld({ inspect } = {}) {
   const gitx = { inspect: inspect || ((cwd) => ({ ...w.ins, cwd })), headOf: () => 'HEAD1' };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1', grant: { edit: true, by: 'user_command' } }); // v5.4.2: việc sửa do bạn giao
-  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 'TREE' };
+  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'HEAD1', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C' }), reviewedTree: 'TREE', reviewedCommit: 'C', baseSha: 'HEAD1' }; // v5.4.3: merge cần bằng chứng đủ (test thật, chỉ đọc, commit đã pin)
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: (id) => (id === repo.id ? repo : null), getRules: () => w.rules, getTask: () => task, journal: { append: (e) => w.journal.push(e) }, onChange() {}, isPaused: () => false, epoch: () => w.gen, trustOk: () => true });
   w.worker.askMerge(task);
   Object.assign(w, { task, repo, dir });
@@ -324,10 +324,12 @@ test('audit strict: legacy unisolated approve/retry/resume never start a writer'
 });
 
 test('audit B4 e2e: kill server after local fake PR side effect, restart and new idempotency key cannot replay approval', { ...OPT, skip: IS_ROOT && 'run as nonroot' }, async () => {
-  const s = await boot({ env: { OPENDUET_SANDBOX: 'off' } });
+  // v5.4.3: PR cần bằng chứng đủ (test trên nguồn chỉ đọc -> cần sandbox) và commit gốc trên remote đã xác minh.
+  const s = await boot();
   const repo = makeRepo(), remote = tmp();
   G(remote, 'init', '-q', '--bare');
   G(repo, 'remote', 'add', 'origin', remote);
+  G(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   const marker = path.join(tmp(), 'pr-pid');
   fs.writeFileSync(path.join(s.bin, 'gh'), `#!/bin/sh
 case "$*" in

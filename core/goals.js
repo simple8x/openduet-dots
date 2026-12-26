@@ -35,7 +35,9 @@ class Goals {
       const child = make({ objective: cls.explicit ? cls.text : c.text, kind, parentId: parent.id, state: 'queued', title: `${i + 1}. ${c.text}` });
       child.spec = TS.buildSpec({ text: c.text, intent, repoId: parent.repoId, edit: kind === 'work' || kind === 'fix' });
       // Quyền sửa của việc con: chỉ kế thừa từ quyền của việc cha (lệnh /work của bạn) hoặc lệnh rõ trên chính dòng đó.
-      if (kind === 'work' || kind === 'fix') child.grant = cls.explicit && cls.edit ? { edit: true, by: 'user_command', at: T.nowIso() } : (parent.grant?.edit === true ? { ...parent.grant, via: parent.id } : null);
+      // v5.4.3 (quyền trần): quyền của việc con chỉ từ quyền thật của việc cha; dòng /work dưới mục tiêu chỉ đọc không có quyền
+      // (Worker chặn authority_ceiling khi chạy: fail closed, bạn thấy lý do).
+      if (kind === 'work' || kind === 'fix') child.grant = parent.grant?.edit === true && parent.denyWrite !== true ? { ...parent.grant, via: parent.id } : null;
       child.spec.constraints = [...new Set([...(parent.spec?.constraints || []), ...child.spec.constraints])];
       child.deps = c.deps.map((n) => ids[n]).filter(Boolean);
       ids.push(child.id);

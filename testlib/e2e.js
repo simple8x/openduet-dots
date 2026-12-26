@@ -146,7 +146,8 @@ async function boot({ env = {}, dir, expectExit = false, binOutside = false, cgr
   s.loginStatus = login.status;
   if (login.status === 200) s.cookie = login.headers['set-cookie'][0].split(';')[0];
   s.state = async () => (await s.req('GET', '/api/state')).json;
-  s.repo = async (o) => { const r = await s.req('POST', '/api/repos', { name: 'r', trust: 'trusted', ...o }); assert.equal(r.status, 201, r.text); return r.json; };
+  // v5.4.3: merge/PR cần bằng chứng test thật; repo thử mặc định có lệnh test tầm thường (truyền testCmd: '' để bỏ).
+  s.repo = async (o) => { const r = await s.req('POST', '/api/repos', { name: 'r', trust: 'trusted', testCmd: 'true', ...o }); assert.equal(r.status, 201, r.text); return r.json; };
   s.say = async (text, headers) => s.req('POST', '/api/chat', { text }, headers);
   s.task = async (id) => (await s.state()).tasks.find((t) => t.id === id);
   // v5.3: báo lỗi kèm trạng thái hiện tại của việc (để điều tra test chập chờn).

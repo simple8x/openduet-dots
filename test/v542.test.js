@@ -123,9 +123,9 @@ test('v5.4.2 tree đã test (bất biến, nhiều kiểu thay đổi trong lúc
     const unchanged = name === 'none' || name === 'ignored file only';
     assert.equal(run.testEvidence.tree, unchanged ? before : null, name);
     // Bằng chứng dựng từ kết quả này: cây đổi trong lúc test -> không merge được (stale_evidence), kể cả reviewedTree = cây sau test.
-    const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: run.testEvidence.tree, base: run.baseSha }, reviewTree: run.testEvidence.treeAfter });
-    const blk = T.evidenceBlock({ evidence: ev, reviewedTree: run.testEvidence.treeAfter, baseSha: run.baseSha });
-    assert.equal(blk ? blk.code : null, unchanged ? null : 'stale_evidence', name);
+    const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: run.testEvidence.tree, base: run.baseSha, commit: 'C', readOnly: true }, reviewTree: run.testEvidence.treeAfter, commit: 'C' }); // v5.4.3: phần chỉ đọc/commit giả lập, test này kiểm ràng buộc cây
+    const blk = T.evidenceBlock({ evidence: ev, reviewedTree: run.testEvidence.treeAfter, reviewedCommit: 'C', baseSha: run.baseSha });
+    assert.equal(blk === null, unchanged, `${name}: ${blk && blk.code}`); // cây đổi trong lúc test: luôn bị chặn (thiếu cây đã test)
   }
 });
 
@@ -139,8 +139,8 @@ function mworld(heads) {
   const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: (c, b) => heads[b] };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
-  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reviewTree: 'TREE' });
-  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: ev, reviewedTree: 'TREE' };
+  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C' });
+  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: ev, reviewedTree: 'TREE', reviewedCommit: 'C' };
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: () => repo, getRules: () => [{ class: 'shared', mode: 'allow' }], getTask: () => task, journal: { append() {} }, onChange() {}, trustOk: () => true });
   w.task = task;
   return w;
@@ -174,7 +174,7 @@ test('v5.4.2 merge base (engine, git thật): mergeRun từ chối khi đầu nh
   const wt = E.createWorktree(repo, 'run_mb');
   const run = { id: 'run_mb', repoCwd: repo, ...wt, title: 'mb', steps: [], notes: [] };
   fs.writeFileSync(path.join(wt.worktreePath, 'feature.js'), 'f\n');
-  run.reviewedTree = E.snapshotTree(wt.worktreePath);
+  E.pinReviewed(run); // v5.4.3: nội dung review là một commit đã pin
   // Nhánh đích đi tiếp (commit khác) trước lúc merge.
   fs.writeFileSync(path.join(repo, 'other.js'), 'o\n'); git(repo, 'add', 'other.js'); git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'other');
   const moved = git(repo, 'rev-parse', 'HEAD');
@@ -182,7 +182,7 @@ test('v5.4.2 merge base (engine, git thật): mergeRun từ chối khi đầu nh
   assert.equal(git(repo, 'rev-parse', 'HEAD'), moved, 'không merge gì');
   // Test và review lại: đưa đầu mới vào nhánh của run, cây mới được test/review, rồi merge đúng cây đó.
   assert.equal(E.refreshBase(run), true); assert.equal(run.baseSha, moved);
-  run.reviewedTree = E.snapshotTree(wt.worktreePath);
+  E.pinReviewed(run);
   E.mergeRun(run);
   assert.equal(git(repo, 'rev-parse', 'HEAD^{tree}'), run.reviewedTree, 'cây sau merge == cây đã test và review');
 });

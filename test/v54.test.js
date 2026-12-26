@@ -71,15 +71,15 @@ function wworld(evidence) {
   const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: () => 'B' }; // v5.4.2: nhánh đích đúng commit gốc đã test (B)
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
-  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE' };
+  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE', reviewedCommit: 'C' };
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: () => repo, getRules: () => [{ class: 'shared', mode: 'allow' }], getTask: () => task, journal: { append: (e) => w.journal.push(e) }, onChange() {}, trustOk: () => true });
   Object.assign(w, { task, repo });
   return w;
 }
-const full = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reviewTree: 'TREE', ...o }); // v5.4.1: niêm phong
+const full = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C', ...o }); // v5.4.3: đủ phần // v5.4.1: niêm phong
 
 test('v5.4 bằng chứng: REJECT hoặc bằng chứng lệch tree/commit gốc -> không có Merge/PR, chọn ép cũng bị từ chối; UNKNOWN/mock không tự merge', async () => {
-  for (const [name, ev, code] of [['REJECT', full({ verdict: 'REJECT', reasons: ['thiếu xử lý lỗi'] }), 'review_rejected'], ['test trên tree khác', full({ test: { command: 'npm test', exit: 0, tree: 'OTHER', base: 'B' } }), 'stale_evidence'], ['commit gốc khác', full({ test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'X' } }), 'stale_evidence']]) {
+  for (const [name, ev, code] of [['REJECT', full({ verdict: 'REJECT', reasons: ['thiếu xử lý lỗi'] }), 'review_rejected'], ['test trên tree khác', full({ test: { command: 'npm test', exit: 0, tree: 'OTHER', base: 'B', commit: 'C', readOnly: true } }), 'stale_evidence'], ['commit gốc khác', full({ test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'X', commit: 'C', readOnly: true } }), 'stale_evidence']]) {
     const w = wworld(ev);
     w.worker.askMerge(w.task);
     assert.ok(!w.task.question.options.some((o) => ['merge', 'pr'].includes(o.id)), `${name}: không có Merge/PR`);
@@ -92,7 +92,7 @@ test('v5.4 bằng chứng: REJECT hoặc bằng chứng lệch tree/commit gốc
   for (const [name, ev] of [['UNKNOWN', full({ verdict: 'UNKNOWN' })], ['mock', full({ mock: true })], ['chỉ exit 0 của review (bằng chứng cũ)', { tested: true, reviewOk: true, mock: false }], ['không có test', full({ tested: false, test: null })]]) {
     assert.equal(T.autoEvidenceOk({ evidence: ev, reviewedTree: 'TREE', baseSha: 'B' }), false, name);
   }
-  assert.equal(T.autoEvidenceOk({ evidence: full(), reviewedTree: 'TREE', baseSha: 'B' }), true);
+  assert.equal(T.autoEvidenceOk({ evidence: full(), reviewedTree: 'TREE', reviewedCommit: 'C', baseSha: 'B' }), true);
   // v5.4.1 (audit P1, đổi hợp đồng): UNKNOWN không còn Merge/PR (trước: còn Merge, chỉ không đề xuất).
   const u = wworld(full({ verdict: 'UNKNOWN' })); u.worker.askMerge(u.task);
   assert.ok(!u.task.question.options.some((o) => ['merge', 'pr'].includes(o.id))); assert.equal(u.task.question.evidenceBlock, 'review_unknown');

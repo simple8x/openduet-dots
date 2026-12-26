@@ -60,13 +60,20 @@ function evidenceIntact(ev) { return Boolean(ev && typeof ev.id === 'string' && 
 // tại (test chạy trên tree khác tree được review, hay commit gốc đã khác). Trả { code, why } hoặc null.
 function evidenceBlock(run) {
   const ev = run.evidence;
-  // Bằng chứng cũ (trước v5.4, không có verdict): không chặn merge do bạn chọn như trước, nhưng KHÔNG BAO GIỜ đủ để tự merge.
-  if (!ev || !('verdict' in ev)) return null;
+  const none = (why) => ({ code: 'no_evidence', why });
+  // v5.4.3 (bằng chứng bắt buộc): không có bằng chứng đủ thì KHÔNG có Merge/PR (kể cả bằng chứng cũ trước v5.4).
+  if (!ev || !('verdict' in ev)) return none('Chưa có bằng chứng test và review cho nội dung này; cần test và review lại.');
   if (!evidenceIntact(ev)) return { code: 'stale_evidence', why: 'Bằng chứng đã bị sửa sau khi tạo (mã băm không khớp); cần test và review lại.' };
   if (ev.verdict === 'REJECT') return { code: 'review_rejected', why: `Reviewer độc lập trả REJECT${ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}.` };
   // v5.4.1 (audit P1): UNKNOWN (reviewer không kết luận, kết luận không ở dòng cuối, review lỗi, tree đổi) không có Merge/PR.
   if (ev.verdict !== 'ACCEPT') return { code: 'review_unknown', why: `Reviewer độc lập chưa kết luận ACCEPT (UNKNOWN${ev.reasons?.length ? `: ${ev.reasons.join('; ')}` : ''}).` };
-  if (ev.tested && (!ev.test?.tree || ev.test.tree !== run.reviewedTree || (ev.test.base || null) !== (run.baseSha || null))) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
+  const t = ev.test;
+  if (ev.mock || !ev.tested || !t) return none('Chưa có kết quả test thật (repo chưa có lệnh test, hoặc chạy mô phỏng).');
+  if (!t.command || t.exit !== 0) return none('Kết quả test không đủ (thiếu lệnh hoặc không thoát 0).');
+  if (t.readOnly !== true) return none('Test không chạy trên nguồn chỉ đọc được cưỡng chế (cần sandbox), nên không chứng minh được nguồn đã test.');
+  if (!t.tree || !t.base || !t.commit) return none('Bằng chứng test thiếu cây, commit gốc hoặc commit đã test (test đã làm đổi nguồn, hay không dựng được snapshot).');
+  if (t.tree !== run.reviewedTree || t.base !== (run.baseSha || null)) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
+  if (!ev.commit || ev.commit !== t.commit || (run.reviewedCommit || null) !== ev.commit) return { code: 'stale_evidence', why: 'Commit đã test, commit đã review và commit đã pin không trùng nhau.' };
   return null;
 }
 // Bằng chứng đủ cho luật TỰ merge: test thật thoát 0 trên đúng tree được review, reviewer ACCEPT, không mô phỏng.

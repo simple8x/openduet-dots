@@ -25,6 +25,9 @@ after(() => { for (const f of extra) { try { fs.rmSync(f, { recursive: true, for
 // Commit một file vào repo (để lệnh test của repo dùng được).
 // Nhật ký các bước của việc (để báo lỗi rõ).
 const logs = async (s, t) => { const out = []; for (let i = 0; i < (t.steps || []).length; i++) { const l = (await s.req('GET', `/api/tasks/${t.id}/log?step=${i}`)).json; out.push(`${l?.title}: ${String(l?.output || '').slice(-400)}`); } return out.join('\n'); };
+// v5.4.3: lệnh test chạy trên snapshot nguồn CHỈ ĐỌC, không ghi được vào repo/worktree; probe in kết quả ra stdout
+// (một dòng có nhãn) và test đọc lại từ log bước kiểm thử.
+const probeOut = async (s, t, tag) => { for (let i = 0; i < (t.steps || []).length; i++) { const l = (await s.req('GET', `/api/tasks/${t.id}/log?step=${i}`)).json; const m = String(l?.output || '').match(new RegExp(`^${tag} (.*)$`, 'm')); if (m) return m[1]; } return null; };
 const commit = (repo, files) => { for (const [n, c] of Object.entries(files)) fs.writeFileSync(path.join(repo, n), c); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'probe'); };
 
 test('v5.3 nghiệm thu 9 (bubblewrap thật): tự kiểm lúc khởi động đạt TỪNG mục ở mạng none; mạng host: tự kiểm đúng chính sách nhưng repo không tin cậy vẫn bị từ chối', NEED, async () => {
@@ -46,7 +49,7 @@ test('v5.3 nghiệm thu 9 (bubblewrap thật): tự kiểm lúc khởi động �
   console.log(`# môi trường sandbox: ${JSON.stringify(info)}`);
 });
 
-// Chạy probe.js (đã commit trong repo) trong sandbox chặt; kết quả ghi vào res.json trong worktree.
+// Chạy probe.js (đã commit trong repo) trong sandbox chặt; kết quả in ra stdout (dòng OD53RES).
 const PROBE_JS = `const fs = require('fs'), net = require('net'); const cfg = JSON.parse(fs.readFileSync('probe.json', 'utf8')); const res = {};
 const tryRead = (p) => { try { fs.readFileSync(p); return 'READ'; } catch (e) { return e.code; } };
 const tryWrite = (p) => { try { fs.writeFileSync(p, 'X'); return 'WROTE'; } catch (e) { return e.code; } };
@@ -65,7 +68,8 @@ const conn = (o) => new Promise((r) => { let x = 0; const s = net.connect(o); co
   res.var = fs.readdirSync('/var').sort();
   res.opt = (() => { try { return fs.readdirSync('/opt').sort(); } catch (e) { return e.code; } })();
   res.etc = fs.readdirSync('/etc').sort();
-  fs.writeFileSync('res.json', JSON.stringify(res));
+  res['write:src'] = tryWrite('probe.json'); // v5.4.3: nguồn chỉ đọc khi test
+  console.log('OD53RES ' + JSON.stringify(res));
 })();`;
 
 test('v5.3 nghiệm thu 4, 5, 6 (bubblewrap thật): không đọc được file host/HOME/app/data, không ghi ra ngoài, không kết nối Unix socket (kiểu docker.sock), socket trừu tượng hay TCP; không quyền', NEED, async () => {
@@ -100,9 +104,10 @@ test('v5.3 nghiệm thu 4, 5, 6 (bubblewrap thật): không đọc được file
     });
     await s.repo({ name: 'p', cwd: repo, trust: 'trusted', testCmd: `${NODE} probe.js; test -f new.txt` });
     const t = await s.wait((await s.say('@p /work Việc thử cách ly')).json.taskId, ['needs_you', 'stopped', 'done']);
-    const wt = worktreeOf(repo);
-    assert.ok(wt && fs.existsSync(path.join(wt, 'res.json')), `lệnh test đã chạy trong sandbox (${t.state})\n${await logs(s, t)}`);
-    const res = JSON.parse(fs.readFileSync(path.join(wt, 'res.json'), 'utf8'));
+    const out = await probeOut(s, t, 'OD53RES');
+    assert.ok(out, `lệnh test đã chạy trong sandbox (${t.state})\n${await logs(s, t)}`);
+    const res = JSON.parse(out);
+    assert.equal(res['write:src'], 'EROFS', 'v5.4.3: nguồn đang test chỉ đọc');
     for (const k of Object.keys(res).filter((x) => x.startsWith('read:'))) assert.equal(res[k], 'ENOENT', `${k}: không thấy file (không mount)`);
     // Ghi vào đường dẫn nằm dưới tmpfs của sandbox (vd /tmp) "thành công" nhưng chỉ trong tmpfs: đo trên host bên dưới.
     assert.equal(res['write:usr'], 'EROFS', '/usr chỉ đọc');
@@ -144,14 +149,13 @@ test('v5.3 nghiệm thu 10 (tách mạng): repo không tin cậy + agent API: ag
     assert.equal(c.status, 201, c.text);
     const api = `api:${c.json.id}`;
     const repo = makeRepo(root);
-    const js = `const s=require('net').connect(${m.port},'127.0.0.1');s.on('connect',()=>{require('fs').writeFileSync('net.txt','OPEN');s.destroy()});s.on('error',(e)=>require('fs').writeFileSync('net.txt',e.code))`;
+    const js = `const s=require('net').connect(${m.port},'127.0.0.1');s.on('connect',()=>{console.log('OD53NET OPEN');s.destroy()});s.on('error',(e)=>console.log('OD53NET '+e.code))`;
     await s.repo({ name: 'u', cwd: repo, trust: 'untrusted', roles: { planner: api, coder: api, reviewer: api }, models: { planner: 'm', coder: 'm', reviewer: 'm' }, apiMaxTurns: 3, testCmd: `${NODE} -e ${JSON.stringify(js)}; test -f new.txt` });
     assert.deepEqual((await s.state()).security.untrustedBlocked, [], 'repo không tin cậy dùng agent API: được phép');
     const t = await s.wait((await s.say('@u /work Việc không tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
     assert.notEqual(t.blocked?.code, 'sandbox_required', JSON.stringify(t.blocked));
     assert.ok(m.calls.length >= 1, 'agent đã gọi được model giả');
-    const wt = worktreeOf(repo);
-    const netRes = fs.existsSync(path.join(wt, 'net.txt')) ? fs.readFileSync(path.join(wt, 'net.txt'), 'utf8') : `(không có net.txt)\n${await logs(s, t)}`;
+    const netRes = (await probeOut(s, t, 'OD53NET')) || `(không có kết quả)\n${await logs(s, t)}`;
     assert.ok(['ENETUNREACH', 'ECONNREFUSED'].includes(netRes), `code của repo không có mạng (kể cả loopback): ${netRes}`);
   } finally { m.srv.close(); }
 });
