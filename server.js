@@ -95,7 +95,7 @@ try { LAUNCH = launcher.prepare({ appDir: __dirname, dataDir: DATA_DIR }); } cat
 const tracker = new ProcTracker({ runDir: LAUNCH.runDir });
 
 // v5.2 (P1): nạp mọi trạng thái quan trọng. Hỏng -> chế độ phục hồi (không chạy với trạng thái rỗng, không ghi đè file).
-const blankState = () => ({ version: 5, tasks: [], chat: [], repos: [], settings: { checkins: [], briefAt: null, defaultRepo: null, schedules: [], lastCheckin: null, lastBrief: null, lastBriefAt: null }, paused: false, stopGen: 0, usage: null, idem: {}, dismissed: {} });
+const blankState = () => ({ version: 5, tasks: [], chat: [], repos: [], settings: { checkins: [], briefAt: null, defaultRepo: null, schedules: [], lastCheckin: null, lastBrief: null, lastBriefAt: null }, paused: false, stopGen: 0, approvalRevision: 0, usage: null, idem: {}, dismissed: {} });
 // v5.3 (P1): kiểm schema từng file. "Cài mới" = chưa có file trạng thái nào. Đã có state/memory/khoá mà thiếu config.json
 // là bản cài hiện có bị mất config: phục hồi, KHÔNG tự sinh PIN/sessionSecret mới rồi ghi đè.
 let loaded;
@@ -237,6 +237,7 @@ const journal = new Journal(path.join(DATA_DIR, 'journal.jsonl'));
 let saveTimer = null;
 const flushState = () => { clearTimeout(saveTimer); saveTimer = null; writeFileAtomic(STATE_FILE, JSON.stringify(state)); };
 const saveState = () => { if (!saveTimer) saveTimer = setTimeout(flushState, 200); };
+const advanceApprovalRevision = () => { state.approvalRevision = (state.approvalRevision || 0) + 1; flushState(); };
 const saveMemory = () => writeFileAtomic(MEMORY_FILE, JSON.stringify(memory, null, 2));
 const idem = new IdemStore(state.idem, flushState);
 // Ranh giới Dừng tất cả: paused + thế hệ (stopGen). Mọi việc nền/hiệu ứng mang thế hệ lúc bắt đầu; khác thế hệ là bỏ.
@@ -268,7 +269,7 @@ const trustOk = (repo) => trustWhy(repo) === null;
 
 let connections = loaded.keys.filter((c) => c && Object.hasOwn(PROVIDERS, c.provider));
 const getConnection = (id) => connections.find((c) => c.id === id);
-function saveConnections(next) { writeFileAtomic(KEYS_FILE, JSON.stringify(next, null, 2)); connections = next; broadcast('connections', connections.map(publicConnection)); }
+function saveConnections(next) { advanceApprovalRevision(); writeFileAtomic(KEYS_FILE, JSON.stringify(next, null, 2)); connections = next; broadcast('connections', connections.map(publicConnection)); }
 
 const sseClients = new Set();
 function broadcast(event, payload) {
@@ -315,12 +316,13 @@ function onTaskChange(task) {
   if (task.state === 'done') postChat('claude', task.answer ? `${task.title}\n\n${task.answer}` : `${task.title}: ${task.result || 'xong.'}`, task.id);
   if (task.state === 'stopped' && task.blocked) postChat('claude', `${task.title}: dừng vì ${task.blocked.reason}`, task.id);
 }
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => state.approvalRevision || 0 });
 const coordinator = new Coordinator({
   getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git,
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
 });
 worker.recover(state.tasks);
+if (state.tasks.some((t) => t.approvalInDoubt)) flushState();
 for (const t of state.tasks) lastState.set(t.id, t.state);
 
 // Gợi ý từ check-in. Không trùng việc đang mở cùng khoá; không gợi lại thứ bạn đã bỏ khi vân tay tín hiệu chưa đổi.
@@ -574,6 +576,7 @@ async function handleWrite(method, pathname, body) {
   if (mm) {
     const [, kind, id, confirm] = mm;
     if (method === 'POST' && !id) {
+      if (kind === 'rules') advanceApprovalRevision();
       const item = kind === 'goals' ? memory.addGoal(body.text, 'user') : kind === 'rules' ? memory.addRule({ class: body.class, mode: body.mode, repoId: body.repoId }, 'user', body.text) : memory.addFact(body.text, 'user');
       saveMemory();
       journal.append({ type: 'memory', action: kind, by: 'user', ...(kind === 'rules' ? { class: item.class, decision: item.mode } : {}) });
@@ -581,7 +584,7 @@ async function handleWrite(method, pathname, body) {
       return ok(item, 201);
     }
     if (method === 'POST' && id && confirm && kind === 'facts') { const f = memory.confirmFact(id); saveMemory(); broadcast('memory', memory.toJSON()); return ok(f); }
-    if (method === 'DELETE' && id && !confirm) { memory.remove(kind, id); saveMemory(); journal.append({ type: 'memory', action: `${kind}_removed`, by: 'user' }); broadcast('memory', memory.toJSON()); return ok(); }
+    if (method === 'DELETE' && id && !confirm) { if (kind === 'rules') advanceApprovalRevision(); memory.remove(kind, id); saveMemory(); journal.append({ type: 'memory', action: `${kind}_removed`, by: 'user' }); broadcast('memory', memory.toJSON()); return ok(); }
     return { status: 405, body: { error: 'Sai phương thức.' } };
   }
   if (pathname === '/api/repos' && method === 'POST') {
@@ -789,9 +792,11 @@ async function shutdown() {
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, shutdown);
 
 async function startServer() {
+  if (LAUNCH.profile === 'strict' && RUN_MODE === 'production' && !sandbox.active) throw new Error('Strict production cần sandbox đang hoạt động.');
   if (LAUNCH.profile === 'strict' && sandbox.active) {
     SANDBOX_CHECK = await launcher.probe({ wrap, appDir: __dirname, dataDir: DATA_DIR, cfg: LAUNCH, allowedEnv: (n) => envAllowed(n, LAUNCH.envAllow) || ['PWD', 'OLDPWD', 'SHLVL', '_'].includes(n) });
     journal.append({ type: 'sandbox_check', decision: SANDBOX_CHECK.verified ? 'verified' : 'failed', code: SANDBOX_CHECK.error ? 'probe_error' : null });
+    if (RUN_MODE === 'production' && !SANDBOX_CHECK.verified) throw new Error(`Strict production: tự kiểm cách ly không đạt: ${SANDBOX_CHECK.error || SANDBOX_CHECK.failed?.join(', ')}`);
   }
   server.listen(PORT, HOST, onListen);
 }

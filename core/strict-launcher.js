@@ -17,7 +17,7 @@
 // Chính sách đọc từ file JSON (tham số đầu), không từ env: engine bỏ OPENDUET_* khỏi env con.
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const BASE_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'TMPDIR'];
 const DENY = /(TOKEN|SECRET|PASS|KEY|CRED|AUTH|COOKIE|SESSION|PRIVATE|CERT)/i;
@@ -120,13 +120,15 @@ function normalizePolicy(policy) {
   const prot = { ...prot0, ro };
   const roots = (policy.roots || []).map((p) => checkRoot(p, prot));
   if (!roots.length) refuse('Chưa có workspace root nào được duyệt (OPENDUET_STRICT_WORKSPACE_ROOTS).');
+  const workspaceDir = policy.workspaceDir ? checkRoot(policy.workspaceDir, prot) : null;
+  if (workspaceDir && !roots.includes(workspaceDir)) refuse('OPENDUET_WORKSPACES_DIR phải là một workspace root được duyệt riêng.');
   const binds = (policy.writableBinds || []).map((b) => {
     if (!b || !String(b.purpose || '').trim()) refuse(`Bind ghi phải kèm mục đích (${b && b.path}).`);
     const r = checkWritable(b.path, prot, 'Bind ghi');
     for (const root of roots) if (inside(r, root) || inside(root, r)) refuse(`Bind ghi chồng lấn workspace root (${r}).`);
     return { path: r, purpose: String(b.purpose).trim() };
   });
-  return { app, data, tmp, home, ro, roots, binds, prot, network: policy.network, uid: policy.uid };
+  return { app, data, tmp, home, ro, roots, binds, prot, workspaceDir, network: policy.network, uid: policy.uid };
 }
 
 // v5.3.2 (B1/B2, review độc lập v5.3.1): loại workspace xác định bằng METADATA GIT, không bằng tên thư mục.
@@ -144,6 +146,18 @@ function readOneLine(file, what) {
   if (t.length > 4096 || t.replace(/\n$/, '').includes('\n')) refuse(`${what}: ${file} không đúng dạng một dòng.`);
   return t.replace(/\n$/, '');
 }
+// Service may link a canonical repo's .openduet-worktrees to its own
+// dedicated child of the explicitly approved external workspace root.
+// Do not grant the entire workspace root, sibling repos, or arbitrary symlinks.
+function externalWorkspaceTarget(canonical, P) {
+  const link = path.join(canonical, '.openduet-worktrees');
+  let st; try { st = fs.lstatSync(link); } catch { return null; }
+  if (!st.isSymbolicLink()) return null;
+  const target = checkWritable(link, P.prot, 'Workspace riêng của repo');
+  if (!P.workspaceDir || path.dirname(target) !== P.workspaceDir || !/^repo_[a-z0-9]+$/i.test(path.basename(target)) ||
+      inside(canonical, target) || inside(target, canonical) || !fs.statSync(target).isDirectory()) refuse('Workspace symlink không phải thư mục riêng được duyệt của repo.');
+  return target;
+}
 function verifyWorktree(top, P) {
   const m = /^gitdir: (\/.+)$/.exec(readOneLine(path.join(top, '.git'), 'Worktree'));
   if (!m) refuse('Worktree: .git không có dòng "gitdir: <đường dẫn tuyệt đối>" hợp lệ.');
@@ -159,7 +173,7 @@ function verifyWorktree(top, P) {
   if (!P.roots.some((root) => inside(root, canonical))) refuse(`Thư mục git chung ${common} nằm ngoài mọi workspace root được duyệt.`);
   checkWritable(canonical, P.prot, 'Repo gốc');
   if (real(readOneLine(path.join(gitdir, 'gitdir'), 'Worktree')) !== path.join(top, '.git')) refuse('Worktree chưa đăng ký với repo gốc (liên kết ngược gitdir không khớp).');
-  const wtDir = real(path.join(canonical, '.openduet-worktrees'));
+  const wtDir = externalWorkspaceTarget(canonical, P) || real(path.join(canonical, '.openduet-worktrees'));
   if (!wtDir || path.dirname(top) !== wtDir) refuse('Worktree không nằm trong thư mục worktree của engine (<repo>/.openduet-worktrees).');
   return { common, canonical, gitdir };
 }
@@ -214,7 +228,31 @@ function auditMounts(args, P) {
   return mounts;
 }
 
-// Trả { args, env, cwd, mounts } hoặc ném lỗi kèm mã thoát. Hàm thuần để test được.
+// Engine Git has write privileges to shared .git; external config callbacks
+// must not inherit them. Accept only known inert repo-local config keys,
+// without global/system config, includes, worktree-specific config or drivers.
+// Local identity is configured during the documented service clone step.
+const SAFE_LOCAL_GIT = /^(?:core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|safecrlf|hooksPath|fsmonitor)|user\.(?:name|email)|remote\..+\.(?:url|fetch|pushurl|push|tagopt|mirror)|branch\..+\.(?:remote|merge|rebase)|extensions\.objectformat)$/i;
+function checkEngineGitConfig(L) {
+  if (!L || L.kind === 'plain') return;
+  const config = path.join(L.kind === 'worktree' ? L.common : path.join(L.top, '.git'), 'config');
+  let st;
+  try { st = fs.lstatSync(config); } catch { refuse('Engine git: thiếu config repo.'); }
+  if (!st.isFile() || st.nlink !== 1 || st.size > 65536) refuse('Engine git: config không phải file thường độc lập hoặc quá lớn.');
+  let raw;
+  try {
+    raw = execFileSync('git', ['config', '--no-includes', '--file', config, '--null', '--list'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 262144,
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+    });
+  } catch { refuse('Engine git: không đọc được config repo.'); }
+  for (const item of raw.split('\0').filter(Boolean)) {
+    const key = item.split('\n', 1)[0];
+    if (!SAFE_LOCAL_GIT.test(key)) refuse(`Engine git: cấu hình repo chưa được phép (${key}). Dùng bản clone riêng với cấu hình chuẩn.`);
+  }
+}
+
+// Trả { args, env, cwd, mounts } hoặc ném lỗi kèm mã thoát.
 // ctx.trustedCaller: tiến trình gọi shim là chính tiến trình server (kiểm bằng ppid ở phần chạy, xem dưới).
 function buildStrict(argv, policy, env, ctx = {}) {
   const p = parseEngineArgs(argv);
@@ -228,11 +266,18 @@ function buildStrict(argv, policy, env, ctx = {}) {
   //  - worktree đã xác minh: chỉ ghi được file trong worktree; file .git của worktree và thư mục git chung CHỈ ĐỌC.
   //  - repo gốc và thư mục khác: CHỈ ĐỌC.
   const engineGit = Boolean(ctx.trustedCaller) && p.cmd[0] === 'git';
+  if (engineGit) checkEngineGitConfig(L);
   const rw = []; const ro = []; const roFiles = [];
   if (L && L.kind === 'worktree') {
     rw.push(L.top);
     if (engineGit) rw.push(L.common); else { ro.push(L.common); roFiles.push(path.join(L.top, '.git')); }
-  } else if (L && L.kind === 'canonical' && engineGit) rw.push(L.top);
+  } else if (L && L.kind === 'canonical' && engineGit) {
+    rw.push(L.top);
+    if (p.cmd[1] === 'worktree' && ['add', 'remove', 'prune'].includes(p.cmd[2])) {
+      const target = externalWorkspaceTarget(L.top, P);
+      if (target) rw.push(target);
+    }
+  }
   else if (L) ro.push(L.top);
   const args = ['--die-with-parent', '--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session'];
   if (P.uid === 0) args.push('--uid', '65534', '--gid', '65534'); // server chạy root: trong sandbox là nobody
@@ -246,7 +291,8 @@ function buildStrict(argv, policy, env, ctx = {}) {
   }
   for (const e of ETC_RO) args.push('--ro-bind-try', e, e);
   for (const r of P.ro) args.push('--ro-bind', r, r);
-  args.push('--bind', P.tmp, P.tmp);
+  // Engine scratches contain indexes across commands. Agents/tests receive a private /tmp, not the shared host scratch.
+  if (engineGit) args.push('--bind', P.tmp, P.tmp);
   for (const b of P.binds) args.push('--bind', b.path, b.path);
   for (const d of rw) args.push('--bind', d, d);
   for (const d of ro) args.push('--ro-bind', d, d);
@@ -256,8 +302,14 @@ function buildStrict(argv, policy, env, ctx = {}) {
   args.push('--remount-ro', '/', '--chdir', L ? L.cwd : '/', '--', ...p.cmd);
   const mounts = auditMounts(args, P);
   const out = {};
-  for (const [k, v] of Object.entries(env)) if (envAllowed(k, policy.envAllow || [])) out[k] = v;
-  out.TMPDIR = P.tmp;
+  for (const [k, v] of Object.entries(env)) {
+    if (!envAllowed(k, policy.envAllow || [])) continue;
+    if (k.startsWith('GIT_') && !['GIT_TERMINAL_PROMPT', 'GIT_OPTIONAL_LOCKS'].includes(k) && !(engineGit && k === 'GIT_INDEX_FILE')) continue;
+    out[k] = v;
+  }
+  out.TMPDIR = engineGit ? P.tmp : '/tmp';
+  out.GIT_CONFIG_NOSYSTEM = '1';
+  out.GIT_CONFIG_GLOBAL = '/dev/null';
   // Tắt hook và fsmonitor của repo cho mọi lệnh trong sandbox (cấu hình mức dòng lệnh, ưu tiên cao nhất).
   Object.assign(out, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false' });
   return { args, env: out, cwd: L ? L.cwd : '/', mounts, kind: L ? L.kind : 'probe', engineGit, rw, ro: [...ro, ...roFiles] };

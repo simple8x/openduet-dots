@@ -48,6 +48,13 @@ test('v5.3.1 E1: unchangedVerified: không đổi -> true; đổi cùng độ d�
   git(repo, 'worktree', 'add', '-q', '-b', 'od/v1', wt, base);
   const run = { worktreePath: wt, baseSha: base };
   assert.equal(unchangedVerified(run), true);
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\nignored.txt\n');
+  fs.writeFileSync(path.join(wt, 'ignored.txt'), 'retain me');
+  assert.equal(unchangedVerified(run), null, 'ignored data must be retained');
+  fs.unlinkSync(path.join(wt, 'ignored.txt'));
+  fs.mkdirSync(path.join(wt, 'empty-dir'));
+  assert.equal(unchangedVerified(run), null, 'empty directory is not represented by Git');
+  fs.rmdirSync(path.join(wt, 'empty-dir'));
   fs.writeFileSync(path.join(wt, 'a.txt'), 'b\n');
   assert.equal(unchangedVerified(run), false);
   assert.equal(unchangedVerified({ worktreePath: path.join(repo, 'khong-co'), baseSha: base }), null);

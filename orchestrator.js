@@ -267,7 +267,23 @@ function unchangedVerified(run, { live = false } = {}) {
     const tree = worktreeTree(run);
     const base = runGit(run.worktreePath, ['rev-parse', `${run.baseSha || 'HEAD'}^{tree}`]);
     if (!tree || !base) return null;
-    return tree === base;
+    if (tree !== base) return false;
+    // A Git tree omits ignored files and empty directories. Compare actual
+    // filesystem entries to the baseline paths; an extra entry is unknown
+    // user data and must never be automatically deleted as "unchanged".
+    const tracked = new Set(runGit(run.worktreePath, ['ls-tree', '-r', '--name-only', '-z', run.baseSha || 'HEAD']).split('\0').filter(Boolean));
+    const dirs = new Set();
+    for (const f of tracked) for (let d = path.dirname(f); d !== '.'; d = path.dirname(d)) dirs.add(d);
+    const check = (dir = '') => {
+      for (const e of fs.readdirSync(path.join(run.worktreePath, dir), { withFileTypes: true })) {
+        const rel = dir ? dir + '/' + e.name : e.name;
+        if (rel === '.git') continue;
+        if (e.isDirectory()) { if (!dirs.has(rel) || !check(rel)) return false; }
+        else if (!tracked.has(rel) || (!e.isFile() && !e.isSymbolicLink())) return false;
+      }
+      return true;
+    };
+    return check() ? true : null;
   } catch { return null; }
 }
 
@@ -699,6 +715,17 @@ class Orchestrator {
     const cwd = step.web ? scratchDir() : run.workCwd;
 
     const canWrite = step.role === 'coder' || step.role === 'fixer';
+    if (canWrite && process.env.OPENDUET_SANDBOX_PROFILE === 'strict') {
+      // API FileTools performs host fs operations, so require the same actual
+      // registered worktree boundary before any writing agent is launched.
+      if (!run.worktreePath || !run.useWorktree) throw new Error('Hồ sơ strict cần worktree riêng cho bước ghi.');
+      const wt = fs.realpathSync(run.worktreePath);
+      const actual = fs.realpathSync(cwd);
+      const root = fs.realpathSync(runGit(run.repoCwd, ['rev-parse', '--show-toplevel']));
+      if (path.dirname(wt) !== fs.realpathSync(path.join(root, WT_DIR)) || !fs.lstatSync(path.join(wt, '.git')).isFile() ||
+          (actual !== wt && !actual.startsWith(wt + path.sep)) ||
+          runGit(actual, ['rev-parse', '--show-toplevel']) !== wt) throw new Error('Bước ghi không nằm trong worktree git riêng đã đăng ký.');
+    }
     let result;
     if (step.agentId === 'mock') {
       result = await runMockStep(step, run, onChunk, registerStop);
@@ -996,6 +1023,7 @@ class Orchestrator {
     let lockKey = null;
     try {
       const isolate = run.useWorktree && isGitRepo(run.repoCwd);
+      if (!isolate && process.env.OPENDUET_SANDBOX_PROFILE === 'strict') throw new Error('Hồ sơ strict không cho pipeline sửa trực tiếp repo gốc (cần worktree git riêng).');
       if (!isolate) {
         const key = fs.realpathSync(run.repoCwd);
         if (this.inPlace.has(key)) {

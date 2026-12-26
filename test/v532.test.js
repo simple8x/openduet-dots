@@ -43,6 +43,8 @@ test('v5.3.2 B1: quyền ghi .git chỉ cho git do chính server gọi; agent/l�
   const w = world();
   const agent = w.build(w.wt, ['sh', '-c', 'x']);
   assert.equal(bindOf(agent.args, w.wt), '--bind');
+  assert.equal(bindOf(agent.args, w.policy.tmpDir), null, 'agent cannot write engine scratch');
+  assert.equal(agent.env.TMPDIR, '/tmp');
   assert.equal(bindOf(agent.args, w.common), '--ro-bind', '.git chung chỉ đọc');
   assert.equal(bindOf(agent.args, path.join(w.wt, '.git')), '--ro-bind', 'file .git của worktree chỉ đọc');
   // "git" nhưng không phải do server gọi (ppid khác): như agent.
@@ -58,8 +60,43 @@ test('v5.3.2 B1: quyền ghi .git chỉ cho git do chính server gọi; agent/l�
   }
   const eng = w.build(w.wt, ['git', 'add', '-A'], { trustedCaller: true });
   assert.equal(bindOf(eng.args, w.common), '--bind'); assert.equal(eng.engineGit, true);
+  assert.equal(bindOf(eng.args, w.policy.tmpDir), '--bind');
+  assert.equal(eng.env.TMPDIR, w.policy.tmpDir);
   assert.equal(bindOf(w.build(w.repo, ['git', 'merge'], { trustedCaller: true }).args, w.repo), '--bind');
   for (const x of [agent, eng]) assert.deepEqual([x.env.GIT_CONFIG_VALUE_0, x.env.GIT_CONFIG_VALUE_1], ['/dev/null', 'false']);
+});
+
+test('audit B1: Git driver config cannot inherit privileged engine writes', () => {
+  const w = world();
+  for (const key of ['filter.audit.clean', 'merge.audit.driver', 'diff.audit.command', 'include.path', 'extensions.worktreeConfig']) {
+    G(w.repo, 'config', key, key === 'extensions.worktreeConfig' ? 'true' : 'placeholder');
+    refused(() => w.build(w.wt, ['git', 'add', '-A'], { trustedCaller: true }), /cấu hình repo chưa được phép/);
+    G(w.repo, 'config', '--unset', key);
+  }
+  assert.equal(w.build(w.wt, ['git', 'add', '-A'], { trustedCaller: true }).engineGit, true);
+});
+test('audit B3: external worktree symlink binds only the approved per-repo directory to engine Git worktree operations', () => {
+  const w = world();
+  G(w.repo, 'worktree', 'remove', '--force', w.wt);
+  fs.rmSync(path.join(w.repo, '.openduet-worktrees'), { recursive: true, force: true });
+  const ext = path.join(w.root, 'external');
+  const target = path.join(ext, 'repo_test1');
+  const other = path.join(ext, 'repo_other');
+  fs.mkdirSync(target, { recursive: true }); fs.mkdirSync(other);
+  fs.symlinkSync(target, path.join(w.repo, '.openduet-worktrees'));
+  w.policy.roots.push(ext); w.policy.workspaceDir = ext;
+  const created = w.build(w.repo, ['git', 'worktree', 'add', '-b', 'od/test', path.join(target, 'run_test')], { trustedCaller: true });
+  assert.equal(bindOf(created.args, target), '--bind');
+  assert.equal(bindOf(created.args, other), null); assert.equal(bindOf(created.args, ext), null);
+  assert.equal(bindOf(w.build(w.repo, ['git', 'status'], { trustedCaller: true }).args, target), null);
+  G(w.repo, 'worktree', 'add', '-q', '--detach', path.join(target, 'run_test'));
+  const ag = w.build(path.join(target, 'run_test'), ['sh']);
+  assert.equal(ag.kind, 'worktree'); assert.equal(bindOf(ag.args, target), null);
+  assert.equal(bindOf(ag.args, path.join(target, 'run_test')), '--bind');
+  G(w.repo, 'worktree', 'remove', '--force', path.join(target, 'run_test'));
+  fs.unlinkSync(path.join(w.repo, '.openduet-worktrees'));
+  fs.symlinkSync(ext, path.join(w.repo, '.openduet-worktrees'));
+  refused(() => w.build(w.repo, ['git', 'worktree', 'add'], { trustedCaller: true }), /Workspace symlink/);
 });
 
 test('v5.3.2 B2: worktree xác minh bằng metadata git; giả mạo (tên run_*, .git trỏ về .git chung, chưa đăng ký, sai chỗ, symlink, đường dẫn tương đối, nhiều dòng, repo lồng) đều bị từ chối', () => {
@@ -213,6 +250,104 @@ test('v5.3.2 dùng một lần: thao tác đã bắt đầu rồi lỗi -> khôn
   assert.deepEqual(res.map((x) => x.status).sort(), [200, 409]);
 });
 
+test('audit B4: consumed approval persists synchronously before effect and cannot be replayed after recovery', async () => {
+  const w = wworld();
+  let persisted;
+  w.worker.persistApproval = () => { persisted = JSON.parse(JSON.stringify(w.task)); };
+  w.worker.engine.mergeRun = () => { throw new Error('no merge expected'); };
+  const qid = w.task.question.id;
+  let external = 0;
+  w.worker.orchestrator.openPr = async () => {
+    assert.equal(persisted.question.id, qid);
+    assert.equal(persisted.question.consumed, true);
+    assert.equal(persisted.question.consumedChoice, 'pr');
+    external++;
+    // Simulate snapshot at process death after external effect.
+    const recovered = JSON.parse(JSON.stringify(persisted));
+    w.worker.recover([recovered]);
+    assert.equal(recovered.state, 'stopped');
+    assert.equal(recovered.blocked.code, 'approval_in_doubt');
+    assert.equal((await w.worker.answer(recovered, { questionId: qid, choice: 'pr' })).status, 409);
+    assert.throws(() => w.worker.resume(recovered), (e) => e.code === 'approval_in_doubt');
+    w.worker.recover([recovered]);
+    assert.equal(recovered.question, null, 'second restart still blocks');
+  };
+  assert.equal((await ans(w, 'pr')).status, 200);
+  assert.equal(external, 1);
+  const broken = wworld();
+  broken.worker.persistApproval = () => { throw new Error('disk full'); };
+  await assert.rejects(ans(broken), /disk full/);
+  assert.equal(broken.calls.merge, 0, 'persistence failure must not start action');
+});
+
+test('audit B4: rule revision invalidates an old approval even when rule contents return to original', async () => {
+  const w = wworld(); let rev = 0;
+  w.worker.policyRevision = () => rev;
+  w.worker.askMerge(w.task);
+  const id = w.task.question.id;
+  rev += 2;
+  const r = await ans(w, 'merge', id);
+  assert.equal(r.body.code, 'approval_invalidated');
+  assert.deepEqual(r.body.changed, ['policy']);
+  assert.equal(w.calls.merge, 0);
+});
+
+test('audit strict: legacy unisolated approve/retry/resume never start a writer', async () => {
+  const w = wworld(); let ran = 0;
+  Object.assign(w.task.run, { worktreePath: null, useWorktree: false });
+  w.worker.inPlaceAllowed = () => false;
+  w.worker.orchestrator.executePlan = () => { ran++; };
+  w.worker.orchestrator.resume = () => { ran++; };
+  w.worker.setQuestion(w.task, T.planQuestion(w.task.run, null, false));
+  assert.equal((await ans(w, 'approve')).body.code, 'per_run_workspace_required');
+  assert.equal(w.task.question.consumed, false);
+  const qid = w.task.question.id;
+  assert.equal((await w.worker.answer(w.task, { questionId: qid, choice: 'revise' })).body.code, 'note_required');
+  assert.equal(w.task.question.id, qid);
+  assert.equal(w.task.question.consumed, false);
+  w.worker.setQuestion(w.task, T.failedQuestion(w.task.run));
+  assert.equal((await ans(w, 'retry')).body.code, 'per_run_workspace_required');
+  w.task.state = 'stopped';
+  assert.throws(() => w.worker.resume(w.task), (e) => e.code === 'per_run_workspace_required');
+  assert.equal(ran, 0);
+});
+
+test('audit B4 e2e: kill server after local fake PR side effect, restart and new idempotency key cannot replay approval', { ...OPT, skip: IS_ROOT && 'run as nonroot' }, async () => {
+  const s = await boot({ env: { OPENDUET_SANDBOX: 'off' } });
+  const repo = makeRepo(), remote = tmp();
+  G(remote, 'init', '-q', '--bare');
+  G(repo, 'remote', 'add', 'origin', remote);
+  const marker = path.join(tmp(), 'pr-pid');
+  fs.writeFileSync(path.join(s.bin, 'gh'), `#!/bin/sh
+case "$*" in
+  *"pr create"*) echo $$ >> "${marker}"; exec sleep 30;;
+  *) echo '[]';;
+esac
+`, { mode: 0o755 });
+  await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
+  const t = await s.wait((await s.say('Tạo thay đổi kiểm tra crash')).json.taskId, ['needs_you']);
+  assert.equal(t.question.kind, 'merge');
+  const request = s.req('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice: 'pr' }, { 'idempotency-key': 'crash-pr-first' }).catch(() => null);
+  let pid;
+  try {
+    await until(() => fs.existsSync(marker), 'fake PR side effect');
+    pid = Number(fs.readFileSync(marker, 'utf8').trim());
+    assert.ok(G(remote, 'branch', '--list', 'od/*'), 'push really happened into local bare repo');
+    s.hardKill();
+    await request;
+    await s.kill();
+    const restarted = await boot({ dir: s.dir, env: { OPENDUET_SANDBOX: 'off' } });
+    const saved = await restarted.task(t.id);
+    assert.equal(saved.blocked.code, 'approval_in_doubt');
+    const again = await restarted.req('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice: 'pr' }, { 'idempotency-key': 'crash-pr-fresh-key' });
+    assert.equal(again.status, 409);
+    assert.equal((await restarted.req('POST', `/api/tasks/${t.id}/resume`, {})).json.code, 'approval_in_doubt');
+    assert.equal(fs.readFileSync(marker, 'utf8').trim().split('\n').length, 1);
+  } finally {
+    if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  }
+});
+
 // ---------- E2: mọi đường chạy lệnh của engine fail-closed khi root chưa đặt UID ----------
 test('v5.3.2 E2: root chưa đặt UID: git của engine (snapshot, diff, merge, dọn worktree), git của server, git của agent API, connector đều KHÔNG chạy (git giả ghi dấu nếu bị gọi)', { skip: (!IS_ROOT && 'chỉ chạy bằng root') || false }, () => {
   const d = tmp(); const bin = path.join(d, 'bin'); fs.mkdirSync(bin); const mark = path.join(d, 'RAN');
@@ -244,14 +379,18 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
     G(canon, 'init', '-q'); fs.writeFileSync(path.join(canon, 'a.txt'), 'a\n'); G(canon, 'add', '-A'); G(canon, 'commit', '-qm', 'i');
     execFileSync('chmod', ['-R', 'a+rX', path.join(base, 'canon')]);
     const before = snapshot(canon);
-    const state = path.join(base, 'state'); const repos = path.join(state, 'repos'); const home = path.join(base, 'home'); const bin = path.join(base, 'bin');
-    for (const d0 of [repos, home, bin]) fs.mkdirSync(d0, { recursive: true });
+    const state = path.join(base, 'runtime'); const repos = path.join(state, 'repos'); const workspaces = path.join(state, 'workspaces'); const home = path.join(base, 'home'); const bin = path.join(base, 'bin');
+    for (const d0 of [repos, workspaces, home, bin]) fs.mkdirSync(d0, { recursive: true });
     const app = path.join(base, 'app');
     fs.cpSync(ROOT_DIR, app, { recursive: true, filter: (p) => !/[\\/](data|\.git|node_modules)$/.test(p) });
     fs.mkdirSync(path.join(app, 'data'));
     fs.writeFileSync(path.join(bin, 'claude'), FAKE, { mode: 0o755 }); fs.writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
     execFileSync('chmod', ['-R', 'a+rX', app, bin]);
-    execFileSync('chown', ['-R', `${U}:${U}`, state, home, path.join(app, 'data')]);
+    execFileSync('chown', ['-R', `${U}:${U}`, state, path.join(app, 'data')]);
+    for (const [dir, label] of [[base, 'host'], [app, 'app'], [home, 'home']]) {
+      fs.chmodSync(dir, 0o755);
+      fs.writeFileSync(path.join(dir, `.openduet-strict-probe-${label}`), 'openduet-strict-probe-v1\n', { mode: 0o444 });
+    }
     // Bản clone của dịch vụ (đúng như deploy/clone-approved-repo.sh).
     const cfg = path.join(base, 'safe.cfg'); fs.writeFileSync(cfg, `[safe]\n\tdirectory = ${canon}/.git\n`, { mode: 0o644 });
     execFileSync('setpriv', ['--reuid', U, '--regid', U, '--clear-groups', 'env', `HOME=${home}`, `GIT_CONFIG_GLOBAL=${cfg}`, 'git', 'clone', '-q', '--no-hardlinks', canon, path.join(repos, 'demo')]);
@@ -265,7 +404,7 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
     const emu = path.join(base, 'emu.sh');
     fs.writeFileSync(emu, `#!/bin/sh
 set -e
-for d in ${JSON.stringify(state)} ${JSON.stringify(path.join(app, 'data'))} ${JSON.stringify(home)}; do mount --bind "$d" "$d"; done
+for d in ${JSON.stringify(state)} ${JSON.stringify(path.join(app, 'data'))}; do mount --bind "$d" "$d"; done
 NODEDIR=${JSON.stringify(nodeDir)}; KEEP=${JSON.stringify(keep)}
 if [ -n "$NODEDIR" ]; then mkdir -p "$KEEP"; mount --bind "$NODEDIR" "$KEEP"; fi
 mount -t tmpfs -o mode=1777 tmpfs /tmp
@@ -274,7 +413,7 @@ mount -t tmpfs -o mode=0700 tmpfs /root
 if [ -n "$NODEDIR" ]; then mkdir -p "$NODEDIR"; mount --bind "$KEEP" "$NODEDIR"; fi
 findmnt -rno TARGET | sort -u | while read -r m; do
   case "$m" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/tmp) continue;; esac
-  case "$m" in ${JSON.stringify(state)}|${JSON.stringify(path.join(app, 'data'))}|${JSON.stringify(home)}) continue;; esac
+  case "$m" in ${JSON.stringify(state)}|${JSON.stringify(path.join(app, 'data'))}) continue;; esac
   mount -o remount,bind,ro "$m" 2>/dev/null || true
 done
 exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
@@ -284,9 +423,11 @@ exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-
     const probe = spawnSync(outer[0], [...outer.slice(1), '/bin/sh', '-c', `grep -E '^(NoNewPrivs|CapBnd|CapEff)' /proc/self/status; id -u; (echo x >> ${canon}/a.txt) 2>/dev/null && echo CANON-WRITE; (touch /usr/od532) 2>/dev/null && echo USR-WRITE; (touch ${repos}/demo/ok) && echo CLONE-WRITE; rm -f ${repos}/demo/ok`], { encoding: 'utf8' });
     assert.match(probe.stdout, /NoNewPrivs:\s*1/, `môi trường giả lập không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
     assert.ok(!/CANON-WRITE|USR-WRITE/.test(probe.stdout), probe.stdout); assert.match(probe.stdout, /CLONE-WRITE/);
-    s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: repos, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required' } });
-    const sec = await s.req('GET', '/api/security');
-    assert.ok(sec.json.sandbox?.verified ?? sec.json.verified ?? true, JSON.stringify(sec.json).slice(0, 600));
+    s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: `${repos},${workspaces}`, OPENDUET_WORKSPACES_DIR: workspaces, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required', OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '5', OPENDUET_LOGIN_LOCK_SEC: '10', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '10', OPENDUET_RETENTION_DAYS: 'unbounded' } });
+    const sec = await s.req('GET', '/api/state');
+    assert.equal(sec.status, 200, sec.text);
+    assert.equal(sec.json.security?.sandbox?.verified, true, JSON.stringify(sec.json.security?.sandbox?.check) + s.log.slice(-1200));
+    assert.equal(sec.json.security?.sandbox?.untrustedAllowed, true);
     await s.repo({ cwd: path.join(repos, 'demo') });
     const t = await s.wait((await s.say('Việc B3 dịch vụ')).json.taskId, ['needs_you', 'failed', 'done']);
     assert.equal(t.question?.kind, 'merge', s.log.slice(-1200) + JSON.stringify(t.updates?.slice(-3)));

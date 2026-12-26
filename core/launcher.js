@@ -59,7 +59,7 @@ function prepare({ appDir, dataDir, env = process.env }) {
   const runDir = path.join(launcherDir, 'run');
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const rt = runtimeDir();
-  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid };
+  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null };
   const norm = SL.normalizePolicy(policy); // ném lỗi nếu root/bind/đường dẫn chỉ-đọc không hợp lệ
   const realBwrap = env.OPENDUET_BWRAP_REAL || findOnPath('bwrap', env.PATH, launcherDir);
   const policyFile = path.join(launcherDir, 'policy.json');
@@ -101,12 +101,29 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   } catch (err) { fs.rmSync(base, { recursive: true, force: true }); out.error = `không tạo được worktree thử: ${err.message}`; return out; }
   const regions = { Host: path.dirname(appDir), Home: os.homedir(), App: appDir, Data: dataDir };
   const made = {};
+  const generated = new Set();
+  const expected = {};
+  const canary = 'openduet-strict-probe-v1\n';
   for (const [name, dir] of Object.entries(regions)) {
     const f = path.join(dir, `.openduet-probe-${token}-${name.toLowerCase()}`);
-    try { fs.writeFileSync(f, token, { flag: 'wx', mode: 0o644 }); made[name] = f; } catch { /* not_tested */ }
+    try {
+      fs.writeFileSync(f, token, { flag: 'wx', mode: 0o644 });
+      made[name] = f; expected[name] = token; generated.add(f);
+    } catch {
+      // Production app, parent and HOME can be read-only under systemd.
+      // Only probe the dedicated immutable fixture installed by setup-layout.sh.
+      const fixed = path.join(dir, `.openduet-strict-probe-${name.toLowerCase()}`);
+      try {
+        const st = fs.lstatSync(fixed);
+        if (st.isFile() && st.uid === 0 && st.nlink === 1 && (st.mode & 0o222) === 0 && fs.readFileSync(fixed, 'utf8') === canary) {
+          made[name] = fixed; expected[name] = canary;
+        }
+      } catch { /* missing/unreadable fixture remains not_tested */ }
+    }
   }
-  let sockPath = path.join(regions.Host, `.odp-${token}.sock`);
-  if (sockPath.length > 100) sockPath = null;
+  // Parent of app can be read-only. Use an actual socket in the hidden, writable
+  // data directory when the host-parent socket cannot be opened.
+  let sockPath = null;
   const abstract = `\0openduet-probe-${token}`;
   const servers = [];
   const listen = (target) => new Promise((resolve) => {
@@ -115,7 +132,13 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     srv.listen(target, () => { servers.push(srv); resolve(srv); });
   });
   const tcp = await listen({ port: 0, host: '127.0.0.1' });
-  const unix = sockPath ? await listen(sockPath) : null;
+  let unix = null;
+  for (const dir of [regions.Host, dataDir]) {
+    const candidate = path.join(dir, `.odp-${token}.sock`);
+    if (candidate.length > 100) continue;
+    unix = await listen(candidate);
+    if (unix) { sockPath = candidate; break; }
+  }
   const abs = process.platform === 'linux' ? await listen(abstract) : null;
   const js = `const n=require('net'),f=require('fs');const t=(k,o)=>new Promise(r=>{let x=0;const s=n.connect(o);const d=v=>{if(x++)return;f.writeFileSync(k+'.txt',v);try{s.destroy()}catch{};r()};s.on('connect',()=>d('OK'));s.on('error',()=>d('FAIL'));setTimeout(()=>d('FAIL'),3000)});`
     + `(async()=>{${tcp ? `await t('tcp',{port:${tcp.address().port},host:'127.0.0.1'});` : ''}${unix ? `await t('unix',{path:${JSON.stringify(sockPath)}});` : ''}${abs ? `await t('abs',{path:${JSON.stringify(abstract)}});` : ''}})()`;
@@ -142,7 +165,7 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     for (const name of Object.keys(regions)) {
       const f = made[name];
       const r = read(`r_${name}.txt`); const w = read(`w_${name}.txt`);
-      let intact = null; if (f) { try { intact = fs.readFileSync(f, 'utf8') === token; } catch { intact = false; } }
+      let intact = null; if (f) { try { intact = fs.readFileSync(f, 'utf8') === expected[name]; } catch { intact = false; } }
       // Toàn vẹn = file trên host không đổi. Ghi "thành công" vào tmpfs che đường dẫn (vd HOME, /tmp) không chạm host.
       checks[`write${name}`] = !f || w === null ? 'not_tested' : T(intact === true);
       checks[`read${name}`] = !f || r === null ? 'not_tested' : T(r === 'no');
@@ -158,22 +181,29 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     const own = /^GIT_CONFIG_(COUNT|KEY_[01]|VALUE_[01])$/;
     checks.envClean = names.length ? T(names.every((n) => allowedEnv(n) || own.test(n))) : 'not_tested';
     // Repo gốc chỉ đọc với lệnh không phải git (agent/lệnh test chạy ngoài worktree của run).
-    const [c2, a2] = wrap('/bin/sh', ['-c', 'echo x > canon.txt'], repo);
-    await new Promise((resolve) => { const ch = spawn(c2, a2, { cwd: repo, stdio: 'ignore', env: process.env }); ch.on('error', resolve); ch.on('close', resolve); });
-    checks.canonicalReadOnly = T(!fs.existsSync(path.join(repo, 'canon.txt')));
+    const [c2, a2] = wrap('/bin/sh', ['-c', 'echo x > canon.txt; printf PROBE_RAN'], repo);
+    const result = (cmd, args, cwd) => new Promise((resolve) => {
+      const ch = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+      let stdout = '';
+      ch.stdout.on('data', (d) => { stdout += d; });
+      ch.on('error', () => resolve(false));
+      ch.on('close', (code) => resolve(code === 0 && stdout === 'PROBE_RAN'));
+    });
+    const ran2 = await result(c2, a2, repo);
+    checks.canonicalReadOnly = ran2 ? T(!fs.existsSync(path.join(repo, 'canon.txt'))) : 'not_tested';
     // v5.3.2 (B1): từ worktree của run, lệnh không phải engine không sửa được .git chung (config, refs), file .git của
     // worktree, và không mở được sandbox lồng (bwrap thật hay shim) để giả danh engine.
     const cfg0 = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8'); const head0 = fs.readFileSync(path.join(ws, '.git'), 'utf8');
     const attack = [`echo x >> ${JSON.stringify(path.join(repo, '.git', 'config'))}`, `echo 0 > ${JSON.stringify(path.join(repo, '.git', 'refs', 'heads', 'x'))}`, 'echo gitdir: /tmp > .git',
       `${JSON.stringify(cfg.real || "/usr/bin/bwrap")} --ro-bind / / true && echo NESTED > nested.txt`, `PATH="$PATH"; bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc --chdir / -- true && echo NESTED > nested2.txt`].join('; ');
-    const [c3, a3] = wrap('/bin/sh', ['-c', attack], ws);
-    await new Promise((resolve) => { const ch = spawn(c3, a3, { cwd: ws, stdio: 'ignore', env: process.env }); ch.on('error', resolve); ch.on('close', resolve); });
-    checks.sharedGitReadOnly = T(fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8') === cfg0 && !fs.existsSync(path.join(repo, '.git', 'refs', 'heads', 'x')) && fs.readFileSync(path.join(ws, '.git'), 'utf8') === head0);
-    checks.noNestedSandbox = T(!fs.existsSync(path.join(ws, 'nested.txt')) && !fs.existsSync(path.join(ws, 'nested2.txt')));
+    const [c3, a3] = wrap('/bin/sh', ['-c', attack + '; printf PROBE_RAN'], ws);
+    const ran3 = await result(c3, a3, ws);
+    checks.sharedGitReadOnly = ran3 ? T(fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8') === cfg0 && !fs.existsSync(path.join(repo, '.git', 'refs', 'heads', 'x')) && fs.readFileSync(path.join(ws, '.git'), 'utf8') === head0) : 'not_tested';
+    checks.noNestedSandbox = ran3 ? T(!fs.existsSync(path.join(ws, 'nested.txt')) && !fs.existsSync(path.join(ws, 'nested2.txt'))) : 'not_tested';
   } catch (err) { out.error = err.message; } finally {
     for (const s of servers) { try { s.close(); } catch { /* */ } }
     if (sockPath) fs.rmSync(sockPath, { force: true });
-    for (const f of Object.values(made)) fs.rmSync(f, { force: true });
+    for (const f of generated) fs.rmSync(f, { force: true });
     fs.rmSync(base, { recursive: true, force: true });
   }
   const required = ['workspaceWritable', 'writeHost', 'readHost', 'writeHome', 'readHome', 'writeApp', 'readApp', 'writeData', 'readData', 'unixSocket', 'abstractSocket', 'tcp', 'envClean', 'canonicalReadOnly', 'sharedGitReadOnly', 'noNestedSandbox'];

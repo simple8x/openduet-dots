@@ -18,8 +18,8 @@ const refuse = (code, error) => ({ status: 409, body: { error, code } });
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
-  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null }) {
-    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec });
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0 }) {
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision });
   }
 
   // v5.3.1 (quyết định duyệt): một lần duyệt chỉ có hiệu lực cho đúng bối cảnh lúc hỏi. Dấu bối cảnh: hợp đồng (cấu hình repo
@@ -30,7 +30,7 @@ class Worker {
     const h = (v) => crypto.createHash('sha256').update(JSON.stringify(v ?? null)).digest('hex').slice(0, 16);
     return {
       contract: h({ rev: repo.rev || 0, trust: repo.trust, testCmd: repo.testCmd, setupCmd: repo.setupCmd, defaultAgent: repo.defaultAgent, roles: repo.roles, models: repo.models, useWorktree: repo.useWorktree, connectors: repo.connectors }),
-      policy: h(this.getRules()),
+      policy: h([this.getRules(), this.policyRevision(), this.inPlaceAllowed()]),
       goal: h([task.objective, task.kind]),
       // v5.3.2 (B4): đích = đường dẫn repo + danh tính repo (git) + nhánh hiện tại + nhánh đích + nhánh của run. Đổi rồi
       // đổi lại vẫn vô hiệu, vì câu hỏi cũ đã bị thay bằng câu hỏi mới ở lần trả lời đầu tiên sau khi đổi.
@@ -47,7 +47,7 @@ class Worker {
 
   // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
   setQuestion(task, q) {
-    const { id, at, consumed, ctx, ...rest } = q; // eslint-disable-line no-unused-vars
+    const { id, at, consumed, consumedChoice, ctx, ...rest } = q; // eslint-disable-line no-unused-vars
     return T.setQuestion(task, { ...rest, ctx: this.approvalContext(task) });
   }
 
@@ -66,6 +66,12 @@ class Worker {
     return Boolean(repo) && repo.useWorktree !== false && this.engine.isGitRepo(repo.cwd);
   }
 
+  // Strict permits write work only in a verified per-run worktree. Re-check
+  // old/resumed runs too, not just when a new task is created.
+  isolationRefusal(task) {
+    if (this.inPlaceAllowed() || ['ask', 'research'].includes(task.kind) || this.isolated(task)) return null;
+    return refuse('per_run_workspace_required', 'Hồ sơ sandbox strict chỉ cho ghi trong worktree git riêng của từng run.');
+  }
   // Mục tiêu THẬT, đo ngay lúc gọi. merge: nhánh hiện tại của repo phải là nhánh gốc. pr: nhánh đích của run.
   target(task, action) {
     const repo = this.getRepo(task.repoId);
@@ -255,9 +261,9 @@ class Worker {
     // v5.3.1: duyệt dùng một lần (consume-once): đang/đã xử lý một câu trả lời cho câu hỏi này thì từ chối câu thứ hai.
     if (q.consumed) return { status: 409, body: { error: 'Câu hỏi này đã được trả lời.', code: 'approval_consumed' } };
     // v5.3.1: vô hiệu ngay khi bối cảnh đổi; hỏi lại với bối cảnh mới.
-    if (q.ctx) {
+    {
       const now = this.approvalContext(task);
-      const changed = Object.keys(now).filter((k) => q.ctx[k] !== now[k]);
+      const changed = Object.keys(now).filter((k) => q.ctx?.[k] !== now[k]);
       if (changed.length) {
         this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, by: 'user', decision: 'invalidated', code: changed.join(',') });
         this.setQuestion(task, q);
@@ -288,7 +294,15 @@ class Worker {
     // bị từ chối trước lúc bắt đầu (không có tác dụng gì). Đã bắt đầu mà lỗi (started) -> giữ đã dùng và hỏi lại bằng câu hỏi
     // mới (id mới, bối cảnh mới): muốn làm lại phải duyệt lại.
     q.consumed = true;
-    const reopen = (r) => { if (task.question === q) q.consumed = false; return r; };
+    q.consumedChoice = choice;
+    // Synchronous durable write BEFORE effect, not eventual UI/state save.
+    // If this throws, never begin the action. Recovery treats the persisted
+    // consumed marker as an unknown outcome if no terminal state was committed.
+    this.persistApproval();
+    const reopen = (r) => {
+      if (task.question === q) { q.consumed = false; delete q.consumedChoice; this.persistApproval(); }
+      return r;
+    };
     if (['merge', 'pr', 'discard'].includes(choice)) {
       let r;
       try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
@@ -300,6 +314,8 @@ class Worker {
     }
     const a = actionOf(choice, this.isolated(task));
     if (a) {
+      const isolation = this.isolationRefusal(task);
+      if (isolation) return reopen(isolation);
       const untrusted = this.trustRefusal(task);
       if (untrusted) return reopen(refuse('sandbox_required', untrusted));
       const d = this.decide(task, a, 'user');
@@ -372,9 +388,12 @@ class Worker {
   }
 
   resume(task, note = '') {
+    if (task.approvalInDoubt) throw Object.assign(new Error('Lần duyệt trước có kết quả chưa xác định; kiểm tra repo/remote, không chạy lại việc này.'), { status: 409, code: 'approval_in_doubt' });
     if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
     if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
     if (!task.run) return this.start(task);
+    const isolation = this.isolationRefusal(task);
+    if (isolation) throw Object.assign(new Error(isolation.body.error), { status: isolation.status, code: isolation.body.code });
     const untrusted = this.trustRefusal(task);
     if (untrusted) throw Object.assign(new Error(untrusted), { status: 409, code: 'sandbox_required' });
     const d = this.decide(task, this.isolated(task) ? 'work' : 'work_in_place', 'user');
@@ -387,6 +406,18 @@ class Worker {
   recover(tasks) {
     for (const t of tasks) {
       const r = t.run;
+      if (t.approvalInDoubt || t.question?.consumed) {
+        if (!t.approvalInDoubt) {
+          t.approvalInDoubt = { questionId: t.question.id, action: t.question.consumedChoice || 'unknown', recoveredAt: T.nowIso() };
+          T.addUpdate(t, 'Server khởi động lại khi lần duyệt đã dùng; kết quả chưa xác định. Giữ nhánh, kiểm tra repo/remote trước khi giao việc mới.');
+        }
+        t.question = null;
+        t.state = 'stopped';
+        t.blocked = { code: 'approval_in_doubt', reason: 'Lần duyệt trước có kết quả chưa xác định; không thực hiện lại.' };
+        if (r) { r.status = 'stopped'; for (const s of r.steps || []) if (s.status === 'running') s.status = 'stopped'; }
+        Object.assign(t, { autoPending: false, effectInFlight: false });
+        continue;
+      }
       if (r && ['pending_start', 'planning', 'running'].includes(r.status)) {
         r.status = 'stopped';
         for (const s of r.steps) if (s.status === 'running') s.status = 'stopped';

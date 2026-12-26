@@ -32,12 +32,12 @@ UMask=0077
 
 # v5.3.2 (B3) mô hình quyền:
 #  - Repo đã duyệt (/srv/openduet/repositories/<repo>, root sở hữu) CHỈ ĐỌC với dịch vụ: không nằm trong ReadWritePaths.
-#  - Dịch vụ làm việc trên bản clone riêng của nó: /var/lib/openduet/repos/<repo> (deploy/clone-approved-repo.sh). Engine
+#  - Dịch vụ làm việc trên bản clone riêng của nó: /srv/openduet/runtime/repos/<repo> (deploy/clone-approved-repo.sh). Engine
 #    tạo worktree, commit, merge trong bản clone này. Đưa kết quả về repo đã duyệt là việc của chủ hệ thống (git fetch/pull
 #    từ bản clone), không phải của dịch vụ.
 #  - Trong sandbox: chỉ lệnh git do chính tiến trình server gọi mới ghi được .git của bản clone; agent và lệnh test chỉ ghi
 #    được file trong worktree của run (xem CHANGES-v5.3.2, B1/B2).
-ReadWritePaths=/var/lib/openduet /var/log/openduet /opt/openduet/data
+ReadWritePaths=/srv/openduet/runtime/repos /srv/openduet/runtime/workspaces /var/lib/openduet/state /var/lib/openduet/journal /var/lib/openduet/tmp /var/log/openduet /opt/openduet/data
 
 # Giới hạn tài nguyên: UNKNOWN (chưa đo).
 # MemoryMax=

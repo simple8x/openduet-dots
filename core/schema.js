@@ -57,6 +57,7 @@ function state(v) {
   if (!optional(v.settings, isObj)) e.push('settings phải là object');
   if (!optional(v.paused, (x) => typeof x === 'boolean')) e.push('paused phải là boolean');
   if (!optional(v.stopGen, Number.isInteger)) e.push('stopGen phải là số nguyên');
+  if (!optional(v.approvalRevision, (x) => Number.isSafeInteger(x) && x >= 0)) e.push('approvalRevision phải là số nguyên không âm');
   if (!optional(v.idem, isObj)) e.push('idem phải là object');
   if (!optional(v.dismissed, isObj)) e.push('dismissed phải là object');
   if (!optional(v.usage, isObj)) e.push('usage phải là object hoặc null');
