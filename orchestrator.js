@@ -8,6 +8,7 @@ const { spawn, execFileSync } = require('child_process');
 const { runApiAgent } = require('./api-agent');
 const { runBatch } = require('./batch');
 const { scrubSecrets, safeReason, logSafe } = require('./redact');
+const { sealEvidence } = require('./core/tasks');
 const { wrap, childEnv, sandbox: SANDBOX } = require('./sandbox');
 
 const IS_WIN = process.platform === 'win32';
@@ -220,13 +221,16 @@ function reviewPrompt(run, ev, isMock) {
   ].filter(Boolean).join('\n\n');
 }
 
-// Kết luận reviewer: chỉ nhận dòng "VERDICT: X" CUỐI CÙNG có X thuộc tập cho phép; nhiều kết luận mâu thuẫn hay không có -> UNKNOWN.
+// Kết luận reviewer (v5.4.1, audit P1): phải có ĐÚNG MỘT dòng "VERDICT: X" (X thuộc tập cho phép) và đó phải là dòng không
+// rỗng CUỐI CÙNG. ACCEPT ở giữa rồi viết tiếp, nhiều dòng VERDICT, hay không có: UNKNOWN.
 function parseVerdict(text) {
-  const found = [...String(text || '').matchAll(/^\s*VERDICT:\s*(ACCEPT|REJECT|UNKNOWN)\s*$/gmi)].map((m) => m[1].toUpperCase());
-  const set = new Set(found);
-  if (!found.length) return { verdict: 'UNKNOWN', reasons: ['reviewer không trả kết luận có cấu trúc'] };
-  if (set.size > 1) return { verdict: 'UNKNOWN', reasons: ['reviewer trả nhiều kết luận mâu thuẫn'] };
-  return { verdict: found[0], reasons: [] };
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const re = /^VERDICT:\s*(ACCEPT|REJECT|UNKNOWN)$/i;
+  const hits = lines.filter((l) => re.test(l));
+  if (!hits.length) return { verdict: 'UNKNOWN', reasons: ['reviewer không trả kết luận có cấu trúc'] };
+  if (hits.length > 1) return { verdict: 'UNKNOWN', reasons: ['reviewer trả nhiều dòng kết luận'] };
+  if (!re.test(lines[lines.length - 1])) return { verdict: 'UNKNOWN', reasons: ['dòng kết luận không phải dòng cuối'] };
+  return { verdict: re.exec(lines[lines.length - 1])[1].toUpperCase(), reasons: [] };
 }
 
 function clip(text, max) {
@@ -1140,13 +1144,13 @@ class Orchestrator {
     // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
     // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
     const verdict = rev.code === 0 && preTree === run.reviewedTree ? parseVerdict(rev.stdout) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
-    run.evidence = {
+    run.evidence = sealEvidence({ // v5.4.1: niêm phong (mã băm nội dung), đóng băng trong bộ nhớ
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
       verdict: verdict.verdict, reasons: verdict.reasons,
       test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, base: ev0.base } : null,
       reviewTree: run.reviewedTree, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
-    };
+    });
     run.staleTree = false;
 
     const notes = [

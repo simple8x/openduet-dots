@@ -40,7 +40,7 @@ function world({ rules = [{ class: 'shared', mode: 'allow' }], inspect, headOf }
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
   const run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'openduet/x', worktreePath: dir, useWorktree: true,
     // v5.4: bằng chứng đủ hợp đồng (test thật trên đúng tree + reviewer ACCEPT) thì luật mới cho tự merge.
-    steps: [], notes: [], evidence: { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 'TREE', base: null }, reviewTree: 'TREE' }, reviewedTree: 'TREE' };
+    steps: [], notes: [], evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 'TREE', base: null }, reviewTree: 'TREE' }), reviewedTree: 'TREE' }; // v5.4.1: niêm phong
   task.run = run;
   w.worker = new Worker({ orchestrator, engine, git, getRepo: (id) => (id === repo.id ? repo : null), getRules: () => rules, getTask: (id) => (id === task.id ? task : null),
     journal: { append: (e) => w.journal.push(e) }, onChange() {}, isPaused: () => w.paused, epoch: () => w.gen, trustOk: (r) => r.trust === 'trusted' });
@@ -65,7 +65,7 @@ test('v5.1 P0-B: Dừng tất cả khi tự merge đang chờ idle(): idle xong 
 
 test('v5.1 P0-B: hiệu ứng mang thế hệ cũ (callback trễ) bị từ chối kể cả sau khi Bật lại; cùng thế hệ thì làm', async () => {
   const w = world();
-  const ev = { tree: 'TREE', targetHead: 'HEAD1' };
+  const ev = { tree: 'TREE', targetHead: 'HEAD1', evidenceId: w.run.evidence.id }; // v5.4.1: hiệu ứng gắn đúng bằng chứng
   w.stopAll(); w.paused = false; // Bật lại: paused tắt nhưng thế hệ đã đổi
   const late = await w.worker.effect(w.task, 'merge', ev, 'agent', 0);
   assert.equal(late.body.code, 'stopped');
@@ -187,8 +187,8 @@ test('v5.1 P0: idempotency sau khởi động lại: khoá đã xong phát lại
 });
 
 test('v5.1 P1: đo mục tiêu thật: nhánh hiện tại khác, danh tính repo khác, đầu nhánh đích đã đổi -> không merge', async () => {
-  const ev = { tree: 'TREE', targetHead: 'HEAD1' };
   let w = world({ rules: [], inspect: () => ({ cwd: null, identity: null, branch: null }) });
+  const ev = { tree: 'TREE', targetHead: 'HEAD1', evidenceId: w.run.evidence.id }; // v5.4.1: hiệu ứng gắn đúng bằng chứng (cùng nội dung ở mọi world)
   w.git.inspect = (cwd) => ({ cwd, identity: 'ID1', branch: 'dev' });
   assert.equal((await w.worker.effect(w.task, 'merge', ev, 'user')).body.code, 'out_of_scope');
   w.git.inspect = (cwd) => ({ cwd, identity: 'ID2', branch: 'main' });
@@ -199,7 +199,7 @@ test('v5.1 P1: đo mục tiêu thật: nhánh hiện tại khác, danh tính rep
   assert.equal((await w.worker.effect(w.task, 'merge', ev, 'user')).body.code, 'out_of_scope', 'không đo được danh tính = không khớp');
   w = world({ rules: [], headOf: () => 'HEAD2' });
   assert.equal((await w.worker.effect(w.task, 'merge', ev, 'user')).body.code, 'stale_base');
-  assert.equal((await w.worker.effect(w.task, 'merge', { tree: 'TREE', targetHead: null }, 'user')).body.code, 'stale_base', 'không có đầu nhánh lúc review = không merge');
+  assert.equal((await w.worker.effect(w.task, 'merge', { tree: 'TREE', targetHead: null, evidenceId: w.run.evidence.id }, 'user')).body.code, 'stale_base', 'không có đầu nhánh lúc review = không merge');
   assert.equal(w.calls.merge, 0);
   w = world({ rules: [] });
   w.run.baseBranch = 'release';

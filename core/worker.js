@@ -21,8 +21,8 @@ const refuse = (code, error) => ({ status: 409, body: { error, code } });
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
-  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0 }) {
-    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision });
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0, canRun = () => null }) {
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision, canRun });
   }
 
   // v5.3.1 (quyết định duyệt): một lần duyệt chỉ có hiệu lực cho đúng bối cảnh lúc hỏi. Dấu bối cảnh: hợp đồng (cấu hình repo
@@ -116,6 +116,10 @@ class Worker {
     if (this.isPaused()) return this.block(task, 'Đang dừng tất cả.', 'paused');
     const untrusted = this.trustRefusal(task);
     if (untrusted) return this.block(task, untrusted, 'sandbox_required');
+    // v5.4.1: việc con của mục tiêu: phụ thuộc/ngân sách/việc cha được kiểm ở đây, không chỉ ở bộ lập lịch.
+    const g = this.canRun(task, 'start');
+    if (g && g.wait) { Object.assign(task, { state: 'queued', waiting: { code: g.code, reason: g.reason } }); this.onChange(task); return; }
+    if (g) return this.block(task, g.reason, g.code);
     const readOnly = task.kind === 'ask' || task.kind === 'research';
     const isolated = this.isolated(task);
     const action = readOnly ? (task.kind === 'ask' ? 'answer' : 'research') : (isolated ? 'work' : 'work_in_place');
@@ -198,6 +202,7 @@ class Worker {
     const base = T.mergeQuestion(run, { stale });
     const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
     if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
+    q.evidenceId = run.evidence?.id || null; // v5.4.1: câu hỏi gắn đúng bằng chứng lúc hỏi
     this.setQuestion(task, q);
   }
 
@@ -209,7 +214,7 @@ class Worker {
         task.autoTried = true;
         task.autoPending = true;
         const gen = this.epoch();
-        const evidence = { tree: run.reviewedTree, targetHead: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null };
+        const evidence = { evidenceId: run.evidence?.id || null, tree: run.reviewedTree, targetHead: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null };
         T.addUpdate(task, 'Luật cho phép tự merge và đủ bằng chứng: đang merge.');
         this.orchestrator.idle(run.id).then(() => {
           if (!task.autoPending) return null; // Dừng tất cả đã huỷ (stopAll đặt câu hỏi)
@@ -241,6 +246,8 @@ class Worker {
       if (!ev?.tree) return deny('no_evidence', 'Chưa có vân tay nhánh đã review.');
       const eb = T.evidenceBlock(run); // v5.4: REJECT hoặc bằng chứng không gắn đúng tree -> không merge/PR, kể cả bạn chọn
       if (eb) return deny(eb.code, eb.why);
+      // v5.4.1: bằng chứng phải đúng là bằng chứng lúc hỏi/lúc quyết định tự merge (không bị thay sau đó).
+      if (run.evidence && 'verdict' in run.evidence && ev.evidenceId !== run.evidence.id) return deny('stale_evidence', 'Bằng chứng đã đổi sau khi hỏi bạn; hãy xem câu hỏi mới.');
       let cur = null;
       try { cur = this.engine.worktreeTree(run); } catch { cur = null; }
       if (cur !== ev.tree) { run.staleTree = true; return deny('stale_target', 'Nội dung nhánh đã đổi sau khi test và review.'); }
@@ -251,12 +258,18 @@ class Worker {
     }
     if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
     try {
-      if (action === 'merge') { this.engine.mergeRun(run); run.status = 'merged'; }
+      if (action === 'merge') {
+        this.engine.mergeRun(run); run.status = 'merged';
+        // v5.4.1: artifact để việc phụ thuộc dựa vào: đầu nhánh gốc sau merge (chứa thay đổi của run này).
+        task.artifact = { kind: 'merge', baseBranch: run.baseBranch || null, sha: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null, at: T.nowIso() };
+      }
       if (action === 'discard') { this.engine.cleanupWorktree(run); run.status = 'rejected'; }
       if (action === 'pr') {
         task.effectInFlight = true;
         try { await this.orchestrator.openPr(run); } finally { task.effectInFlight = false; }
         run.status = 'done';
+        // v5.4.1: PR chưa phải thay đổi trên nhánh gốc: việc phụ thuộc chờ tới khi commit này nằm trong nhánh gốc.
+        task.artifact = { kind: 'pr', baseBranch: run.baseBranch || null, sha: run.branchName ? this.git.headOf(run.repoCwd, run.branchName) : null, url: run.prUrl || null, at: T.nowIso() };
       }
     } catch (err) {
       this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'failed', code: err.code || 'error' });
@@ -317,6 +330,10 @@ class Worker {
       if (q.allOptions?.includes(choice)) { const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); if (d.decision === 'deny') return refuse(d.code, d.reason); }
       return { status: 400, body: { error: 'Lựa chọn không có trong câu hỏi.', code: 'bad_choice' } };
     }
+    if (['approve', 'revise', 'retry'].includes(choice)) { // v5.4.1 (audit P0): retry/sửa tiếp/duyệt cũng qua cổng của mục tiêu
+      const g = this.canRun(task, choice === 'approve' || q.kind === 'plan' ? 'approve' : 'resume');
+      if (g) return refuse(g.code, g.reason);
+    }
     const run = task.run;
     const text = String(note || '').trim();
     this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: choice, by: 'user' });
@@ -336,10 +353,11 @@ class Worker {
     };
     if (['merge', 'pr', 'discard'].includes(choice)) {
       let r;
-      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
       if (r.status === 200) return r;
       if (r.body.started) { this.askMerge(task); this.onChange(task); r.body.question = task.question; return r; }
       reopen(r);
+      if (r.body.code === 'stale_evidence') { this.askMerge(task); this.onChange(task); r.body.question = task.question; }
       if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
       return r;
     }
@@ -423,6 +441,8 @@ class Worker {
     if (task.approvalInDoubt) throw Object.assign(new Error('Lần duyệt trước có kết quả chưa xác định; kiểm tra repo/remote, không chạy lại việc này.'), { status: 409, code: 'approval_in_doubt' });
     if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
     if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
+    const g = this.canRun(task, 'resume'); // v5.4.1 (audit P0): Chạy tiếp không lách được phụ thuộc, ngân sách hay mục tiêu đã dừng
+    if (g) throw Object.assign(new Error(g.reason), { status: 409, code: g.code });
     if (!task.run) return this.start(task);
     const isolation = this.isolationRefusal(task);
     if (isolation) throw Object.assign(new Error(isolation.body.error), { status: isolation.status, code: isolation.body.code });

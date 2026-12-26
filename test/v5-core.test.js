@@ -113,7 +113,7 @@ test('v5 đề xuất: chỉ từ sự thật đo được, không từ lời ag
   assert.equal(T.failedQuestion({ summary: 'x', noProgress: true }).recommend, 'revise');
   // v5.4 (hợp đồng bằng chứng): bằng chứng cũ không gắn tree/lệnh và không có kết luận reviewer KHÔNG đủ để tự merge.
   assert.equal(autoMergeOk({ evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 't' }), false);
-  const full = (o = {}) => ({ evidence: { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 't', base: 'b' }, reviewTree: 't', ...o }, reviewedTree: 't', baseSha: 'b' });
+  const full = (o = {}) => ({ evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 't', base: 'b' }, reviewTree: 't', ...o }), reviewedTree: 't', baseSha: 'b' }); // v5.4.1: bằng chứng niêm phong
   assert.equal(autoMergeOk(full()), true);
   for (const [k, o] of [['REJECT', { verdict: 'REJECT' }], ['UNKNOWN', { verdict: 'UNKNOWN' }], ['mock', { mock: true }], ['test tree khác', { test: { command: 'npm test', exit: 0, tree: 'x', base: 'b' } }], ['commit gốc khác', { test: { command: 'npm test', exit: 0, tree: 't', base: 'z' } }], ['không có lệnh', { test: { command: null, exit: 0, tree: 't', base: 'b' } }], ['review tree khác', { reviewTree: 'x' }]]) assert.equal(autoMergeOk(full(o)), false, k);
   assert.equal(autoMergeOk({ evidence: { tested: false, reviewOk: true, mock: false }, reviewedTree: 't' }), false);

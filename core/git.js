@@ -38,6 +38,11 @@ function inspect(cwd) {
 }
 
 // v5.4: URL remote origin (để broker biết owner/repo). Chỉ đọc cấu hình, chạy như mọi lệnh đọc khác.
+// v5.4.1: commit a có nằm trong lịch sử của b không (exit 0 = có, 1 = không, lỗi khác = không, fail closed).
+function isAncestor(cwd, a, b) {
+  if (!realDir(cwd) || !/^[0-9a-f]{7,64}$/.test(String(a)) || !/^[0-9a-f]{7,64}$/.test(String(b))) return false;
+  try { git(cwd, ['merge-base', '--is-ancestor', a, b]); return true; } catch { return false; }
+}
 function remoteUrl(cwd) { return realDir(cwd) ? tryGit(cwd, ['remote', 'get-url', 'origin']) || null : null; }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl };
+module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, isAncestor };

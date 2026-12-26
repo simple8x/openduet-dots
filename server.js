@@ -325,8 +325,8 @@ function onTaskChange(task) {
 // v5.4: mục tiêu nhiều việc con được đánh giá lại khi một việc đổi trạng thái (không lồng nhau, xem core/goals.js).
 let goals = null;
 const onTaskChangeAll = (task) => { onTaskChange(task); if (goals && (task.parentId || task.kind === 'goal')) setImmediate(() => goals.tick()); };
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow] });
-goals = new Goals({ getTasks: () => state.tasks, getTask, worker, onChange: onTaskChangeAll, journal });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow], canRun: (t, phase) => (goals ? goals.gate(t, phase) : null) });
+goals = new Goals({ getTasks: () => state.tasks, getTask, worker, onChange: onTaskChangeAll, journal, git });
 // v5.4: broker GitHub chỉ đọc (tiến trình server, có mạng) và theo dõi CI theo SHA. Tín hiệu lưu trong state.
 const broker = new GitHubBroker({ timeoutMs: CONNECTOR_TIMEOUT_SEC ? CONNECTOR_TIMEOUT_SEC * 1000 : null, ...(process.env.OD_TEST_GH && RUN_MODE === 'development' ? { runner: require(process.env.OD_TEST_GH) } : {}) /* gh giả chỉ cho test, chỉ development */ });
 state.ci ||= {};
@@ -336,7 +336,7 @@ const coordinator = new Coordinator({
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
 });
 worker.recover(state.tasks);
-ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemory, createTask: (o) => coordinator.createTask(o), worker, journal, onChange: onTaskChangeAll });
+ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemory, createTask: (o) => coordinator.createTask(o), worker, journal, onChange: onTaskChangeAll, epoch });
 // Chu kỳ quét CI chỉ khi bạn đặt (không có số mặc định).
 const CI_WATCH_SEC = envInt('OPENDUET_CI_WATCH_SEC');
 if (CI_WATCH_SEC) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
@@ -545,6 +545,7 @@ async function handleWrite(method, pathname, body) {
     const op = tm[2];
     if (isPaused() && ['answer', 'resume', 'accept'].includes(op)) throw httpError(409, 'Đang dừng tất cả. Bấm Bật lại trước.', 'paused');
     if (op === 'answer') return worker.answer(task, body);
+    if (op === 'stop' && task.kind === 'goal') { if (task.closed) throw httpError(409, 'Mục tiêu đã dừng.'); goals.stop(task); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'stop') { if (!worker.stop(task)) throw httpError(409, 'Việc này không đang chạy.'); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'resume') { worker.resume(task, String(body.note || '').trim()); return ok(); }
     if (op === 'accept' || op === 'dismiss') {
@@ -671,6 +672,7 @@ async function doStopAll() {
   flushState();
   broadcast('paused', { paused: true, stopping: true });
   const checkin = proactive.abort();
+  ciWatch?.cancel(); // v5.4.1: huỷ lệnh broker CI đang chạy
   const stopped = worker.stopAll(state.tasks);
   flushState();
   journal.append({ type: 'stop_all', by: 'user', count: stopped.length });

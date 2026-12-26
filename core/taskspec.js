@@ -7,9 +7,13 @@
 //         goal (mục tiêu nhiều việc con) | ambiguous (mơ hồ).
 
 const EDIT = /(^|[^\p{L}])(sửa|fix|thêm|tạo|ghi|viết|cập nhật|đổi|xoá|xóa|bỏ|implement|refactor|add|create|write|update|change|remove|delete|rename|patch|vá|chữa|nâng cấp|upgrade|migrate)(?=[^\p{L}]|$)/iu;
-const READ = /(^|[^\p{L}])(là gì|tại sao|vì sao|giải thích|như thế nào|thế nào|ở đâu|có phải|đọc|xem|kiểm tra xem|explain|what|why|how|where|which|show|list|liệt kê|cho biết)(?=[^\p{L}]|$)/iu;
+const READ = /(^|[^\p{L}])(hỏi|là gì|tại sao|vì sao|giải thích|như thế nào|thế nào|ở đâu|có phải|đọc|xem|kiểm tra xem|explain|what|why|how|where|which|show|list|liệt kê|cho biết)(?=[^\p{L}]|$)/iu;
 const RESEARCH = /(^|[^\p{L}])(nghiên cứu|tìm hiểu|so sánh|khảo sát|research|compare|survey|investigate)(?=[^\p{L}]|$)/iu;
 const WATCH = /(^|[^\p{L}])(theo dõi|canh|giám sát|watch|monitor|keep an eye)(?=[^\p{L}]|$)/iu;
+// v5.4.1: động từ sửa bị phủ định ("không sửa code", "đừng đổi file", "don't change") không phải ý định sửa.
+const NEG_EDIT = new RegExp(`(^|[^\\p{L}])(không được|không|đừng|chớ|cấm|do not|don't|dont|never|no)\\s+(?:${EDIT.source.match(/\(sửa[^)]*\)/)[0].slice(1, -1)})(?=[^\\p{L}]|$)`, 'giu');
+// "hỏi thêm", "giải thích thêm", "xem thêm": "thêm" ở đây không phải động từ sửa.
+const READ_MORE = /(^|[^\p{L}])(hỏi|nói|giải thích|xem|đọc|tìm hiểu|cho biết|kể|liệt kê)\s+thêm(?=[^\p{L}]|$)/giu;
 const ITEM = /^\s*(?:\d+[.)]|[-*•])\s+(.+)$/;
 const DEP = /\((?:sau|after|phụ thuộc|depends on)\s*(?:việc|bước|task|step)?\s*([\d\s,]+)\)/i;
 
@@ -27,7 +31,7 @@ function classify(raw) {
   }
   const lines = s.split('\n');
   const items = lines.filter((l) => ITEM.test(l));
-  const edit = EDIT.test(s);
+  const edit = EDIT.test(s.replace(NEG_EDIT, ' ').replace(READ_MORE, ' $2 '));
   if (items.length >= 2 && edit) return { intent: 'goal', kind: 'work', text: s, explicit: false };
   if (WATCH.test(s) && !edit) return { intent: 'watch', kind: 'ask', text: s, explicit: false };
   if (RESEARCH.test(s) && !edit) return { intent: 'research', kind: 'research', text: s, explicit: false };

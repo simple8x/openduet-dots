@@ -70,7 +70,7 @@ class Coordinator {
   async handle(text) {
     const p = parse(text);
     if (!p.text) throw Object.assign(new Error('Tin nhắn trống.'), { status: 400 });
-    if (p.followUp) return this.followUp(p.followUp, p.text);
+    if (p.followUp) return this.followUp(p.followUp, p.text, p);
     const repo = this.resolveRepo(p.repo);
     if (p.intent === 'ambiguous') {
       const task = this.createTask({ objective: p.text, kind: 'ask', repo, state: 'needs_you', extra: { spec: TS.buildSpec({ text: p.text, intent: 'ambiguous', repoId: repo.id }) } });
@@ -99,7 +99,7 @@ class Coordinator {
     return { reply: `${verb}: ${task.title}`, taskId: task.id };
   }
 
-  async followUp(id, text) {
+  async followUp(id, text, parsed = null) {
     const task = this.getTask(id);
     if (!task) throw Object.assign(new Error('Không có việc này.'), { status: 404 });
     if (task.state === 'proposed') {
@@ -108,23 +108,43 @@ class Coordinator {
       this.worker.start(task);
       return { reply: `Đã nhận gợi ý và bắt đầu: ${task.title}`, taskId: task.id };
     }
+    // v5.4.1 (audit P0): lời tiếp nối được hiểu lại ý định. Chỉ lời sửa code (hoặc cú pháp rõ /work, /fix) mới chạm writer;
+    // lời đọc/nghiên cứu mở việc chỉ đọc riêng (writer không nhận gì); lời mơ hồ thành câu hỏi, không chạy gì.
+    const cls = parsed ? { intent: parsed.intent, text: parsed.text } : TS.classify(text);
+    const edit = ['work', 'fix', 'goal'].includes(cls.intent);
+    const repo = this.resolveRepo(task.repoId);
+    const tail = `\n\n(Tiếp nối việc: ${task.title})`;
+    // Lời mơ hồ tiếp nối việc chỉ đọc: vẫn chỉ đọc (không có rủi ro sửa code). Tiếp nối việc sửa: hỏi lại.
+    if (cls.intent === 'ambiguous' && (task.kind === 'ask' || task.kind === 'research')) cls.intent = task.kind === 'research' ? 'research' : 'read';
+    if (cls.intent === 'ambiguous') {
+      const next = this.createTask({ objective: `${cls.text}${tail}`, kind: 'ask', repo, state: 'needs_you', parentId: task.id, title: cls.text, extra: { spec: TS.buildSpec({ text: cls.text, intent: 'ambiguous', repoId: repo.id }) } });
+      this.worker.setQuestion(next, INTENT_Q(cls.text));
+      T.addUpdate(next, `Cần bạn: ${next.question.text}`);
+      this.worker.onChange(next);
+      return { reply: `${next.question.text}. Chọn: đọc, sửa code, hay nghiên cứu.`, taskId: next.id };
+    }
+    if (!edit) {
+      const kind = cls.intent === 'research' ? 'research' : 'ask';
+      const next = this.createTask({ objective: `${cls.text}${tail}`, kind, repo, parentId: task.id, title: cls.text });
+      this.worker.start(next);
+      return { reply: `Mình mở việc tiếp nối chỉ đọc, không sửa code: ${next.title}`, taskId: next.id };
+    }
     if (task.state === 'needs_you') {
       if (!task.question.options.some((o) => o.id === 'revise')) return { reply: `Việc này đang chờ bạn chọn: ${task.question.text}`, taskId: task.id };
-      const r = await this.worker.answer(task, { questionId: task.question.id, choice: 'revise', note: text });
+      const r = await this.worker.answer(task, { questionId: task.question.id, choice: 'revise', note: cls.text });
       if (r.status !== 200) throw Object.assign(new Error(r.body.error), { status: r.status, code: r.body.code });
       return { reply: `Đã chuyển hướng dẫn, agent làm tiếp: ${task.title}`, taskId: task.id };
     }
     if (task.state === 'working') {
-      task.run?.notes.push(text);
-      T.addUpdate(task, `Hướng dẫn thêm: ${text}`);
+      task.run?.notes.push(cls.text);
+      T.addUpdate(task, `Hướng dẫn thêm: ${cls.text}`);
       return { reply: `Đã nhận, agent dùng hướng dẫn này ở bước tiếp theo: ${task.title}`, taskId: task.id };
     }
     if (task.state === 'stopped') {
-      this.worker.resume(task, text);
+      this.worker.resume(task, cls.text);
       return { reply: `Chạy tiếp với hướng dẫn của bạn: ${task.title}`, taskId: task.id };
     }
-    const repo = this.resolveRepo(task.repoId);
-    const next = this.createTask({ objective: `${text}\n\n(Tiếp nối việc đã xong: ${task.title})`, kind: task.kind === 'research' ? 'ask' : task.kind === 'goal' ? 'work' : task.kind, repo, parentId: task.id, title: text });
+    const next = this.createTask({ objective: `${cls.text}\n\n(Tiếp nối việc đã xong: ${task.title})`, kind: cls.intent === 'fix' ? 'fix' : 'work', repo, parentId: task.id, title: cls.text });
     this.worker.start(next);
     return { reply: `Việc cũ đã xong nên mình mở việc tiếp nối: ${next.title}`, taskId: next.id };
   }

@@ -74,7 +74,7 @@ function wworld(evidence) {
   Object.assign(w, { task, repo });
   return w;
 }
-const full = (o = {}) => ({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reviewTree: 'TREE', ...o });
+const full = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B' }, reviewTree: 'TREE', ...o }); // v5.4.1: niêm phong
 
 test('v5.4 bằng chứng: REJECT hoặc bằng chứng lệch tree/commit gốc -> không có Merge/PR, chọn ép cũng bị từ chối; UNKNOWN/mock không tự merge', async () => {
   for (const [name, ev, code] of [['REJECT', full({ verdict: 'REJECT', reasons: ['thiếu xử lý lỗi'] }), 'review_rejected'], ['test trên tree khác', full({ test: { command: 'npm test', exit: 0, tree: 'OTHER', base: 'B' } }), 'stale_evidence'], ['commit gốc khác', full({ test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'X' } }), 'stale_evidence']]) {
@@ -91,9 +91,9 @@ test('v5.4 bằng chứng: REJECT hoặc bằng chứng lệch tree/commit gốc
     assert.equal(T.autoEvidenceOk({ evidence: ev, reviewedTree: 'TREE', baseSha: 'B' }), false, name);
   }
   assert.equal(T.autoEvidenceOk({ evidence: full(), reviewedTree: 'TREE', baseSha: 'B' }), true);
-  // UNKNOWN: bạn vẫn quyết được (Merge còn), nhưng không được đề xuất merge.
+  // v5.4.1 (audit P1, đổi hợp đồng): UNKNOWN không còn Merge/PR (trước: còn Merge, chỉ không đề xuất).
   const u = wworld(full({ verdict: 'UNKNOWN' })); u.worker.askMerge(u.task);
-  assert.ok(u.task.question.options.some((o) => o.id === 'merge')); assert.notEqual(u.task.question.recommend, 'merge');
+  assert.ok(!u.task.question.options.some((o) => ['merge', 'pr'].includes(o.id))); assert.equal(u.task.question.evidenceBlock, 'review_unknown');
 });
 
 test('v5.4 không tự chuyển provider hay mô phỏng: agent bạn chọn mà không có -> lỗi; không có agent nào -> lỗi; mock chỉ khi chọn rõ', () => {
@@ -113,14 +113,16 @@ test('v5.4 không tự chuyển provider hay mô phỏng: agent bạn chọn mà
 // ---------- 2. Điều phối bền ----------
 function gworld() {
   const tasks = []; const started = [];
-  const worker = { isPaused: () => false, start: (t) => { started.push(t.id); t.state = 'working'; } };
-  const goals = new Goals({ getTasks: () => tasks, getTask: (id) => tasks.find((t) => t.id === id), worker, onChange() {}, journal: null });
+  const worker = { isPaused: () => false, getRepo: () => ({ cwd: '/r' }), start: (t) => { started.push(t.id); t.state = 'working'; } };
+  const goals = new Goals({ getTasks: () => tasks, getTask: (id) => tasks.find((t) => t.id === id), worker, onChange() {}, journal: null, git: GITOK });
   const parent = Object.assign(T.newTask({ objective: 'g', kind: 'goal', repoId: 'r' }), { spec: TS.buildSpec({ text: 'g. Không được sửa CI.', intent: 'goal' }) });
   tasks.push(parent);
   const make = (o) => { const t = T.newTask({ objective: o.objective, kind: o.kind, repoId: 'r', parentId: o.parentId, state: o.state, title: o.title }); tasks.push(t); return t; };
   return { tasks, started, goals, parent, make, kid: (i) => tasks.find((t) => t.id === parent.children[i]) };
 }
-const finish = (t, outcome) => Object.assign(t, { state: outcome === 'done' || outcome === 'cancelled' || outcome === 'failed' ? 'done' : 'stopped', outcome });
+// v5.4.1: phụ thuộc cần artifact: "xong" trong fixture = đã merge, commit merge nằm trong nhánh gốc (GITOK).
+const GITOK = { headOf: () => 'f'.repeat(40), isAncestor: () => true };
+const finish = (t, outcome) => Object.assign(t, { state: outcome === 'done' || outcome === 'cancelled' || outcome === 'failed' ? 'done' : 'stopped', outcome }, outcome === 'done' ? { artifact: { kind: 'merge', baseBranch: 'main', sha: 'e'.repeat(40) } } : {});
 
 test('v5.4 mục tiêu: việc con độc lập chạy song song; việc chờ duyệt KHÔNG chặn việc độc lập; phụ thuộc chỉ thoả khi việc kia DONE', () => {
   const g = gworld();
@@ -164,7 +166,7 @@ test('v5.4 khởi động lại: việc con đang chờ được đánh giá l�
   Object.assign(g.kid(2), { state: 'stopped', blocked: { code: 'approval_in_doubt' }, outcome: 'unknown' }); // C dừng vì không rõ kết quả
   const disk = JSON.parse(JSON.stringify(g.tasks));
   const started = [];
-  const g2 = new Goals({ getTasks: () => disk, getTask: (id) => disk.find((t) => t.id === id), worker: { isPaused: () => false, start: (t) => { started.push(t.id); t.state = 'working'; } }, onChange() {} });
+  const g2 = new Goals({ getTasks: () => disk, getTask: (id) => disk.find((t) => t.id === id), worker: { isPaused: () => false, getRepo: () => ({ cwd: '/r' }), start: (t) => { started.push(t.id); t.state = 'working'; } }, onChange() {}, git: GITOK });
   g2.tick();
   assert.deepEqual(started, [], 'không chạy lại gì: A đang chạy dở (recover sẽ dừng), C không rõ kết quả, B chờ A');
   // A bị Worker.recover dừng (stopped, chưa có kết cục): B vẫn chờ, không coi "đã dừng" là xong.
@@ -198,7 +200,7 @@ function cworld({ autofix = false } = {}) {
   const repo = { id: 'repo_a', name: 'demo', cwd: '/x', ciAutofix: autofix };
   const watchTask = Object.assign(T.newTask({ objective: 'theo dõi CI', kind: 'ask', repoId: 'repo_a', baseBranch: 'main' }));
   const tasks = [watchTask];
-  const broker = { checks: async (slug, sha) => checks[sha] || [], jobLog: async () => 'Error: expected 5 got -1' };
+  const broker = { branchHead: async () => shas.main, checks: async (slug, sha) => checks[sha] || [], jobLog: async () => 'Error: expected 5 got -1' }; // v5.4.1: SHA lấy từ remote (fixture: remote = local)
   const worker = { isPaused: () => false, getTask: (id) => tasks.find((t) => t.id === id), start: (t) => { t.started = true; } };
   const w = new CiWatch({ broker, git: { remoteUrl: () => 'https://github.com/acme/demo.git', headOf: (c, b) => shas[b], inspect: () => ({ branch: 'main' }) }, getRepo: () => repo, store, memory, createTask: (o) => { const t = T.newTask({ objective: o.objective, kind: o.kind, repoId: o.repo.id, origin: o.origin, title: o.title }); created.push(t); tasks.push(t); return t; }, worker, onChange() {} });
   store.watches = { [watchTask.id]: { repoId: 'repo_a', branch: 'main', taskId: watchTask.id } };
@@ -310,7 +312,7 @@ test('v5.4 theo dõi CI (e2e, gh giả qua broker của server): /watch mở tí
   const repo = makeRepo(); git(repo, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git');
   const sha = git(repo, 'rev-parse', 'HEAD');
   const fake = path.join(tmp('od54-gh-'), 'gh.js');
-  fs.writeFileSync(fake, `module.exports = async (args) => ({ code: 0, stdout: args.at(-1).includes('${sha}') ? JSON.stringify({ check_runs: [{ id: 9, name: 'test', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/acme/demo/runs/9' }] }) : '{"check_runs":[]}' });\n`);
+  fs.writeFileSync(fake, `module.exports = async (args) => ({ code: 0, stdout: args.at(-1).endsWith('/branches/main') ? JSON.stringify({ commit: { sha: '${sha}' } }) : args.at(-1).includes('${sha}') ? JSON.stringify({ check_runs: [{ id: 9, name: 'test', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/acme/demo/runs/9' }] }) : '{"check_runs":[]}' });\n`);
   const s = await boot({ env: { OD_TEST_GH: fake } });
   await s.repo({ cwd: repo });
   const r = await s.say('theo dõi CI nhánh main');

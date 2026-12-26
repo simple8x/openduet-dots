@@ -43,13 +43,29 @@ function stateOfRun(status) {
 
 // Đề xuất chỉ dựa trên sự thật đo được (test có chạy không, review có lỗi không, có phải mô phỏng không),
 // không suy từ lời của agent.
+// v5.4.1 (bằng chứng bất biến): bằng chứng được niêm phong lúc tạo: id = sha256 của nội dung chuẩn hoá (khoá sắp xếp,
+// đúng như sau một vòng JSON nên còn khớp sau khi lưu/đọc lại state). Trong bộ nhớ là đối tượng đóng băng. Câu hỏi merge
+// ghi evidenceId; merge/PR chỉ chạy khi bằng chứng hiện tại còn nguyên vẹn VÀ đúng là bằng chứng lúc hỏi.
+const canon = (x) => (Array.isArray(x) ? x.map(canon) : x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, canon(x[k])])) : x);
+const evidenceHash = (ev) => { const { id, ...rest } = ev; void id; return crypto.createHash('sha256').update(JSON.stringify(canon(JSON.parse(JSON.stringify(rest))))).digest('hex'); };
+const deepFreeze = (o) => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); Object.values(o).forEach(deepFreeze); } return o; };
+function sealEvidence(content) {
+  const plain = JSON.parse(JSON.stringify(content));
+  delete plain.id;
+  return deepFreeze({ ...plain, id: evidenceHash(plain) });
+}
+function evidenceIntact(ev) { return Boolean(ev && typeof ev.id === 'string' && ev.id === evidenceHash(ev)); }
+
 // v5.4 (hợp đồng bằng chứng): bằng chứng chặn merge/PR khi reviewer REJECT, hoặc test/review không gắn với đúng tree hiện
 // tại (test chạy trên tree khác tree được review, hay commit gốc đã khác). Trả { code, why } hoặc null.
 function evidenceBlock(run) {
   const ev = run.evidence;
   // Bằng chứng cũ (trước v5.4, không có verdict): không chặn merge do bạn chọn như trước, nhưng KHÔNG BAO GIỜ đủ để tự merge.
   if (!ev || !('verdict' in ev)) return null;
+  if (!evidenceIntact(ev)) return { code: 'stale_evidence', why: 'Bằng chứng đã bị sửa sau khi tạo (mã băm không khớp); cần test và review lại.' };
   if (ev.verdict === 'REJECT') return { code: 'review_rejected', why: `Reviewer độc lập trả REJECT${ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}.` };
+  // v5.4.1 (audit P1): UNKNOWN (reviewer không kết luận, kết luận không ở dòng cuối, review lỗi, tree đổi) không có Merge/PR.
+  if (ev.verdict !== 'ACCEPT') return { code: 'review_unknown', why: `Reviewer độc lập chưa kết luận ACCEPT (UNKNOWN${ev.reasons?.length ? `: ${ev.reasons.join('; ')}` : ''}).` };
   if (ev.tested && (!ev.test?.tree || ev.test.tree !== run.reviewedTree || (ev.test.base || null) !== (run.baseSha || null))) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
   return null;
 }
@@ -97,7 +113,6 @@ function mergeQuestion(run, { stale = false } = {}) {
   if (!run.reviewedTree) { recommend = 'revise'; why = 'Không tính được vân tay nhánh sau review nên không merge được; chạy tiếp để review lại.'; }
   else if (ev.mock) { recommend = 'discard'; why = 'Đây là lần chạy mô phỏng (chưa có agent thật), nhánh không có code thật.'; }
   else if (!ev.reviewOk) { recommend = 'revise'; why = 'Bước review bị lỗi nên chưa có ý kiến review.'; }
-  else if (ev.verdict && ev.verdict !== 'ACCEPT') { recommend = 'revise'; why = 'Reviewer chưa kết luận ACCEPT (UNKNOWN); bạn xem diff rồi chọn.'; }
   else if (ev.tested) { recommend = 'merge'; why = 'Test xanh và review đã chạy xong trên đúng nội dung này.'; }
   else why = 'Repo chưa có lệnh test nên mình không có bằng chứng code chạy đúng. Bạn xem diff rồi chọn.';
   return { kind: 'merge', text: `Nhánh ${run.branchName} đã xong. Bạn muốn làm gì?`, options, recommend, why, tree: run.reviewedTree || null };
@@ -175,4 +190,4 @@ function brief(tasks, { since = null, usage = null } = {}) {
   return lines.join('\n');
 }
 
-module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, brief, oneLine };
+module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, sealEvidence, evidenceIntact, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, brief, oneLine };
