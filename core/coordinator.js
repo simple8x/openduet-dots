@@ -7,7 +7,10 @@
 //   /fix ...                 -> sửa nhanh, bỏ bước lập kế hoạch
 //   còn lại                  -> việc (lập kế hoạch, code, test, review)
 //   @repo ở đầu              -> chọn repo (mặc định: repo mặc định, hoặc repo duy nhất)
+// v5.4: ý định hiểu từ hội thoại (core/taskspec.js): đọc/sửa/nghiên cứu/theo dõi/mục tiêu nhiều việc. Ý định mơ hồ KHÔNG
+// mặc định sửa code: thành câu hỏi cho bạn. /work, /goal, /watch là cú pháp rõ thêm vào.
 const T = require('./tasks');
+const TS = require('./taskspec');
 
 function parse(text) {
   let s = String(text || '').trim();
@@ -17,16 +20,25 @@ function parse(text) {
   if (m) { followUp = m[1]; s = s.slice(m[0].length); }
   m = /^@([\w.-]+)\s*/.exec(s);
   if (m) { repo = m[1]; s = s.slice(m[0].length); }
-  let kind = 'work';
-  if (s.startsWith('?')) { kind = 'ask'; s = s.slice(1); }
-  else if ((m = /^\/(ask|research|fix)\b\s*/.exec(s))) { kind = m[1]; s = s.slice(m[0].length); }
-  return { followUp, repo, kind, text: s.trim() };
+  const c = TS.classify(s);
+  return { followUp, repo, kind: c.kind, intent: c.intent, explicit: c.explicit, text: c.text };
 }
+
+const INTENT_Q = (text) => ({
+  kind: 'intent', text: `Mình chưa rõ bạn muốn đọc hay sửa: "${T.oneLine(text, 80)}"`,
+  options: [
+    { id: 'read', label: 'Chỉ đọc và trả lời', detail: 'Không sửa file nào.' },
+    { id: 'work', label: 'Sửa code', detail: 'Lập kế hoạch, sửa trong nhánh riêng, test và review trước khi hỏi bạn merge.' },
+    { id: 'research', label: 'Nghiên cứu', detail: 'Chỉ đọc, tìm hiểu rồi báo lại.' },
+  ],
+  recommend: 'read', why: 'Ý định mơ hồ thì mình không mặc định sửa code.', tree: null,
+});
+const budgetOf = (s) => { const m = /ngân sách\s+(\d{1,4})\s*(?:lần|runs?)/i.exec(s) || /budget\s+(\d{1,4})\s*runs?/i.exec(s); return m ? { maxRuns: Number(m[1]) } : null; };
 
 class Coordinator {
   // git: { inspect(cwd) } đo repo thật lúc tạo việc (đường dẫn thật, danh tính, nhánh) để Gate so về sau.
-  constructor({ getRepos, getSettings, getTask, addTask, worker, git }) {
-    Object.assign(this, { getRepos, getSettings, getTask, addTask, worker, git });
+  constructor({ getRepos, getSettings, getTask, addTask, worker, git, goals = null, watch = null }) {
+    Object.assign(this, { getRepos, getSettings, getTask, addTask, worker, git, goals, watch });
   }
 
   resolveRepo(name) {
@@ -49,6 +61,7 @@ class Coordinator {
     const now = this.git.inspect(repo.cwd);
     const task = T.newTask({ objective, kind, repoId: repo.id, baseBranch: now.branch || null, origin, state, parentId, proposalKey, title });
     Object.assign(task, { repoCwd: now.cwd, repoIdentity: now.identity }, extra);
+    if (!task.spec) task.spec = TS.buildSpec({ text: objective, intent: { ask: 'read', research: 'research', fix: 'fix', work: 'work', goal: 'goal' }[kind], repoId: repo.id });
     if (firstUpdate) T.addUpdate(task, firstUpdate);
     this.addTask(task);
     return task;
@@ -59,10 +72,30 @@ class Coordinator {
     if (!p.text) throw Object.assign(new Error('Tin nhắn trống.'), { status: 400 });
     if (p.followUp) return this.followUp(p.followUp, p.text);
     const repo = this.resolveRepo(p.repo);
+    if (p.intent === 'ambiguous') {
+      const task = this.createTask({ objective: p.text, kind: 'ask', repo, state: 'needs_you', extra: { spec: TS.buildSpec({ text: p.text, intent: 'ambiguous', repoId: repo.id }) } });
+      this.worker.setQuestion(task, INTENT_Q(p.text));
+      T.addUpdate(task, `Cần bạn: ${task.question.text}`);
+      this.worker.onChange(task);
+      return { reply: `${task.question.text}. Chọn: đọc, sửa code, hay nghiên cứu.`, taskId: task.id };
+    }
+    if (p.intent === 'watch' && this.watch) {
+      const task = this.createTask({ objective: p.text, kind: 'ask', repo, state: 'working', extra: { spec: TS.buildSpec({ text: p.text, intent: 'watch', repoId: repo.id }), watch: true } });
+      return this.watch.start(task, repo);
+    }
+    if (p.intent === 'goal' && this.goals) {
+      const children = TS.splitGoal(p.text);
+      const parent = this.createTask({ objective: p.text, kind: 'goal', repo, state: 'working', title: T.oneLine(p.text.split('\n')[0], 72), extra: { spec: TS.buildSpec({ text: p.text, intent: 'goal', repoId: repo.id }), budget: budgetOf(p.text) } });
+      if (!children.length) children.push({ text: p.text, deps: [] });
+      this.goals.plan(parent, children, (o) => this.createTask({ ...o, repo }));
+      this.worker.onChange(parent);
+      this.goals.tick();
+      return { reply: `Mình nhận mục tiêu và chia thành ${children.length} việc con: ${parent.title}`, taskId: parent.id };
+    }
     const task = this.createTask({ objective: p.text, kind: p.kind, repo });
     this.worker.start(task);
     if (task.state === 'stopped') return { reply: `Chưa bắt đầu được "${task.title}": ${task.blocked?.reason || 'lỗi không rõ'}`, taskId: task.id };
-    const verb = { ask: 'Mình tìm câu trả lời', research: 'Mình bắt đầu nghiên cứu', fix: 'Mình sửa luôn', work: 'Mình bắt đầu' }[p.kind];
+    const verb = { ask: 'Mình tìm câu trả lời', research: 'Mình bắt đầu nghiên cứu', fix: 'Mình sửa luôn', work: 'Mình bắt đầu' }[p.kind] || 'Mình bắt đầu';
     return { reply: `${verb}: ${task.title}`, taskId: task.id };
   }
 
@@ -91,7 +124,7 @@ class Coordinator {
       return { reply: `Chạy tiếp với hướng dẫn của bạn: ${task.title}`, taskId: task.id };
     }
     const repo = this.resolveRepo(task.repoId);
-    const next = this.createTask({ objective: `${text}\n\n(Tiếp nối việc đã xong: ${task.title})`, kind: task.kind === 'research' ? 'ask' : task.kind, repo, parentId: task.id, title: text });
+    const next = this.createTask({ objective: `${text}\n\n(Tiếp nối việc đã xong: ${task.title})`, kind: task.kind === 'research' ? 'ask' : task.kind === 'goal' ? 'work' : task.kind, repo, parentId: task.id, title: text });
     this.worker.start(next);
     return { reply: `Việc cũ đã xong nên mình mở việc tiếp nối: ${next.title}`, taskId: next.id };
   }

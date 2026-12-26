@@ -4,8 +4,10 @@
 const crypto = require('crypto');
 const { scrubSecrets } = require('../redact');
 
-const STATES = ['proposed', 'working', 'needs_you', 'stopped', 'done'];
-const KINDS = ['work', 'fix', 'ask', 'research'];
+// v5.4: queued = việc con chờ việc nó phụ thuộc. Kết cục (outcome) tách khỏi trạng thái: done | failed | cancelled | blocked | unknown.
+const STATES = ['proposed', 'queued', 'working', 'needs_you', 'stopped', 'done'];
+const KINDS = ['work', 'fix', 'ask', 'research', 'goal'];
+const OUTCOMES = ['done', 'failed', 'cancelled', 'blocked', 'unknown'];
 const ORIGINS = ['user', 'schedule', 'checkin'];
 
 const newId = (p) => `${p}_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`;
@@ -21,7 +23,7 @@ function newTask({ objective, kind = 'work', repoId, baseBranch = null, origin =
   return {
     id: newId('task'), title: oneLine(title || obj, 72), objective: obj, kind, repoId, baseBranch, origin, state,
     question: null, blocked: null, steps: [], updates: [], answer: '', result: '', evidence: null,
-    parentId, proposalKey, createdAt: at, updatedAt: at, finishedAt: null, run: null,
+    parentId, proposalKey, createdAt: at, updatedAt: at, finishedAt: null, run: null, outcome: null, spec: null, deps: [], attempts: [],
   };
 }
 
@@ -40,8 +42,37 @@ function stateOfRun(status) {
 
 // Đề xuất chỉ dựa trên sự thật đo được (test có chạy không, review có lỗi không, có phải mô phỏng không),
 // không suy từ lời của agent.
+// v5.4 (hợp đồng bằng chứng): bằng chứng chặn merge/PR khi reviewer REJECT, hoặc test/review không gắn với đúng tree hiện
+// tại (test chạy trên tree khác tree được review, hay commit gốc đã khác). Trả { code, why } hoặc null.
+function evidenceBlock(run) {
+  const ev = run.evidence;
+  // Bằng chứng cũ (trước v5.4, không có verdict): không chặn merge do bạn chọn như trước, nhưng KHÔNG BAO GIỜ đủ để tự merge.
+  if (!ev || !('verdict' in ev)) return null;
+  if (ev.verdict === 'REJECT') return { code: 'review_rejected', why: `Reviewer độc lập trả REJECT${ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}.` };
+  if (ev.tested && (!ev.test?.tree || ev.test.tree !== run.reviewedTree || (ev.test.base || null) !== (run.baseSha || null))) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
+  return null;
+}
+// Bằng chứng đủ cho luật TỰ merge: test thật thoát 0 trên đúng tree được review, reviewer ACCEPT, không mô phỏng.
+// REJECT, UNKNOWN, mô phỏng hay chỉ "exit 0" của bước review đều KHÔNG đủ.
+function autoEvidenceOk(run) {
+  const ev = run.evidence;
+  return Boolean(ev && !ev.mock && ev.tested && ev.verdict === 'ACCEPT' && run.reviewedTree && ev.reviewTree === run.reviewedTree && ev.test && ev.test.exit === 0 && ev.test.command && !evidenceBlock(run));
+}
+
 function mergeQuestion(run, { stale = false } = {}) {
   const ev = run.evidence || {};
+  const blocked = stale ? null : evidenceBlock(run);
+  if (blocked) {
+    return {
+      kind: 'merge', text: `Nhánh ${run.branchName}: ${blocked.why}`,
+      options: [
+        { id: 'revise', label: 'Sửa tiếp', detail: 'Bạn ghi thêm hướng dẫn, agent sửa, test và review lại.' },
+        { id: 'retry', label: 'Test và review lại', detail: 'Chạy lại test và review trên đúng nội dung hiện tại.' },
+        { id: 'discard', label: 'Huỷ nhánh', detail: 'Xoá nhánh và mọi thay đổi. Không hoàn tác được.' },
+      ],
+      recommend: blocked.code === 'review_rejected' ? 'revise' : 'retry', why: 'Không merge hay tạo PR khi bằng chứng không đạt.', tree: run.reviewedTree || null, evidenceBlock: blocked.code,
+    };
+  }
   if (stale) {
     const moved = stale === 'target';
     return {
@@ -65,6 +96,7 @@ function mergeQuestion(run, { stale = false } = {}) {
   if (!run.reviewedTree) { recommend = 'revise'; why = 'Không tính được vân tay nhánh sau review nên không merge được; chạy tiếp để review lại.'; }
   else if (ev.mock) { recommend = 'discard'; why = 'Đây là lần chạy mô phỏng (chưa có agent thật), nhánh không có code thật.'; }
   else if (!ev.reviewOk) { recommend = 'revise'; why = 'Bước review bị lỗi nên chưa có ý kiến review.'; }
+  else if (ev.verdict && ev.verdict !== 'ACCEPT') { recommend = 'revise'; why = 'Reviewer chưa kết luận ACCEPT (UNKNOWN); bạn xem diff rồi chọn.'; }
   else if (ev.tested) { recommend = 'merge'; why = 'Test xanh và review đã chạy xong trên đúng nội dung này.'; }
   else why = 'Repo chưa có lệnh test nên mình không có bằng chứng code chạy đúng. Bạn xem diff rồi chọn.';
   return { kind: 'merge', text: `Nhánh ${run.branchName} đã xong. Bạn muốn làm gì?`, options, recommend, why, tree: run.reviewedTree || null };
@@ -142,4 +174,4 @@ function brief(tasks, { since = null, usage = null } = {}) {
   return lines.join('\n');
 }
 
-module.exports = { STATES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, planQuestion, failedQuestion, setQuestion, publicTask, brief, oneLine };
+module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, brief, oneLine };

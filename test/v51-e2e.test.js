@@ -63,7 +63,7 @@ test('v5.1 P0 idempotency: đồng thời cùng khoá chạy một lần; khác 
 test('v5.1 P0 Dừng tất cả: việc đang chờ merge không merge được khi dừng; giữ qua khởi động lại; Bật lại thì làm tiếp', OPT, async () => {
   const s = await boot(); const repo = makeRepo();
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
-  const t = await s.wait((await s.say('Việc X')).json.taskId, ['needs_you']);
+  const t = await s.wait((await s.say('/work Việc X')).json.taskId, ['needs_you']);
   assert.equal((await s.req('POST', '/api/stop_all')).status, 200);
   assert.equal((await s.answer(t, 'merge')).json.code, 'paused');
   await s.kill();
@@ -88,7 +88,7 @@ test('v5.1 P0 Dừng tất cả: việc đang chờ merge không merge được 
 test('v5.1 P1 mục tiêu thật (v5.3.2: kèm vô hiệu lần duyệt): đổi nhánh, đổi đường dẫn, đổi repo ở cùng đường dẫn -> từ chối; nhánh đích có commit mới -> test lại rồi mới merge', OPT, async () => {
   const s = await boot(); const repo = makeRepo();
   const rp = await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
-  let t = await s.wait((await s.say('Việc Y')).json.taskId, ['needs_you']);
+  let t = await s.wait((await s.say('/work Việc Y')).json.taskId, ['needs_you']);
   // v5.3.2 (B4): mỗi lần đích đổi (nhánh, đường dẫn, danh tính) thì lần duyệt đang chờ bị vô hiệu và hỏi lại; câu hỏi mới
   // trả lời khi đích vẫn lệch thì bị từ chối out_of_scope như trước.
   const reask = async (why) => { const x = await s.answer(t, 'merge'); assert.equal(x.json.code, 'approval_invalidated', why); t = { ...t, question: x.json.question }; return x; };
@@ -117,7 +117,7 @@ test('v5.1 P1 mục tiêu thật (v5.3.2: kèm vô hiệu lần duyệt): đổi
   assert.equal((await s.answer(t, 'merge')).status, 200, 'review mới trên nhánh đích hiện tại thì merge được');
   assert.ok(fs.existsSync(path.join(repo, 'new.txt')));
 
-  t = await s.wait((await s.say('Việc Z LAN-2')).json.taskId, ['needs_you']);
+  t = await s.wait((await s.say('/work Việc Z LAN-2')).json.taskId, ['needs_you']);
   const wt = worktreeOf(repo);
   const moved = `${repo}-cu`;
   fs.renameSync(repo, moved);

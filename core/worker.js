@@ -5,13 +5,15 @@
 const fs = require('fs');
 const gate = require('./gate');
 const T = require('./tasks');
+const TS = require('./taskspec');
 const crypto = require('crypto');
 
 function actionOf(choice, isolated) {
   return { merge: 'merge', pr: 'pr', discard: 'discard', revise: isolated ? 'work' : 'work_in_place', retry: isolated ? 'work' : 'work_in_place', approve: isolated ? 'work' : 'work_in_place' }[choice] || null;
 }
 // Bằng chứng tối thiểu để tự merge khi luật cho phép (PROPOSED: chờ chủ hệ thống chốt).
-const autoMergeOk = (run) => Boolean(run.evidence && run.evidence.tested && run.evidence.reviewOk && !run.evidence.mock && run.reviewedTree);
+// v5.4: tự merge chỉ khi bằng chứng đủ theo hợp đồng (xem T.autoEvidenceOk): test thật trên đúng tree + reviewer ACCEPT.
+const autoMergeOk = (run) => Boolean(run.evidence && run.evidence.reviewOk && T.autoEvidenceOk(run));
 const realOf = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
 const refuse = (code, error) => ({ status: 409, body: { error, code } });
 
@@ -93,6 +95,7 @@ class Worker {
   block(task, reason, code) {
     task.state = 'stopped';
     task.blocked = { reason: T.oneLine(reason, 200), code: code || null };
+    task.outcome = /in_doubt|unknown/.test(code || '') ? 'unknown' : 'blocked'; // v5.4
     task.question = null;
     T.addUpdate(task, `Dừng: ${reason}`);
     this.journal.append({ type: 'task_state', taskId: task.id, state: 'stopped', code });
@@ -121,12 +124,15 @@ class Worker {
     if (d.decision === 'deny') return this.block(task, d.reason, d.code);
     let run;
     try { run = this.orchestrator.createRun(this.channelFor(repo), task.objective, task.kind); } catch (err) { return this.block(task, err.message, 'start_failed'); }
+    if (task.spec) run.spec = task.spec; // v5.4: TaskSpec đi cùng run (reviewer đọc tiêu chí nghiệm thu, ràng buộc)
     run.taskId = task.id;
     run.autonomyMode = d.decision === 'pass' ? 'full_auto' : 'ask_each';
     task.gateCode = d.code;
     task.run = run;
     task.state = 'working';
     task.blocked = null;
+    task.outcome = null;
+    task.attempts = [...(task.attempts || []), { n: (task.attempts || []).length + 1, at: T.nowIso(), runId: run.id }]; // v5.4
     T.addUpdate(task, d.decision === 'pass' ? 'Bắt đầu làm.' : `Lập kế hoạch trước, sẽ hỏi bạn trước khi sửa (${d.code}).`);
     this.journal.append({ type: 'task_state', taskId: task.id, state: 'working', origin: task.origin });
     this.onChange(task);
@@ -153,6 +159,7 @@ class Worker {
       task.question = null;
       task.state = st;
       if (st === 'done') {
+        task.outcome = run.status === 'rejected' ? 'cancelled' : 'done'; // v5.4: kết cục tách khỏi trạng thái
         task.finishedAt ||= T.nowIso();
         task.answer = run.answer || task.answer;
         task.result = run.prUrl ? `PR: ${run.prUrl}` : (run.status === 'merged' ? `Đã merge ${run.branchName} vào ${run.baseBranch || 'nhánh hiện tại'}.` : (run.status === 'rejected' ? 'Đã huỷ.' : (run.summary || '')));
@@ -225,6 +232,8 @@ class Worker {
     if (this.orchestrator.busy.has(run.id)) return deny('busy', 'Tiến trình cũ chưa dừng hẳn, thử lại sau vài giây.');
     if (action === 'merge' || action === 'pr') {
       if (!ev?.tree) return deny('no_evidence', 'Chưa có vân tay nhánh đã review.');
+      const eb = T.evidenceBlock(run); // v5.4: REJECT hoặc bằng chứng không gắn đúng tree -> không merge/PR, kể cả bạn chọn
+      if (eb) return deny(eb.code, eb.why);
       let cur = null;
       try { cur = this.engine.worktreeTree(run); } catch { cur = null; }
       if (cur !== ev.tree) { run.staleTree = true; return deny('stale_target', 'Nội dung nhánh đã đổi sau khi test và review.'); }
@@ -260,6 +269,19 @@ class Worker {
     if (questionId !== q.id) return { status: 409, body: { error: 'Câu hỏi đã thay đổi, hãy xem câu hỏi mới.', code: 'stale_question', question: q } };
     // v5.3.1: duyệt dùng một lần (consume-once): đang/đã xử lý một câu trả lời cho câu hỏi này thì từ chối câu thứ hai.
     if (q.consumed) return { status: 409, body: { error: 'Câu hỏi này đã được trả lời.', code: 'approval_consumed' } };
+    // v5.4: ý định mơ hồ -> bạn chọn đọc hay sửa. Chỉ lời chọn của bạn biến việc thành việc sửa code; Gate vẫn quyết quyền.
+    if (q.kind === 'intent') {
+      const intent = { read: 'read', work: 'work', research: 'research' }[choice];
+      if (!intent || !q.options.some((o) => o.id === choice)) return { status: 400, body: { error: 'Lựa chọn không có trong câu hỏi.', code: 'bad_choice' } };
+      q.consumed = true; this.persistApproval();
+      this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: `intent_${choice}`, by: 'user' });
+      task.kind = { read: 'ask', work: 'work', research: 'research' }[intent];
+      if (task.spec) task.spec = { ...TS.buildSpec({ text: task.spec.objective, intent, repoId: task.repoId }) };
+      task.question = null; task.state = 'working';
+      T.addUpdate(task, `Bạn chọn: ${q.options.find((o) => o.id === choice).label}.`);
+      this.start(task);
+      return { status: 200, body: { ok: true } };
+    }
     // v5.3.1: vô hiệu ngay khi bối cảnh đổi; hỏi lại với bối cảnh mới.
     {
       const now = this.approvalContext(task);
@@ -283,6 +305,8 @@ class Worker {
     }
     if (!q.options.some((o) => o.id === choice)) {
       // Lựa chọn bị lọc vì ngoài phạm vi lúc hỏi: đo lại mục tiêu thật để trả đúng lý do, không phải "không có lựa chọn".
+      const eb = ['merge', 'pr'].includes(choice) && task.run ? T.evidenceBlock(task.run) : null; // v5.4
+      if (eb) return refuse(eb.code, eb.why);
       if (q.allOptions?.includes(choice)) { const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); if (d.decision === 'deny') return refuse(d.code, d.reason); }
       return { status: 400, body: { error: 'Lựa chọn không có trong câu hỏi.', code: 'bad_choice' } };
     }
@@ -327,14 +351,15 @@ class Worker {
     if (choice === 'revise' && q.kind === 'plan') { run.notes.push(text); this.orchestrator.startPlanning(run); }
     else if (choice === 'revise' || choice === 'retry') this.resumeRun(task, text);
     if (choice === 'cancel') { run.status = 'rejected'; run.finishedAt = T.nowIso(); this.orchestrator.onRunUpdate(run); }
-    if (choice === 'close') { task.state = 'done'; task.finishedAt = T.nowIso(); task.result = 'Đã đóng.'; T.addUpdate(task, 'Bạn đã đóng việc.'); this.onChange(task); }
+    if (choice === 'close') { task.outcome = q.kind === 'failed' ? 'failed' : 'cancelled'; task.state = 'done'; task.finishedAt = T.nowIso(); task.result = 'Đã đóng.'; T.addUpdate(task, 'Bạn đã đóng việc.'); this.onChange(task); }
     return { status: 200, body: { ok: true } };
   }
 
   resumeRun(task, note) {
     const repo = this.getRepo(task.repoId);
     if (!repo) throw Object.assign(new Error('Repo của việc này không còn trong cấu hình.'), { status: 409 });
-    Object.assign(task, { autoTried: false, autoPending: false, blocked: null });
+    Object.assign(task, { autoTried: false, autoPending: false, blocked: null, outcome: null });
+    task.attempts = [...(task.attempts || []), { n: (task.attempts || []).length + 1, at: T.nowIso(), note: T.oneLine(note || '', 80) }]; // v5.4
     T.addUpdate(task, note ? `Làm tiếp với hướng dẫn: ${note}` : 'Chạy lại.');
     this.orchestrator.resume(task.run, this.channelFor(repo), note);
   }
@@ -414,6 +439,7 @@ class Worker {
         t.question = null;
         t.state = 'stopped';
         t.blocked = { code: 'approval_in_doubt', reason: 'Lần duyệt trước có kết quả chưa xác định; không thực hiện lại.' };
+        t.outcome = 'unknown'; // v5.4: không rõ kết quả khác hẳn xong/lỗi; việc phụ thuộc không chạy tiếp
         if (r) { r.status = 'stopped'; for (const s of r.steps || []) if (s.status === 'running') s.status = 'stopped'; }
         Object.assign(t, { autoPending: false, effectInFlight: false });
         continue;

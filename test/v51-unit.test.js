@@ -39,7 +39,8 @@ function world({ rules = [{ class: 'shared', mode: 'allow' }], inspect, headOf }
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
   const run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'openduet/x', worktreePath: dir, useWorktree: true,
-    steps: [], notes: [], evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 'TREE' };
+    // v5.4: bằng chứng đủ hợp đồng (test thật trên đúng tree + reviewer ACCEPT) thì luật mới cho tự merge.
+    steps: [], notes: [], evidence: { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 'TREE', base: null }, reviewTree: 'TREE' }, reviewedTree: 'TREE' };
   task.run = run;
   w.worker = new Worker({ orchestrator, engine, git, getRepo: (id) => (id === repo.id ? repo : null), getRules: () => rules, getTask: (id) => (id === task.id ? task : null),
     journal: { append: (e) => w.journal.push(e) }, onChange() {}, isPaused: () => w.paused, epoch: () => w.gen, trustOk: (r) => r.trust === 'trusted' });

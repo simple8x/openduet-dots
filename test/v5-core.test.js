@@ -111,7 +111,11 @@ test('v5 đề xuất: chỉ từ sự thật đo được, không từ lời ag
   assert.deepEqual(stale.options.map((o) => o.id), ['retry', 'revise', 'discard'], 'v5.1: thêm "Test và review lại", vẫn không có Merge/PR');
   assert.equal(T.mergeQuestion({ ...run({}), baseBranch: null }).options.some((o) => o.id === 'pr'), false, 'không có nhánh đích thì không có PR');
   assert.equal(T.failedQuestion({ summary: 'x', noProgress: true }).recommend, 'revise');
-  assert.equal(autoMergeOk({ evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 't' }), true);
+  // v5.4 (hợp đồng bằng chứng): bằng chứng cũ không gắn tree/lệnh và không có kết luận reviewer KHÔNG đủ để tự merge.
+  assert.equal(autoMergeOk({ evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 't' }), false);
+  const full = (o = {}) => ({ evidence: { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 't', base: 'b' }, reviewTree: 't', ...o }, reviewedTree: 't', baseSha: 'b' });
+  assert.equal(autoMergeOk(full()), true);
+  for (const [k, o] of [['REJECT', { verdict: 'REJECT' }], ['UNKNOWN', { verdict: 'UNKNOWN' }], ['mock', { mock: true }], ['test tree khác', { test: { command: 'npm test', exit: 0, tree: 'x', base: 'b' } }], ['commit gốc khác', { test: { command: 'npm test', exit: 0, tree: 't', base: 'z' } }], ['không có lệnh', { test: { command: null, exit: 0, tree: 't', base: 'b' } }], ['review tree khác', { reviewTree: 'x' }]]) assert.equal(autoMergeOk(full(o)), false, k);
   assert.equal(autoMergeOk({ evidence: { tested: false, reviewOk: true, mock: false }, reviewedTree: 't' }), false);
   assert.equal(actionOf('approve', false), 'work_in_place');
   assert.equal(actionOf('cancel', true), null);
@@ -135,10 +139,13 @@ test('v5 trạng thái: run v4 -> task; brief liệt kê việc cần bạn kèm
 });
 
 test('v5 coordinator.parse: cú pháp rõ ràng, không đoán', () => {
-  assert.deepEqual(parse('?vì sao lỗi'), { followUp: null, repo: null, kind: 'ask', text: 'vì sao lỗi' });
-  assert.deepEqual(parse('#task_ab12 @web /research so sánh'), { followUp: 'task_ab12', repo: 'web', kind: 'research', text: 'so sánh' });
-  assert.equal(parse('/fixture abc').kind, 'work', '/fix phải là cả từ');
-  assert.equal(parse('làm X').kind, 'work');
+  const pick = (p) => ({ followUp: p.followUp, repo: p.repo, kind: p.kind, text: p.text });
+  assert.deepEqual(pick(parse('?vì sao lỗi')), { followUp: null, repo: null, kind: 'ask', text: 'vì sao lỗi' });
+  assert.deepEqual(pick(parse('#task_ab12 @web /research so sánh')), { followUp: 'task_ab12', repo: 'web', kind: 'research', text: 'so sánh' });
+  assert.notEqual(parse('/fixture abc').kind, 'fix', '/fix phải là cả từ');
+  // v5.4: ý định mơ hồ không còn mặc định là sửa code (trước đây "làm X" -> work).
+  assert.equal(parse('làm X').intent, 'ambiguous'); assert.equal(parse('làm X').kind, null);
+  assert.equal(parse('sửa lỗi X').kind, 'work');
 });
 
 test('v5 proactive: không đặt giờ thì không chạy; mốc đã chạy không chạy lại; giờ sai bị từ chối', async () => {

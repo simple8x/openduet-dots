@@ -53,7 +53,7 @@ test('v5.2 P0 sandbox: strict + bwrap cấu hình sai (bỏ qua cách ly): tự 
   assert.equal((await s.task((await s.say('@u /fix x')).json.taskId)).blocked.code, 'sandbox_required');
   const t = makeRepo(root); const dump = path.join(tmp('od52-env-'), 'env.txt');
   await s.repo({ name: 't', cwd: t, trust: 'trusted', testCmd: `env > ${dump}; test -f new.txt` });
-  const task = await s.wait((await s.say('@t Việc tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
+  const task = await s.wait((await s.say('@t /work Việc tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
   assert.equal(task.state, 'needs_you', JSON.stringify(task.blocked || task.question));
   const env = fs.readFileSync(dump, 'utf8');
   assert.doesNotMatch(env, /SENTINEL-/, 'không biến bí mật nào của host tới lệnh test');
@@ -71,7 +71,7 @@ test('v5.2 P0 sandbox thật: ghi ra ngoài workspace, ghi vào mã app, kết n
   fs.writeFileSync(outside, 'GOC');
   const before = fs.readFileSync(appFile);
   await s.repo({ name: 'u', cwd: repo, trust: 'trusted', testCmd: `echo X > ${outside}; echo X >> ${appFile}; (exec 3<>/dev/tcp/127.0.0.1/${s.port}) 2>/dev/null && echo NET > net.txt; test -f new.txt` });
-  const t = await s.wait((await s.say('@u Việc')).json.taskId, ['needs_you', 'stopped', 'done']);
+  const t = await s.wait((await s.say('@u /work Việc')).json.taskId, ['needs_you', 'stopped', 'done']);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'GOC');
   assert.deepEqual(fs.readFileSync(appFile), before);
   assert.ok(t);

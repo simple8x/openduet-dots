@@ -99,7 +99,7 @@ test('v5.3 nghiệm thu 4, 5, 6 (bubblewrap thật): không đọc được file
       }),
     });
     await s.repo({ name: 'p', cwd: repo, trust: 'trusted', testCmd: `${NODE} probe.js; test -f new.txt` });
-    const t = await s.wait((await s.say('@p Việc thử cách ly')).json.taskId, ['needs_you', 'stopped', 'done']);
+    const t = await s.wait((await s.say('@p /work Việc thử cách ly')).json.taskId, ['needs_you', 'stopped', 'done']);
     const wt = worktreeOf(repo);
     assert.ok(wt && fs.existsSync(path.join(wt, 'res.json')), `lệnh test đã chạy trong sandbox (${t.state})\n${await logs(s, t)}`);
     const res = JSON.parse(fs.readFileSync(path.join(wt, 'res.json'), 'utf8'));
@@ -147,7 +147,7 @@ test('v5.3 nghiệm thu 10 (tách mạng): repo không tin cậy + agent API: ag
     const js = `const s=require('net').connect(${m.port},'127.0.0.1');s.on('connect',()=>{require('fs').writeFileSync('net.txt','OPEN');s.destroy()});s.on('error',(e)=>require('fs').writeFileSync('net.txt',e.code))`;
     await s.repo({ name: 'u', cwd: repo, trust: 'untrusted', roles: { planner: api, coder: api, reviewer: api }, models: { planner: 'm', coder: 'm', reviewer: 'm' }, apiMaxTurns: 3, testCmd: `${NODE} -e ${JSON.stringify(js)}; test -f new.txt` });
     assert.deepEqual((await s.state()).security.untrustedBlocked, [], 'repo không tin cậy dùng agent API: được phép');
-    const t = await s.wait((await s.say('@u Việc không tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
+    const t = await s.wait((await s.say('@u /work Việc không tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
     assert.notEqual(t.blocked?.code, 'sandbox_required', JSON.stringify(t.blocked));
     assert.ok(m.calls.length >= 1, 'agent đã gọi được model giả');
     const wt = worktreeOf(repo);

@@ -184,7 +184,7 @@ test('v5.3.2 B1 (bubblewrap thật): agent trong worktree và ở repo gốc kh�
 test('v5.3.2 B6: agent không đổi gì nhưng để lại tiến trình nền (setsid) định ghi sau: tiến trình bị diệt khi agent thoát, trước khi kiểm và xoá worktree; không ghi được gì sau đó', { ...OPT, skip: (IS_ROOT && 'chạy bằng tài khoản thường') || (!BWRAP && 'cần bubblewrap (hàng rào pid namespace)') || false }, async () => {
   const s = await boot(); const repo = makeRepo(); await s.repo({ cwd: repo });
   const marker = path.join(tmp(), 'late.txt');
-  const t = await s.wait((await s.say(`Việc LINGER:${marker}`)).json.taskId, ['done', 'needs_you', 'failed']);
+  const t = await s.wait((await s.say(`/work Việc LINGER:${marker}`)).json.taskId, ['done', 'needs_you', 'failed']);
   assert.equal(t.state, 'done', JSON.stringify(t.updates?.slice(-2)));
   assert.equal(t.diffStat, '', 'không có thay đổi');
   assert.equal(worktreeOf(repo), undefined, 'worktree đã xoá sau khi xác minh');
@@ -196,7 +196,7 @@ test('v5.3.2 B6: agent không đổi gì nhưng để lại tiến trình nền 
 test('v5.3.2 B6: không có sandbox (không có hàng rào) -> không xoá worktree/nhánh dù không đổi gì; tiến trình nền đúng là còn sống (lý do phải giữ)', { ...OPT, skip: (IS_ROOT && 'chạy bằng tài khoản thường') || false }, async () => {
   const s = await boot({ env: { OPENDUET_SANDBOX: 'off' } }); const repo = makeRepo(); await s.repo({ cwd: repo });
   const marker = path.join(tmp(), 'late.txt');
-  const t = await s.wait((await s.say(`Việc LINGER:${marker}`)).json.taskId, ['done', 'needs_you', 'failed']);
+  const t = await s.wait((await s.say(`/work Việc LINGER:${marker}`)).json.taskId, ['done', 'needs_you', 'failed']);
   assert.equal(t.state, 'needs_you', 'việc lỗi, chờ bạn');
   assert.match(JSON.stringify(t.updates), /không chặn được tiến trình con/);
   assert.ok(worktreeOf(repo), 'worktree còn'); assert.match(git(repo, 'branch', '--list', 'od/*'), /od\//, 'nhánh còn');
@@ -440,7 +440,7 @@ exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-
     assert.equal(sec.json.security?.sandbox?.verified, true, JSON.stringify(sec.json.security?.sandbox?.check) + s.log.slice(-1200));
     assert.equal(sec.json.security?.sandbox?.untrustedAllowed, true);
     await s.repo({ cwd: path.join(repos, 'demo') });
-    const t = await s.wait((await s.say('Việc B3 dịch vụ')).json.taskId, ['needs_you', 'failed', 'done']);
+    const t = await s.wait((await s.say('/work Việc B3 dịch vụ')).json.taskId, ['needs_you', 'failed', 'done']);
     assert.equal(t.question?.kind, 'merge', s.log.slice(-1200) + JSON.stringify(t.updates?.slice(-3)));
     const m = await s.answer(t, 'merge'); assert.equal(m.status, 200, m.text)
     await until(() => fs.existsSync(path.join(repos, 'demo', 'new.txt')), 'merge vào bản clone');

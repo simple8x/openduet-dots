@@ -55,7 +55,8 @@ const go = () => {
     else fs.writeFileSync('new.txt', 'NEW ' + (has('LAN-2') ? 'LAN-2 (lan 2)' : 'LAN-1') + '\\n');
     console.log('coded');
   } else if (has('Chỉ trả lời câu hỏi')) console.log('TRA-LOI ' + (has('PR #7') ? 'PR7' : ''));
-  else if (has('Code Reviewer')) console.log('REVIEW-OK');
+  // v5.4: reviewer trả kết luận có cấu trúc. REJECTME -> REJECT; UNSURE -> không có dòng VERDICT (UNKNOWN).
+  else if (has('Code Reviewer')) console.log(has('REJECTME') ? 'Thiếu xử lý lỗi.\\nVERDICT: REJECT' : has('UNSURE') ? 'REVIEW-OK' : 'REVIEW-OK\\nVERDICT: ACCEPT');
   process.exit(0);
 };
 // v5.3: chỉ dùng mốc dự phòng 700 ms khi chưa nhận byte stdin nào; đang nhận dở thì chờ 'end' (tránh đọc prompt thiếu khi máy chậm).

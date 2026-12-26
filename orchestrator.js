@@ -179,12 +179,13 @@ function createWorktree(repoCwd, runId) {
 }
 
 // Chụp toàn bộ cây file hiện tại (kể cả file mới) thành một tree, không đụng index thật.
+// v5.4 (hợp đồng bằng chứng dựa trên vân tay tree): KHÔNG chép index thật (index chép có mtime mới nên git tin stat và
+// bỏ sót file bị ghi đè cùng độ dài, cùng mtime). Dựng index tạm từ HEAD (không có stat) để băm lại mọi file.
 function snapshotTree(cwd) {
   const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
   try {
-    const realIndex = path.resolve(cwd, runGit(cwd, ['rev-parse', '--git-path', 'index']));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
     const env = { GIT_INDEX_FILE: tmpIndex };
+    runGit(cwd, ['read-tree', tryGit(cwd, ['rev-parse', '--verify', 'HEAD']) || EMPTY_TREE], env);
     runGit(cwd, ['add', '-A'], env);
     return runGit(cwd, ['write-tree'], env);
   } finally {
@@ -203,6 +204,29 @@ function saveCheckpoint(run, step) {
 function restoreCheckpoint(run, step) {
   runGit(run.worktreePath, ['add', '-A']); // để read-tree xoá được cả file mới tạo sau điểm này
   runGit(run.worktreePath, ['read-tree', '--reset', '-u', `${step.checkpoint}^{tree}`]);
+}
+
+function reviewPrompt(run, ev, isMock) {
+  const spec = run.spec || {};
+  return [
+    'Bạn là Code Reviewer độc lập. Chỉ đọc, không sửa file. Bạn không thấy hội thoại hay ghi chú của người viết code.',
+    `Mục tiêu: ${run.goal}`,
+    spec.acceptance?.length ? `Tiêu chí nghiệm thu:\n- ${spec.acceptance.join('\n- ')}` : '',
+    spec.constraints?.length ? `Ràng buộc:\n- ${spec.constraints.join('\n- ')}` : '',
+    `Bằng chứng test: ${ev && !ev.mock ? `lệnh "${ev.command}" thoát ${ev.exit} trên tree ${ev.tree || '?'}` : (isMock ? 'MÔ PHỎNG (không phải bằng chứng)' : 'KHÔNG CÓ (repo chưa có lệnh test)')}`,
+    `Diff stat:\n${run.diffStat || '(trống)'}`,
+    `Diff:\n${clip(run.diffPreview, 6000)}`,
+    'Trả lời tối đa 6 dòng. Dòng cuối BẮT BUỘC đúng một trong: "VERDICT: ACCEPT", "VERDICT: REJECT", "VERDICT: UNKNOWN". Không chắc thì UNKNOWN.',
+  ].filter(Boolean).join('\n\n');
+}
+
+// Kết luận reviewer: chỉ nhận dòng "VERDICT: X" CUỐI CÙNG có X thuộc tập cho phép; nhiều kết luận mâu thuẫn hay không có -> UNKNOWN.
+function parseVerdict(text) {
+  const found = [...String(text || '').matchAll(/^\s*VERDICT:\s*(ACCEPT|REJECT|UNKNOWN)\s*$/gmi)].map((m) => m[1].toUpperCase());
+  const set = new Set(found);
+  if (!found.length) return { verdict: 'UNKNOWN', reasons: ['reviewer không trả kết luận có cấu trúc'] };
+  if (set.size > 1) return { verdict: 'UNKNOWN', reasons: ['reviewer trả nhiều kết luận mâu thuẫn'] };
+  return { verdict: found[0], reasons: [] };
 }
 
 function clip(text, max) {
@@ -540,8 +564,15 @@ class Orchestrator {
 
   resolveAgent(requested) {
     const installed = (id) => this.agents.some((a) => a.id === id && a.installed);
-    if (requested && requested !== 'auto' && installed(requested)) return requested;
-    return ['claude', 'codex', 'opencode', 'gemini'].find(installed) || 'mock';
+    // v5.4: agent bạn chọn rõ mà không có thì báo lỗi, KHÔNG tự chuyển sang agent khác hay mô phỏng.
+    if (requested && !['auto', 'mock'].includes(requested)) {
+      if (installed(requested)) return requested;
+      throw new Error(`Agent "${requested}" bạn chọn chưa cài trên máy này; không tự chuyển sang agent khác hay mô phỏng.`);
+    }
+    if (requested === 'mock') return 'mock'; // mô phỏng chỉ khi bạn chọn rõ
+    const found = ['claude', 'codex', 'opencode', 'gemini'].find(installed);
+    if (!found) throw new Error('Không có agent nào cài trên máy này (claude, codex, opencode, gemini); không tự chạy mô phỏng. Cài agent, dùng agent API, hoặc chọn rõ "mock" để chạy thử.');
+    return found;
   }
 
   // Phần cấu hình lấy từ Dot; được đọc lại khi chạy tiếp để dùng key/model/lệnh test mới.
@@ -961,7 +992,7 @@ class Orchestrator {
     if (run.worktreePath && !fs.existsSync(run.worktreePath)) throw new Error('Nhánh cô lập của run này không còn trên đĩa.');
     if (!run.worktreePath && run.branchName) throw new Error('Nhánh cô lập của run này đã được dọn.');
     // Đổi trạng thái ngay: runPlan bỏ qua run đang "stopped".
-    Object.assign(run, { evidence: null, reviewedTree: null, staleTree: false });
+    Object.assign(run, { evidence: null, reviewedTree: null, staleTree: false, testEvidence: null });
     Object.assign(run, this.settingsFrom(channel), { status: 'running', summary: '', finishedAt: null, notes: [...(run.notes || []), ...(note ? [note] : [])] });
 
     if (run.kind === 'ask') return this.startAsk(run);
@@ -1074,6 +1105,7 @@ class Orchestrator {
       if (res.code !== 0) return this.failRun(run, `Bước "${step.title}" bị lỗi: ${res.error || `mã ${res.code}`}`);
     }
 
+    run.testEvidence = null; // v5.4: bằng chứng test chỉ của lần chạy này
     const tested = Boolean(run.testCmd) || isMock;
     if (tested && !(await this.testAndFix(run))) {
       if (run.status === 'stopped') return;
@@ -1096,20 +1128,25 @@ class Orchestrator {
       }
     }
 
+    // v5.4 (reviewer độc lập): ngữ cảnh riêng, KHÔNG có hội thoại, ghi chú hay tóm tắt của writer; chỉ mục tiêu, tiêu chí
+    // nghiệm thu, diff và bằng chứng test đo được. Kết luận có cấu trúc: VERDICT: ACCEPT | REJECT | UNKNOWN.
+    const ev0 = run.testEvidence || null;
+    const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer);
-    const rev = await this.runStep(run, review, [
-      `Bạn là Code Reviewer. Chỉ đọc, không sửa file.`,
-      `Mục tiêu: ${run.goal}`,
-      `Trạng thái test: ${tested ? 'PASS' : 'CHƯA CHẠY (kênh không cấu hình lệnh test)'}`,
-      `Diff stat:\n${run.diffStat || '(trống)'}`,
-      `Diff:\n${clip(run.diffPreview, 6000)}`,
-      `Hãy review ngắn gọn (tối đa 5 dòng): rủi ro, điểm tốt, có nên merge hay không.`,
-    ].join('\n\n'));
+    const rev = await this.runStep(run, review, reviewPrompt(run, ev0, isMock));
     if (run.status === 'stopped') return;
     run.summary = rev.stdout.trim().split('\n').slice(-5).join('\n').slice(0, 480);
-    // Bằng chứng cho đề xuất và cho luật tự merge (v4.9): chỉ là sự thật đo được, không suy từ lời của reviewer.
-    run.evidence = { tested: Boolean(run.testCmd) && !isMock, reviewOk: rev.code === 0, mock: isMock };
     run.reviewedTree = run.worktreePath ? tryWorktreeTree(run) : null;
+    // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
+    // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
+    const verdict = rev.code === 0 && preTree === run.reviewedTree ? parseVerdict(rev.stdout) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
+    run.evidence = {
+      tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
+      reviewOk: rev.code === 0, mock: isMock,
+      verdict: verdict.verdict, reasons: verdict.reasons,
+      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, base: ev0.base } : null,
+      reviewTree: run.reviewedTree, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
+    };
     run.staleTree = false;
 
     const notes = [
@@ -1131,7 +1168,11 @@ class Orchestrator {
       const test = this.addStep(run, 'tester', attempt === 1 ? 'Chạy kiểm thử' : `Chạy lại kiểm thử (lần ${attempt})`, run.testCmd ? 'shell' : 'mock', { attempt });
       const res = await this.runStep(run, test);
       if (run.status === 'stopped') return false;
-      if (res.code === 0) return true;
+      if (res.code === 0) {
+        // v5.4 (hợp đồng bằng chứng): kết quả test gắn với ĐÚNG tree, commit gốc và lệnh đã chạy. Mock không phải bằng chứng.
+        run.testEvidence = { command: run.testCmd || null, exit: 0, mock: !run.testCmd, tree: treeOf(), base: run.baseSha || null, at: nowIso() };
+        return true;
+      }
       if (attempt > run.maxRetries || run.noProgress) return false;
       const before = treeOf();
 
@@ -1175,6 +1216,8 @@ module.exports = {
   worktreeTree,
   cleanupWorktree,
   getWorkDiff, // v5.3.1: xuất để test hồi quy E1
+  snapshotTree,
+  parseVerdict,
   unchangedVerified,
   clampRetries,
   safeReason,

@@ -141,6 +141,7 @@ const T = require('./core/tasks');
 const git = require('./core/git');
 const { Worker } = require('./core/worker');
 const { Coordinator } = require('./core/coordinator');
+const { Goals } = require('./core/goals');
 const { connectors } = require('./core/connectors');
 const { Proactive, validTimes, dueSlot, HHMM } = require('./core/proactive');
 // v5.3.1 (E2): server chạy bằng root mà không hạ quyền được cho sandbox -> không khởi động (fail-closed).
@@ -318,9 +319,13 @@ function onTaskChange(task) {
   if (task.state === 'done') postChat('claude', task.answer ? `${task.title}\n\n${task.answer}` : `${task.title}: ${task.result || 'xong.'}`, task.id);
   if (task.state === 'stopped' && task.blocked) postChat('claude', `${task.title}: dừng vì ${task.blocked.reason}`, task.id);
 }
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow] });
+// v5.4: mục tiêu nhiều việc con được đánh giá lại khi một việc đổi trạng thái (không lồng nhau, xem core/goals.js).
+let goals = null;
+const onTaskChangeAll = (task) => { onTaskChange(task); if (goals && (task.parentId || task.kind === 'goal')) setImmediate(() => goals.tick()); };
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow] });
+goals = new Goals({ getTasks: () => state.tasks, getTask, worker, onChange: onTaskChangeAll, journal });
 const coordinator = new Coordinator({
-  getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git,
+  getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git, goals,
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
 });
 worker.recover(state.tasks);
@@ -803,6 +808,8 @@ async function startServer() {
     if (RUN_MODE === 'production' && !SANDBOX_CHECK.verified) throw new Error(`Strict production: tự kiểm cách ly không đạt: ${SANDBOX_CHECK.error || SANDBOX_CHECK.failed?.join(', ')}`);
   }
   server.listen(PORT, HOST, onListen);
+  // v5.4: sau khởi động lại, việc con đang chờ phụ thuộc được đánh giá lại (việc đã dừng/không rõ kết quả không tự chạy lại).
+  goals.tick();
 }
 startServer().catch((err) => die(`Không khởi động được: ${err.message}`));
 function onListen() {

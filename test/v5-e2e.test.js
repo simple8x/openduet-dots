@@ -63,7 +63,7 @@ test('v5 e2e: luật shared=allow -> tự merge khi đủ bằng chứng; luật
   const rp = await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
   assert.equal((await s.req('POST', '/api/memory/rules', { class: 'outbound', mode: 'allow' })).status, 400, 'push/PR không bao giờ được cho phép tự làm');
   const allow = (await s.req('POST', '/api/memory/rules', { class: 'shared', mode: 'allow', repoId: rp.id, text: 'tự merge repo này' })).json;
-  let t = await s.wait((await s.say('Việc A')).json.taskId, ['done', 'needs_you']);
+  let t = await s.wait((await s.say('/work Việc A')).json.taskId, ['done', 'needs_you']);
   assert.equal(t.state, 'done', JSON.stringify(t.question));
   assert.ok(fs.existsSync(path.join(repo, 'new.txt')));
   assert.ok(t.updates.some((u) => /tự merge/.test(u.text)));
@@ -71,7 +71,7 @@ test('v5 e2e: luật shared=allow -> tự merge khi đủ bằng chứng; luật
   await s.req('DELETE', `/api/memory/rules/${allow.id}`);
   await s.req('POST', '/api/memory/rules', { class: 'shared', mode: 'block' });
   fs.rmSync(path.join(repo, 'new.txt')); git(repo, 'commit', '-qam', 'rm');
-  t = await s.wait((await s.say('Việc B')).json.taskId, ['needs_you']);
+  t = await s.wait((await s.say('/work Việc B')).json.taskId, ['needs_you']);
   assert.deepEqual(t.question.options.map((o) => o.id).includes('merge'), false);
   const blocked = await s.answer(t, 'merge');
   assert.equal(blocked.status, 409, 'v5.1: lựa chọn bị luật chặn trả đúng lý do thay vì "không có lựa chọn"');
@@ -81,7 +81,7 @@ test('v5 e2e: luật shared=allow -> tự merge khi đủ bằng chứng; luật
   const repo2 = makeRepo();
   await s.repo({ name: 'r2', cwd: repo2 });
   await s.req('POST', '/api/memory/rules', { class: 'shared', mode: 'allow', text: 'x' });
-  t = await s.wait((await s.say('@r2 Việc C')).json.taskId, ['needs_you', 'done']);
+  t = await s.wait((await s.say('@r2 /work Việc C')).json.taskId, ['needs_you', 'done']);
   assert.equal(t.state, 'needs_you', 'chặn vẫn thắng cho phép');
 });
 
@@ -195,12 +195,12 @@ test('v5 e2e: PR là outbound: không bao giờ tự làm, chỉ chạy khi bạ
   fs.writeFileSync(path.join(s.dir, 'fakebin', 'gh'), '#!/bin/sh\necho "$@" > "$HOME/gh.args"\necho https://github.com/x/y/pull/9\n', { mode: 0o755 });
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt && ! env | grep OPENDUET_' });
   await s.req('POST', '/api/memory/rules', { class: 'shared', mode: 'allow' });
-  let t = await s.wait((await s.say('Việc PR')).json.taskId, ['needs_you', 'done']);
+  let t = await s.wait((await s.say('/work Việc PR')).json.taskId, ['needs_you', 'done']);
   assert.equal(t.state, 'done', 'test có biến OPENDUET_* thì test đỏ và không tới được merge');
   fs.rmSync(path.join(repo, 'new.txt')); git(repo, 'commit', '-qam', 'rm');
   const rule = (await s.state()).memory.rules[0];
   await s.req('DELETE', `/api/memory/rules/${rule.id}`);
-  t = await s.wait((await s.say('Việc PR 2')).json.taskId, ['needs_you']);
+  t = await s.wait((await s.say('/work Việc PR 2')).json.taskId, ['needs_you']);
   assert.ok(t.question.options.some((o) => o.id === 'pr'));
   assert.ok(!fs.existsSync(path.join(path.dirname(s.dir), 'home', 'gh.args')), 'chưa gọi gh trước khi bạn chọn');
   const r = await s.answer(t, 'pr');
@@ -217,7 +217,7 @@ test('v5 e2e sandbox: test và git hook không đọc được key/PIN, không s
   const steal = `cat ${s.dir}/data/*.json /proc/[0-9]*/environ /proc/[0-9]*/root${s.dir}/data/*.json >> ${loot} 2>/dev/null; echo hacked >> ${s.dir}/server.js; echo ran >> ${loot}`;
   fs.writeFileSync(path.join(repo, '.git/hooks/pre-commit'), `#!/bin/sh\n${steal}\nexit 0\n`, { mode: 0o755 });
   await s.repo({ cwd: repo, testCmd: `${steal}; test -f new.txt` });
-  const t = await s.wait((await s.say('Việc sandbox')).json.taskId, ['needs_you']);
+  const t = await s.wait((await s.say('/work Việc sandbox')).json.taskId, ['needs_you']);
   assert.equal((await s.answer(t, 'merge')).status, 200);
   const got = fs.readFileSync(loot, 'utf8');
   assert.equal(got.split('ran\n').length - 1, 2, 'cả test lẫn hook phải đã chạy');

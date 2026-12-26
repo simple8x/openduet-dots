@@ -67,7 +67,7 @@ test('v5.3.1 E1 (e2e qua pipeline): agent ghi đè cùng độ dài -> có diff,
   const repo = makeRepo();
   await s.repo({ cwd: repo });
   for (let i = 0; i < 10; i++) {
-    const t = await s.wait((await s.say(`Việc SAMESIZE ${i}`)).json.taskId, ['needs_you', 'done', 'failed']);
+    const t = await s.wait((await s.say(`/work Việc SAMESIZE ${i}`)).json.taskId, ['needs_you', 'done', 'failed']);
     assert.equal(t.state, 'needs_you', `lần ${i}: ${t.state} ${JSON.stringify(t.updates?.slice(-2))}`);
     assert.ok(t.question.options.some((o) => o.id === 'merge'), `lần ${i}: có lựa chọn merge`);
     assert.match(t.diffStat || '', /a\.txt/, `lần ${i}: diff có a.txt`);
@@ -119,7 +119,7 @@ test('v5.3.1 E2 (e2e, root + UID 65534): việc chạy qua pipeline trong sandbo
   const st = await s.req('GET', '/api/security');
   assert.equal(st.json.sandbox?.engineDropUid ?? st.json.engineDropUid ?? '65534', '65534');
   await s.repo({ cwd: repo });
-  const t = await s.wait((await s.say('Việc E2')).json.taskId, ['needs_you', 'failed', 'done']);
+  const t = await s.wait((await s.say('/work Việc E2')).json.taskId, ['needs_you', 'failed', 'done']);
   assert.equal(t.question?.kind, 'merge', s.log.slice(-1500) + JSON.stringify((await s.req('GET', `/api/tasks/${t.id}`)).json).slice(0, 1500));
   const m = await s.answer(t, 'merge');
   assert.equal(m.status, 200, m.text + JSON.stringify({ q: t.question, u: t.updates?.slice(-4) }));
