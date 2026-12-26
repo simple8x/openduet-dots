@@ -24,6 +24,11 @@ quan và danh sách phần còn thiếu.
 | 12 | Worker.status=failed / max-turn / cancel / timeout vẫn có thể thành DONE | máy trạng thái với transition CAS; `done` chỉ khi có effect receipt đã verify (đọc lại SHA remote); `unknown` không tự replay | ::test_a_timeout_kills_the_run_and_pushes_nothing |
 | 13 | Push theo tên nhánh mutable | push đúng SHA đã test (`git push origin <sha>:refs/heads/<branch>`), rồi đọc lại remote để xác nhận | ::test_the_push_sends_the_exact_sha |
 | 14 | Timeout/stop chỉ giết tiến trình trực tiếp | kill toàn bộ process tree (killpg + kill, trong pid namespace) | ::test_a_timeout_kills_the_whole_process_tree |
+| 15 | copy-back dereference symlink trỏ ra ngoài, host đọc file bí mật và copy vào repo | `_copy_back` không bao giờ dereference: symlink và special file bị từ chối, ghi log `artifact.refused`; `_copy_out` giữ symlink là symlink | ::test_a_symlink_to_a_host_file_is_not_copied_into_the_repository |
+| 16 | `isolation.mode=auto` tự fallback chạy ngoài sandbox khi kernel không có namespace | fail closed: auto và strict ném `IsolationError`; chế độ `local` cần `ORCHESTRA_ALLOW_UNSANDBOXED=1` | ::test_auto_refuses_to_run_when_the_kernel_sandbox_is_missing |
+| 17 | Snapshot test không bất biến: lệnh harness sửa cây, lệnh sau PASS, evidence PASS cho tree gốc | mỗi lệnh nhận bản trích mới của cùng tree SHA; candidate mount read-only tại `/candidate`, đóng băng trên host; evidence lưu `snapshot_digest` | ::test_a_command_cannot_make_the_next_one_pass |
+| 18 | Worker exit code khác 0 vẫn được chấp nhận khi file result ghi `status=done` | `_agent_phase` bắt buộc `exit_code == 0` | ::test_a_worker_that_exits_with_an_error_is_refused |
+| 19 | Cancel đúng trước push: ticket báo `cancelled` trong khi effect vẫn chạy, receipt rỗng, ticket treo `dispatching` | `cancel()` từ chối ở trạng thái `dispatching` và không đổi trạng thái; `stop()` chỉ hủy task chưa chạy effect; `_fail` không chặn `dispatching`; receipt + `done` là một transaction | ::test_a_cancel_during_the_dispatch_does_not_fake_a_cancelled_ticket, ::test_a_refused_dispatch_does_not_stay_dispatching |
 
 ## 2. Mô hình cách ly hiện tại
 
@@ -89,6 +94,9 @@ Chỉ thực hiện khi **tất cả** điều sau đúng tại điểm dispatch
 - **Docker socket**: không được bind vào sandbox. Nhưng nếu Orchestra chạy trong
   container có `/var/run/docker.sock`, socket nằm trong mount namespace của core —
   cần cắm volume riêng / `ProtectSystem` ở tầng deploy.
+- **Bypass `legacy_execution`**: đã bỏ khỏi production. Hành vi cũ nằm trong
+  `tests/legacy.py` và chỉ được bật bởi test; setting trong database không còn
+  đường tắt nào.
 - **Proxy/broker**: đã có capability theo run, budget và thu hồi khi run kết thúc,
   nhưng chưa có quota cứng theo *người dùng* hay theo giờ ngoài budget của run.
 - **Chưa có CLI shim**: chưa gắn gh/git vào tài khoản deployment và chặn CLI khác.
@@ -116,4 +124,8 @@ Nếu chạy bằng Docker, worker chạy trong container riêng không mount th
         su -s /bin/sh orchestra-worker -c "python -m orchestra.cli --data /data/sandboxes run-worker"
 
 Cấu hình mặc định của bản này: `isolation.mode = strict` khi triển khai thật,
-`auto` khi thử nghiệm.
+`auto` khi thử nghiệm. Cả hai đều **fail closed**: không có kernel sandbox thì
+run không chạy, không bao giờ chạy không cô lập.
+
+Biến môi trường `ORCHESTRA_ALLOW_UNSANDBOXED=1` là cửa duy nhất để chạy
+không cô lập; nó chỉ dùng cho việc phát triển và test.

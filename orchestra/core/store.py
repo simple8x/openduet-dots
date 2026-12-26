@@ -194,6 +194,8 @@ CREATE TABLE IF NOT EXISTS evidence (
     policy_revision INTEGER NOT NULL DEFAULT 0,
     epoch          INTEGER NOT NULL DEFAULT 0,
     reviewer_verdict TEXT NOT NULL DEFAULT 'pending',
+    detail         TEXT NOT NULL DEFAULT '',
+    snapshot_digest TEXT NOT NULL DEFAULT '',
     created_at     REAL NOT NULL
 );
 
@@ -232,6 +234,11 @@ TICKET_COLUMNS = {
     "effect_receipt": "TEXT NOT NULL DEFAULT ''",
     "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
     "verdict": "TEXT NOT NULL DEFAULT ''",
+}
+
+EVIDENCE_COLUMNS = {
+    "detail": "TEXT NOT NULL DEFAULT ''",
+    "snapshot_digest": "TEXT NOT NULL DEFAULT ''",
 }
 
 APPROVAL_COLUMNS = {
@@ -294,6 +301,7 @@ class Engine:
         self.conn.executescript(SCHEMA)
         _add_missing_columns(self.conn, "tickets", TICKET_COLUMNS)
         _add_missing_columns(self.conn, "approvals", APPROVAL_COLUMNS)
+        _add_missing_columns(self.conn, "evidence", EVIDENCE_COLUMNS)
         self._handlers: Dict[str, Callable[[Dict[str, Any]], None]] = {}
         self.set_setting("schema_version", SCHEMA_VERSION)
 

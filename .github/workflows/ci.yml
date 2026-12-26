@@ -23,11 +23,10 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: The kernel sandbox
         run: |
-          sudo apt-get install -y --no-install-recommends uidmap
           python3 -m unittest tests.test_isolation -v
 
   regressions-are-red-before-the-fix:
-    name: the regressions fail without the fix
+    name: the first four defects fail without the fix
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +48,41 @@ jobs:
             grep -q "FAIL: .*$name" legacy.log || { echo "MISSING REGRESSION: $name"; exit 1; }
           done
           echo "all four regressions reproduce without the fix"
+
+  round-3-regressions:
+    name: the round three defects fail before the fix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the tools the sandbox needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends uidmap bubblewrap
+      - name: The previous commit must fail them
+        run: |
+          set +e
+          git worktree add --detach ../before HEAD~1
+          cp tests/test_round3.py ../before/tests/test_round3.py
+          (cd ../before && python3 -m unittest tests.test_round3 -v) 2>&1 | tee before.log
+          set -e
+          for name in \
+            test_a_symlink_to_a_host_file_is_not_copied_into_the_repository \
+            test_auto_refuses_to_run_when_the_kernel_sandbox_is_missing \
+            test_a_command_cannot_make_the_next_one_pass \
+            test_a_worker_that_exits_with_an_error_is_refused \
+            test_a_cancel_during_the_dispatch_does_not_fake_a_cancelled_ticket \
+            test_a_refused_dispatch_does_not_stay_dispatching
+          do
+            grep -q "FAIL: .*$name" before.log || { echo "MISSING REGRESSION: $name"; exit 1; }
+          done
+          echo "all six round three regressions reproduce before the fix"
+      - name: The fix must make them pass
+        run: python3 -m unittest tests.test_round3 -v
 
   in-docker:
     name: the same suite inside a container

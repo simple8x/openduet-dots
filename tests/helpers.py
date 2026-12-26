@@ -80,13 +80,15 @@ class Base(unittest.TestCase):
         self.system = System(data_dir=os.path.join(self.tmp, "data"))
         settings = self.system.settings()
         settings["daemon"]["async_workers"] = False
-        legacy = self.legacy or os.environ.get('ORCHESTRA_LEGACY') == '1'
-        if legacy:
-            settings["legacy_execution"] = True
+        self.legacy_on = self.legacy or os.environ.get('ORCHESTRA_LEGACY') == '1'
+        if self.legacy_on:
+            # The old behaviour lives in the test code, never in the core.
+            from tests import legacy as legacy_behaviour
+
+            legacy_behaviour.enable()
             settings["isolation"]["mode"] = "local"
         self.system.set_settings(
             daemon=settings["daemon"],
-            legacy_execution=settings.get("legacy_execution", False),
             isolation=settings["isolation"],
         )
         self.system.set_settings(verification=dict(settings.get("verification", {})))
@@ -94,6 +96,10 @@ class Base(unittest.TestCase):
         self.repo = None
 
     def tearDown(self):
+        if getattr(self, "legacy_on", False):
+            from tests import legacy as legacy_behaviour
+
+            legacy_behaviour.disable()
         self.system.close()
 
     # ------------------------------------------------------------- helpers

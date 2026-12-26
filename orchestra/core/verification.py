@@ -70,6 +70,46 @@ class Verifier:
             return {"ok": False, "error": "could not extract the snapshot: " + str(exc)[:200]}
         return {"ok": True, "path": dest}
 
+    def manifest_digest(self, path: str) -> str:
+        """A digest of the content of a tree.
+
+        It binds the evidence to the exact bytes that were tested: the
+        same tree always gives the same digest."""
+        import hashlib
+
+        digest = hashlib.sha256()
+        for root, dirs, files in os.walk(path):
+            dirs[:] = sorted(d for d in dirs if d != ".git")
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, path)
+                digest.update(rel.encode("utf-8", "replace"))
+                digest.update(b"\0")
+                if os.path.islink(full):
+                    digest.update(b"L" + os.readlink(full).encode("utf-8", "replace"))
+                else:
+                    try:
+                        with open(full, "rb") as fh:
+                            digest.update(hashlib.sha256(fh.read()).digest())
+                    except OSError:
+                        digest.update(b"?")
+                digest.update(b"\n")
+        return digest.hexdigest()
+
+    def _freeze(self, path: str) -> None:
+        """The candidate snapshot is read only on the host too: nothing
+        may change the reference of the evidence."""
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in files:
+                try:
+                    os.chmod(os.path.join(root, name), 0o444)
+                except OSError:
+                    pass
+            try:
+                os.chmod(root, 0o555)
+            except OSError:
+                pass
+
     def _chown(self, path: str, uid: int, gid: int) -> None:
         if os.geteuid() != 0:
             return
@@ -107,29 +147,57 @@ class Verifier:
         logs_path = ""
         detail = ""
 
+        snapshot_digest = ""
         if not commands:
             detail = "the harness has no verification command configured"
         else:
-            snapshot_dir = os.path.join(run_root, "snapshot")
-            shutil.rmtree(snapshot_dir, ignore_errors=True)
-            snapshot = self.snapshot(git, ticket["id"], candidate_sha, snapshot_dir)
+            # The candidate is extracted once, outside the run directory,
+            # and never written again: it is the immutable reference of
+            # the evidence.
+            candidate_dir = os.path.join(
+                os.path.dirname(os.path.dirname(run_root)), "candidates", ticket["id"]
+            )
+            shutil.rmtree(candidate_dir, ignore_errors=True)
+            snapshot = self.snapshot(git, ticket["id"], candidate_sha, candidate_dir)
             if not snapshot.get("ok"):
                 detail = snapshot.get("error", "the snapshot failed")
             else:
-                isolation = settings.get("isolation", {}) or {}
-                worker_uid = int(isolation.get("worker_uid", 1000))
-                self._chown(snapshot_dir, worker_uid, worker_uid)
-                os.makedirs(os.path.join(snapshot_dir, ".tmp"), exist_ok=True)
-                self._chown(os.path.join(snapshot_dir, ".tmp"), worker_uid, worker_uid)
+                snapshot_digest = self.manifest_digest(candidate_dir)
+                self._freeze(candidate_dir)
+                worker_uid = self.runner.outer_uid()
                 verdict = PASS
                 for index, command in enumerate(commands):
+                    # Every command gets a fresh copy of the very same
+                    # tree.  A command can never see what another command
+                    # changed, so a command cannot make the next one pass.
+                    scratch_dir = os.path.join(run_root, "verify-" + str(index), "src")
+                    shutil.rmtree(scratch_dir, ignore_errors=True)
+                    fresh = self.snapshot(git, ticket["id"], candidate_sha, scratch_dir)
+                    if not fresh.get("ok"):
+                        verdict = UNKNOWN
+                        detail = "the candidate could not be extracted again: " + str(
+                            fresh.get("error", "")
+                        )[:200]
+                        break
+                    if self.manifest_digest(scratch_dir) != snapshot_digest:
+                        verdict = UNKNOWN
+                        detail = "the snapshot does not match the candidate tree"
+                        break
+                    self._chown(scratch_dir, worker_uid, worker_uid)
+                    os.makedirs(os.path.join(scratch_dir, ".tmp"), exist_ok=True)
+                    self._chown(os.path.join(scratch_dir, ".tmp"), worker_uid, worker_uid)
                     run = self.runner.run(
                         phase="verify-" + str(index),
-                        workspace=snapshot_dir,
+                        workspace=scratch_dir,
                         command=["/bin/sh", "-lc", command],
                         out_dir=run_root,
                         timeout=timeout,
                         env_extra={"TEST_COMMAND": command},
+                        extra_binds=[
+                            # The candidate itself, read only: the harness
+                            # cannot change what is under test.
+                            {"src": candidate_dir, "dst": "/candidate", "mode": "ro", "dir": True},
+                        ],
                     )
                     logs_path = os.path.join(run_root, "verify-" + str(index), "run.log")
                     code = run.exit_code if run.exit_code is not None else -1
@@ -163,6 +231,8 @@ class Verifier:
             "epoch": epoch,
             "reviewer_verdict": "pending",
             "detail": detail,
+            "snapshot_digest": snapshot_digest,
+            "immutable": True,
             "created_at": now(),
         }
         self._persist(evidence)
@@ -173,14 +243,16 @@ class Verifier:
             conn.execute(
                 "INSERT INTO evidence(id, ticket_id, verdict, candidate_sha, tree_sha, base_sha, "
                 "branch, repo, test_commands, exit_codes, logs_path, policy_revision, epoch, "
-                "reviewer_verdict, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reviewer_verdict, detail, snapshot_digest, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     evidence["id"], evidence["ticket_id"], evidence["verdict"],
                     evidence["candidate_sha"], evidence["tree_sha"], evidence["base_sha"],
                     evidence["branch"], evidence["repo"], dumps(evidence["test_commands"]),
                     dumps(evidence["exit_codes"]), evidence["logs_path"],
                     evidence["policy_revision"], evidence["epoch"],
-                    evidence["reviewer_verdict"], evidence["created_at"],
+                    evidence["reviewer_verdict"], evidence.get("detail", ""),
+                    evidence.get("snapshot_digest", ""), evidence["created_at"],
                 ),
             )
 

@@ -1,9 +1,10 @@
 """The four regressions of the execution boundary.
 
 Each test reproduces one of the reported defects and asserts that the
-remediation holds.  With settings.legacy_execution the old behaviour is
-restored, and these tests fail: that is how CI proves they are red before
-the fix and green after it.
+remediation holds.  With ORCHESTRA_LEGACY=1 the old behaviour is restored
+by tests/legacy.py (test code only, the core has no bypass), and these
+tests fail: that is how CI proves they are red before the fix and green
+after it.
 """
 
 from __future__ import annotations

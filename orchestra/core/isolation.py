@@ -114,8 +114,19 @@ class SandboxRunner:
         self.worker_uid = int(self.isolation.get("worker_uid", worker_uid))
 
     def will_sandbox(self) -> bool:
-        """Will the next run use the kernel sandbox?"""
-        return kernel_sandbox_available() and self.mode != "local"
+        """Will the next run use the kernel sandbox?
+
+        Only the explicit development mode 'local' runs without it."""
+        return self.mode != "local"
+
+    def local_allowed(self) -> bool:
+        """Running without the kernel sandbox is a development only mode.
+
+        It needs an environment variable on purpose: a setting in the
+        database alone must never be enough to take the boundary away on
+        a production machine.
+        """
+        return os.environ.get("ORCHESTRA_ALLOW_UNSANDBOXED", "") == "1"
 
     def socket_path(self, real_path: str) -> str:
         """Where the worker finds the broker socket."""
@@ -181,11 +192,20 @@ class SandboxRunner:
         when the timeout expires."""
         result = RunResult()
         available = kernel_sandbox_available()
-        if self.mode == "strict" and not available:
-            raise IsolationError(
-                "the kernel sandbox is not available and the isolation mode is strict"
-            )
-        use_sandbox = available and self.mode != "local"
+        if self.mode == "local":
+            if not self.local_allowed():
+                raise IsolationError(
+                    "running without the kernel sandbox needs ORCHESTRA_ALLOW_UNSANDBOXED=1"
+                )
+            use_sandbox = False
+        else:
+            if not available:
+                # Fail closed.  There is no local fallback: when the kernel
+                # cannot give us the namespaces, the run does not happen.
+                raise IsolationError(
+                    "the kernel sandbox is not available and the isolation mode is " + self.mode
+                )
+            use_sandbox = True
 
         run_dir = os.path.join(out_dir, phase)
         os.makedirs(run_dir, exist_ok=True)

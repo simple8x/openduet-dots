@@ -79,10 +79,6 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "token_env": "ORCHESTRA_API_TOKEN",
         "allow_unauthenticated_reads": False,
     },
-    # The behaviour of the version before the execution boundary was
-    # fixed.  It is never enabled in production; the regression tests use
-    # it to prove that they really catch the old behaviour.
-    "legacy_execution": False,
     "model_routing": {
         "router": {"model": "small", "effort": "low"},
         "worker": {"model": "large", "effort": "high"},
@@ -93,9 +89,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 
 DEFAULT_SETTINGS_EXTRA = {
     "isolation": {
-        # auto    use the kernel sandbox when the kernel allows it
-        # strict  the kernel sandbox is required: no local fallback
-        # local   no namespaces (development only)
+        # auto    use the kernel sandbox; if the kernel cannot provide the
+        #         namespaces the run FAILS, it never falls back to a local
+        #         run without isolation
+        # strict  the kernel sandbox is required, same fail closed rule
+        # local   no namespaces at all; needs ORCHESTRA_ALLOW_UNSANDBOXED=1
+        #         in the environment, development only
         "mode": "auto",
         "worker_uid": 1000,
         "network": "deny",

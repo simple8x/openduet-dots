@@ -234,6 +234,12 @@ Chi tiết: docs/EXECUTION-BOUNDARY.md.
 Nơi hiện thực: worker.py::_stage_verify_dispatch và worker.py::dispatch là hai
 chặng duy nhất có thể tạo commit và tạo effect.
 
+Vòng 3 (2026-12-26) đóng năm lỗi còn sót: symlink bị dereference khi copy về
+repo, `auto` fallback chạy ngoài sandbox, snapshot test không bất biến, worker
+exit code khác 0 vẫn được nhận, và cancel đúng lúc push. Chi tiết và test:
+docs/EXECUTION-BOUNDARY.md mục 6b, tests/test_round3.py (đỏ trên commit trước,
+xanh trên commit này).
+
 ## 18. Khi nào kiến trúc này KHÔNG phù hợp
 
 - Một người làm một việc: một phiên đủ, rẻ hơn nhiều.

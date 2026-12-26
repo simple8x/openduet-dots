@@ -52,10 +52,11 @@ ngân sách, xử lý sự cố.
     cd orchestra
     python3 -m orchestra.cli init
     python3 -m orchestra.cli demo            # 5 tin nhắn: 3 cái rác bị bỏ qua, 1 việc thật
-    python3 -m unittest discover -s tests    # 74 test
+    python3 -m unittest discover -s tests    # 80 test
 
     # 4 regression test phải ĐỎ trước khi sửa (chứng minh test bắt đúng lỗi)
     ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions
+    python3 -m unittest tests.test_round3      # 6 lỗi của vòng review 3
 
 ## Giao việc thật
 
@@ -117,17 +118,22 @@ Bốn invariant ở ranh giới thực thi, chi tiết ở
   thật** (`unshare --user --mount --net --pid`): uid riêng, chỉ workspace được cấp,
   không DB/token/core source/`.git`/docker socket, **network default-deny**. Worker gọi
   model/web qua **broker unix socket của core** với capability + budget theo từng run,
-  được thu hồi khi run kết thúc. `isolation.mode=strict` thì không có fallback local.
-  Stop/timeout giết **toàn bộ process tree**.
+  được thu hồi khi run kết thúc. **Fail closed**: `auto` và `strict` đều dừng run khi
+  kernel không cấp namespace; chạy không cô lập (`local`) cần
+  `ORCHESTRA_ALLOW_UNSANDBOXED=1`. Stop/timeout giết **toàn bộ process tree**.
+  Artifact đi từ sandbox về repo **không bao giờ dereference symlink**.
 * **VERIFICATION** — lệnh test do **harness** chỉ định (`verification.commands`),
-  chạy trên **snapshot bất biến** (`git archive` của tree SHA), không phải trên lệnh
-  tùy ý của agent. Verdict PASS mới được commit; FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn.
+  chạy trên **snapshot bất biến** (`git archive` của tree SHA; mỗi lệnh nhận một bản
+  trích mới, candidate được mount read-only), không phải trên lệnh tùy ý của agent.
+  Verdict PASS mới được commit; FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn.
   Evidence bind candidate SHA, tree, base, branch, lệnh, exit code, log, policy rev,
-  epoch.
+  epoch, snapshot digest. Worker phải **exit 0** mới được tin.
 * **STATE** — claim và transition là compare-and-set. Worker fail, hết lượt, cancel,
   timeout, lỗi tiến trình, result thiếu/hỏng **không bao giờ** thành DONE và không
-  dispatch effect. `done` chỉ khi có effect receipt đã verify (đọc lại SHA remote).
-  `unknown` (sau crash) không tự replay.
+  dispatch effect. `done` chỉ khi có effect receipt đã verify (đọc lại SHA remote),
+  ghi cùng transaction với chuyển trạng thái. `unknown` (sau crash) không tự replay.
+  Cancel đúng lúc effect đang chạy bị **từ chối** (không báo `cancelled` cho task
+  đang push) và ticket không bị treo ở `dispatching`.
 * **APPROVAL** — mọi push/PR cần duyệt, không có policy bypass. Approval bind
   repo/branch/base SHA/candidate SHA/evidence ID/action/policy revision/epoch, được
   **consume bằng CAS đúng một lần ngay tại dispatch**. Push **đúng SHA đã test**, không

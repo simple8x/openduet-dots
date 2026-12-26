@@ -72,9 +72,11 @@ cánh cửa duy nhất, và cánh cửa đó tính tiền và đếm.
   ngay, không degrade;
 * `local` — không dùng namespace; chỉ dành cho phát triển, không dùng ở production.
 
-Biến `legacy_execution=true` trong settings là đường lối **chỉ dành cho test**
-(không nằm trong đường chạy production) dùng để chứng minh 4 regression test
-thực sự bắt được hành vi cũ.
+Chế độ `local` (chạy không cô lập) là **đường lối chỉ dành cho test và phát
+triển**: nó cần biến môi trường `ORCHESTRA_ALLOW_UNSANDBOXED=1`, nên setting
+trong database không đủ để tắt ranh giới trên máy chủ. Hành vi cũ (bản vá
+vòng 1) được tái hiện trong `tests/legacy.py`, chỉ dùng bởi test, để chứng
+minh 4 regression test thực sự bắt được hành vi cũ.
 
 ### 1.5 Kill toàn bộ process tree
 
@@ -274,9 +276,10 @@ branch-moved/base-moved đều chặn), `tests/test_git.py`
 
 ## 6. Test và bằng chứng
 
-    python3 -m unittest discover -s tests          # 74 test, OK
+    python3 -m unittest discover -s tests          # 80 test, OK
     ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions
                                                     # đúng 4 FAIL (đỏ trước khi sửa)
+    python3 -m unittest tests.test_round3          # 6 test của vòng 3
 
 4 lỗi được tái hiện (đỏ trước fix, xanh sau fix):
 
@@ -289,6 +292,26 @@ branch-moved/base-moved đều chặn), `tests/test_git.py`
 
 Thêm: race/cancel/crash (`tests/test_state.py`, `tests/test_regressions.py`),
 và test sandbox kernel thật (`tests/test_isolation.py`).
+
+## 6b. Vòng 3: năm lỗi còn sót, và cách chứng minh chúng
+
+Vòng review thứ ba tìm ra năm lỗi còn sống trong bản vá vòng 2. Tất cả đã
+đóng. Mỗi lỗi có một test riêng trong `tests/test_round3.py`, và test đó **đỏ
+trên commit trước, xanh trên commit này** — CI tự kiểm bằng `git worktree` tại
+`HEAD~1`.
+
+| # | Lỗi | Sửa | Test |
+|---|---|---|---|
+| 1 | copy-back dereference symlink: symlink trỏ ra ngoài bị host đọc và copy thật vào repo | `_copy_back` không bao giờ dereference: symlink và special file bị **từ chối và ghi log** (`artifact.refused`); `_copy_out` copy symlink bằng chính nó | `test_a_symlink_to_a_host_file_is_not_copied_into_the_repository` |
+| 2 | `isolation.mode=auto` tự fallback chạy ngoài sandbox khi kernel không có namespace | **fail closed**: auto và strict đều ném `IsolationError` khi không có kernel sandbox; chế độ `local` (chạy không cô lập) cần thêm biến môi trường `ORCHESTRA_ALLOW_UNSANDBOXED=1`, setting trong database không đủ | `test_auto_refuses_to_run_when_the_kernel_sandbox_is_missing` |
+| 3 | snapshot test không bất biến: lệnh harness thứ nhất sửa cây, lệnh sau PASS, evidence lại PASS cho tree gốc | mỗi lệnh harness nhận **một bản trích mới** của cùng tree SHA; cây candidate được mount **read-only** tại `/candidate` và đóng băng trên host; evidence lưu `snapshot_digest` | `test_a_command_cannot_make_the_next_one_pass` |
+| 4 | worker exit code khác 0 vẫn được chấp nhận nếu file result ghi `status=done` | `_agent_phase` bắt buộc `exit_code == 0`; file result không phải bằng chứng | `test_a_worker_that_exits_with_an_error_is_refused` |
+| 5 | cancel đúng trước push: ticket bị báo `cancelled` trong khi effect vẫn chạy, receipt rỗng, ticket treo `dispatching` | `cancel()` từ chối khi task đang `dispatching` và **không** đổi trạng thái; `stop()` chỉ hủy được task chưa chạy effect; `_fail` không chặn `dispatching` nữa (task treo không còn); receipt + chuyển `done` là **một transaction** | `test_a_cancel_during_the_dispatch_does_not_fake_a_cancelled_ticket`, `test_a_refused_dispatch_does_not_stay_dispatching` |
+
+Ngoài ra: **không còn bypass `legacy_execution` trong production**. Hành vi cũ
+bị chuyển sang `tests/legacy.py` (chỉ dùng trong test), nên database của
+máy chủ không thể bật lại đường tắt. Chế độ `local` cũng cần biến môi trường
+để bật.
 
 CI: `.github/workflows/ci.yml`
 
@@ -310,6 +333,12 @@ CI: `.github/workflows/ci.yml`
   ghi `/proc` bị khoá; sandbox chạy không có `/proc`. Một số công cụ cần
   `/proc` sẽ không chạy.
 - **Sandbox không có seccomp cứng**: mới có namespace + drop capability.
+- **Cây ứng viên được mount read-only nhưng lệnh harness chạy trên một bản
+  copy ghi được**: bản copy được trích lại từ tree SHA cho từng lệnh nên nó
+  luôn giống tree, nhưng một lệnh harness vẫn có thể sửa bản copy của nó
+  (ví dụ tạo file cache). Điều này không ảnh hưởng verdict vì lệnh sau
+  luôn nhận bản trích mới; muốn siết thêm thì phải chạy test với cây
+  read-only thật, đánh đổi với các test cần ghi vào thư mục nguồn.
 - **Docker socket**: không được bind vào sandbox, nhưng nếu chạy Orchestra trong
   container có `/var/run/docker.sock`, socket đó nằm trong mount namespace của
   core — cần `ProtectSystem`/cắm volume riêng ở tầng deploy.

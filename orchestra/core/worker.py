@@ -179,27 +179,86 @@ class WorkerRuntime:
         except OSError:
             pass
 
+    # ---------------------------------------------------------- file safety
+    def _is_inside(self, path: str, root: str) -> bool:
+        """Is this path really inside the root, after every symlink?"""
+        try:
+            real = os.path.realpath(path)
+            base = os.path.realpath(root)
+        except OSError:
+            return False
+        return real == base or real.startswith(base + os.sep)
+
+    def _refuse(self, ticket_id: str, path: str, reason: str) -> None:
+        """An artifact that must not cross the boundary is refused and
+        logged.  It is never copied, not even partially."""
+        self.engine.write(
+            lambda conn: self.engine.log(
+                conn, "worker", "artifact.refused",
+                {"ticket": ticket_id, "path": path[:300], "reason": reason},
+            )
+        )
+
     def _copy_out(self, src: str, dst: str) -> None:
         # A clean copy of the repository into the workspace of the agent.
         # The .git directory is left out on purpose: the agent does not see
         # the git metadata, the history or the other branches.
+        # A symlink is copied as a symlink and never dereferenced: its
+        # target may live outside the workspace.
+        def _ignore(directory: str, names: List[str]) -> List[str]:
+            skip = []
+            for name in names:
+                path = os.path.join(directory, name)
+                if name == ".git":
+                    skip.append(name)
+                elif os.path.islink(path):
+                    continue
+                elif not os.path.isfile(path):
+                    # A fifo, a socket or a device is never copied.
+                    skip.append(name)
+            return skip
+
         shutil.rmtree(dst, ignore_errors=True)
         os.makedirs(dst, exist_ok=True)
-        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True, ignore=_ignore)
 
-    def _copy_back(self, src: str, dst: str) -> None:
+    def _copy_back(self, src: str, dst: str, ticket_id: str = "") -> None:
         # Sync the workspace of the agent back into the git workspace.
         # The .git directory of the destination is never touched.
+        # Nothing that is not a plain file inside the workspace crosses
+        # this way: a symlink is never dereferenced (its target can be a
+        # host secret) and a special file is never copied.
         os.makedirs(dst, exist_ok=True)
         wanted = set()
-        for root, dirs, files in os.walk(src):
-            dirs[:] = [d for d in dirs if d != ".git"]
+        for root, dirs, files in os.walk(src, followlinks=False):
+            keep = []
+            for name in dirs:
+                if name == ".git":
+                    continue
+                path = os.path.join(root, name)
+                if os.path.islink(path):
+                    # A symlinked directory could point anywhere.
+                    self._refuse(ticket_id, path, "a symlinked directory")
+                    continue
+                keep.append(name)
+            dirs[:] = keep
             rel = os.path.relpath(root, src)
             target_dir = os.path.join(dst, rel) if rel != "." else dst
             os.makedirs(target_dir, exist_ok=True)
             for name in files:
-                wanted.add(os.path.normpath(os.path.join(rel, name)) if rel != "." else name)
-                shutil.copy2(os.path.join(root, name), os.path.join(target_dir, name))
+                source = os.path.join(root, name)
+                key = os.path.normpath(os.path.join(rel, name)) if rel != "." else name
+                if os.path.islink(source):
+                    self._refuse(ticket_id, source, "a symlink")
+                    continue
+                if not os.path.isfile(source):
+                    self._refuse(ticket_id, source, "not a regular file")
+                    continue
+                if not self._is_inside(source, src):
+                    self._refuse(ticket_id, source, "outside the workspace")
+                    continue
+                wanted.add(key)
+                shutil.copy2(source, os.path.join(target_dir, name), follow_symlinks=False)
         for root, dirs, files in os.walk(dst):
             dirs[:] = [d for d in dirs if d != ".git"]
             rel = os.path.relpath(root, dst)
@@ -352,6 +411,14 @@ class WorkerRuntime:
             return {"ok": False, "error": "the worker process timed out and was killed"}
         if run.killed:
             return {"ok": False, "error": "the worker process was killed"}
+        if run.exit_code is None or run.exit_code != 0:
+            # A result file is not a proof.  The process itself has to end
+            # with exit code 0, otherwise the run is a failure whatever
+            # the result file claims.
+            return {
+                "ok": False,
+                "error": "the worker process exited with code " + str(run.exit_code),
+            }
 
         # The result file lives in the run directory, not in the sandbox:
         # the sandbox wrote it to /out, which is the run directory.
@@ -416,23 +483,11 @@ class WorkerRuntime:
         summary = result.get("summary", "")
         # The agent works on a copy without git metadata.  The core copies
         # the result back into the git workspace.
-        self._copy_back(agent_workspace, git.workspace_dir(ticket["id"]))
+        self._copy_back(agent_workspace, git.workspace_dir(ticket["id"]), ticket["id"])
         tree_sha = git.stage_tree(ticket["id"])
         if not tree_sha:
             self._fail(ticket, worker_id, "the agent produced no change to verify")
             return {"ok": False, "error": "no change"}
-
-        if self.system_ref.settings().get("legacy_execution"):
-            # The behaviour before the execution boundary was fixed: no
-            # harness verification, no approval, push by branch name.
-            # It exists only so the regression tests can show that they
-            # catch it.  Never enable it outside a test.
-            commit = git.commit_tree(ticket["id"], tree_sha, base_sha, _commit_message(summary))
-            candidate_sha = commit.get("sha", "")
-            git.point_branch(ticket["id"], branch, candidate_sha)
-            git.push(ticket["id"], branch)
-            self.report_result(worker_id, summary, [{"path": candidate_sha, "kind": "commit"}])
-            return {"ok": True, "status": st.DONE, "summary": summary}
 
         epoch = int(ticket.get("epoch", 0)) + 1
         policy_revision = int(self.system_ref.policy_revision())
@@ -549,16 +604,26 @@ class WorkerRuntime:
             self._fail(ticket, None, "the push was refused: the approval was consumed already")
             return {"ok": False, "error": "the approval was consumed already"}
 
-        if self.system_ref.settings().get("legacy_execution"):
-            push = git.push(ticket_id, branch)
-        else:
-            push = git.push_exact(ticket_id, candidate_sha, branch)
+        # The exact tested sha is pushed, never the name of a branch that
+        # could have moved in the meantime.
+        push = git.push_exact(ticket_id, candidate_sha, branch)
         if not push.get("ok"):
             self._fail(ticket, None, "the push failed: " + push.get("error", ""))
-            return {"ok": False, "error": push.get("error")}
+            return {"ok": False, "error": push.get("error", "")}
 
         remote = git.remote_sha(ticket_id, branch)
+        receipt = {
+            "pushed_sha": candidate_sha,
+            "remote_sha": remote,
+            "branch": branch,
+            "pr_url": "",
+            "verified": remote == candidate_sha,
+            "at": now(),
+        }
         if remote != candidate_sha:
+            # The effect happened but it cannot be verified: the receipt
+            # says so and the task is not done.
+            self._write_receipt(ticket_id, receipt)
             self._fail(
                 ticket, None,
                 "the push could not be verified on the remote: expected " + candidate_sha + ", found " + remote,
@@ -570,21 +635,25 @@ class WorkerRuntime:
             title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
             body = (ticket.get("result", "") or "")[:3000] + "\n\n---\nEvidence: " + ticket.get("evidence_id", "")
             pr = git.open_pull_request(ticket_id, branch, title, body)
+        receipt["pr_url"] = pr.get("url", "")
 
-        receipt = {
-            "pushed_sha": candidate_sha,
-            "remote_sha": remote,
-            "branch": branch,
-            "pr_url": pr.get("url", ""),
-            "verified": True,
-            "at": now(),
-        }
-        self.engine.write(
-            lambda conn: conn.execute(
-                "UPDATE tickets SET status=?, effect_receipt=?, updated_at=? WHERE id=? AND status='dispatching'",
-                (st.DONE, dumps(receipt), now(), ticket_id),
-            )
+        # The state change and the receipt are one transaction: a task is
+        # only done when its verified receipt is on the record.
+        done = tasks.transition(
+            ticket_id,
+            st.DONE,
+            from_states=(st.DISPATCHING,),
+            actor="core",
+            effect_receipt=dumps(receipt),
         )
+        if not done:
+            self.engine.write(
+                lambda conn: self.engine.log(
+                    conn, "core", "dispatch.state_conflict",
+                    {"ticket": ticket_id, "branch": branch, "sha": candidate_sha},
+                )
+            )
+            return {"ok": False, "error": "the task changed state while the push was applied"}
         worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
         if worker:
             self.report_result(
@@ -712,6 +781,15 @@ class WorkerRuntime:
         self.engine.write(_w)
         return {"ok": True, "ticket_id": ticket_id}
 
+    def _write_receipt(self, ticket_id: str, receipt: Dict[str, Any]) -> None:
+        """Record what the effect really was, even when it failed."""
+        self.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET effect_receipt=?, updated_at=? WHERE id=?",
+                (dumps(receipt), now(), ticket_id),
+            )
+        )
+
     def _fail(self, ticket: Dict[str, Any], worker_id: Optional[str], error: str) -> None:
         ticket_id = ticket["id"]
 
@@ -721,8 +799,11 @@ class WorkerRuntime:
                     "UPDATE workers SET status='failed', heartbeat_at=? WHERE id=?", (now(), worker_id)
                 )
             conn.execute(
+                # A refused or failed dispatch leaves 'dispatching' too: the
+                # task must not stay in a state that nothing will ever
+                # finish.  A done or cancelled task is never overwritten.
                 "UPDATE tickets SET status=?, error=?, updated_at=? WHERE id=? AND status NOT IN (?,?)",
-                (st.FAILED, error[:800], now(), ticket_id, st.DONE, st.DISPATCHING),
+                (st.FAILED, error[:800], now(), ticket_id, st.DONE, st.CANCELLED),
             )
             self.engine.log(conn, "worker", "worker.failed", {"ticket": ticket_id, "error": error})
             self.engine.enqueue(
@@ -774,20 +855,43 @@ class WorkerRuntime:
                     context.pop("pending_action", None)
                     conn.execute("UPDATE workers SET context=? WHERE id=?", (dumps(context), worker_id))
             current = conn.execute("SELECT status FROM tickets WHERE id=?", (ticket_id,)).fetchone()
-            if current is not None and current["status"] not in (st.DONE, st.FAILED):
+            # Only a task that is not running an effect may be reported as
+            # cancelled.  A task in 'dispatching' is pushing right now:
+            # calling it cancelled would be a lie.
+            if current is not None and current["status"] in (
+                st.QUEUED, st.CLAIMED, st.RUNNING, st.VERIFYING, st.AWAITING_APPROVAL
+            ):
                 conn.execute(
-                    "UPDATE tickets SET status=?, updated_at=? WHERE id=?",
-                    (st.CANCELLED, now(), ticket_id),
+                    "UPDATE tickets SET status=?, updated_at=? WHERE id=? AND status=?",
+                    (st.CANCELLED, now(), ticket_id, current["status"]),
                 )
             self.engine.log(conn, "supervisor", "ticket.stopped", {"ticket": ticket_id, "note": note})
 
         self.engine.write(_w)
 
     def cancel(self, ticket_id: str, reason: str = "cancelled by a human") -> bool:
-        """Cancel a task and kill its process tree."""
+        """Cancel a task and kill its process tree.
+
+        A task whose effect is already on its way cannot be cancelled:
+        the cancel is refused, the ticket keeps the state it has and the
+        receipt of the effect is written.  Reporting 'cancelled' for a
+        task that is pushing would be a lie.
+        """
+        current = self.system_ref.state.state_of(ticket_id)
+        if current not in (
+            st.QUEUED, st.CLAIMED, st.RUNNING, st.VERIFYING, st.AWAITING_APPROVAL
+        ):
+            self.engine.write(
+                lambda conn: self.engine.log(
+                    conn, "human", "cancel.refused",
+                    {"ticket": ticket_id, "status": current, "reason": reason},
+                )
+            )
+            return False
         self.kill_run(ticket_id)
         ok = self.system_ref.state.cancel(ticket_id, reason)
-        self.stop(ticket_id, reason)
+        if ok:
+            self.stop(ticket_id, reason)
         return ok
 
     def kill_run(self, ticket_id: str) -> None:
