@@ -257,7 +257,9 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
     execFileSync('setpriv', ['--reuid', U, '--regid', U, '--clear-groups', 'env', `HOME=${home}`, `GIT_CONFIG_GLOBAL=${cfg}`, 'git', 'clone', '-q', '--no-hardlinks', canon, path.join(repos, 'demo')]);
     for (const [k, v] of [['user.name', 'openduet'], ['user.email', 'openduet@localhost']]) execFileSync('setpriv', ['--reuid', U, '--regid', U, '--clear-groups', 'git', '-C', path.join(repos, 'demo'), 'config', k, v]);
     const nodeRoot = path.dirname(path.dirname(process.execPath));
-    const outer = ['bwrap', '--die-with-parent', '--ro-bind', '/', '/', '--bind', '/proc', '/proc', '--dev', '/dev', '--perms', '1777', '--tmpfs', '/tmp', '--tmpfs', '/home', '--tmpfs', '/root',
+    // --cap-add ALL: bwrap mặc định bỏ capability kể cả với root (runner Ubuntu 24.04), setpriv cần CAP_SETUID để đổi sang
+    // tài khoản dịch vụ; setpriv bỏ hết capability ngay sau đó (test kiểm CapBnd = 0).
+    const outer = ['bwrap', '--die-with-parent', '--cap-add', 'ALL', '--ro-bind', '/', '/', '--bind', '/proc', '/proc', '--dev', '/dev', '--perms', '1777', '--tmpfs', '/tmp', '--tmpfs', '/home', '--tmpfs', '/root',
       ...(nodeRoot.startsWith('/tmp/') ? ['--ro-bind', path.dirname(nodeRoot), path.dirname(nodeRoot)] : []),
       '--bind', state, state, '--bind', path.join(app, 'data'), path.join(app, 'data'), '--bind', home, home, '--',
       'setpriv', '--reuid', U, '--regid', U, '--clear-groups', '--no-new-privs', '--bounding-set=-all', '--inh-caps=-all'];
