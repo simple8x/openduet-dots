@@ -66,7 +66,12 @@ jobs:
       - name: The previous commit must fail them
         run: |
           set +e
-          git worktree add --detach ../before HEAD~1
+          # The commit that introduced the round three tests, and the one
+          # before it: that is the version that still had the defects.
+          ROUND3=$(git log --diff-filter=A --format=%H -1 -- tests/test_round3.py)
+          BEFORE="${ROUND3}^"
+          echo "the defects live in ${BEFORE}"
+          git worktree add --detach ../before "${BEFORE}"
           cp tests/test_round3.py ../before/tests/test_round3.py
           (cd ../before && python3 -m unittest tests.test_round3 -v) 2>&1 | tee before.log
           set -e
