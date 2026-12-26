@@ -292,3 +292,18 @@ test('v5.4.2 việc cha của mục tiêu không bao giờ tự chạy agent (st
   g.state = 'stopped';
   assert.throws(() => worker.resume(g, ''), (e) => e.code === 'goal_container'); assert.equal(n, 0);
 });
+
+test('v5.4.2 quyền sửa của việc con chỉ kế thừa từ quyền thật của việc cha (cờ goalEdit mà không có grant: việc con không có quyền)', () => {
+  const tasks = []; const started = [];
+  const worker = { isPaused: () => false, getRepo: () => ({ cwd: '/r' }), start: (t) => started.push(t) };
+  const goals = new Goals({ getTasks: () => tasks, getTask: (id) => tasks.find((t) => t.id === id), worker, onChange() {}, journal: null, git: { headOf: () => null, isAncestor: () => false } });
+  for (const grant of [undefined, null, { edit: false }, { edit: 'true' }]) {
+    const parent = Object.assign(T.newTask({ objective: 'g', kind: 'goal', repoId: 'r' }), { goalEdit: true }, grant === undefined ? {} : { grant }); tasks.push(parent);
+    goals.plan(parent, TS.splitGoal('1. A\n2. B'), (o) => { const t = T.newTask({ ...o, repoId: 'r' }); tasks.push(t); return t; });
+    for (const id of parent.children) assert.ok(!tasks.find((t) => t.id === id).grant?.edit, JSON.stringify(grant));
+  }
+  const ok = Object.assign(T.newTask({ objective: 'g', kind: 'goal', repoId: 'r' }), { goalEdit: true, grant: { edit: true, by: 'user_command' } }); tasks.push(ok);
+  goals.plan(ok, TS.splitGoal('1. A\n2. ?vì sao B'), (o) => { const t = T.newTask({ ...o, repoId: 'r' }); tasks.push(t); return t; });
+  const kids = ok.children.map((id) => tasks.find((t) => t.id === id));
+  assert.equal(kids[0].grant.edit, true); assert.equal(kids[0].grant.via, ok.id); assert.equal(kids[1].kind, 'ask'); assert.ok(!kids[1].grant);
+});

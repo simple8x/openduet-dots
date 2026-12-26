@@ -3,7 +3,7 @@
 Phạm vi kiến trúc giữ nguyên; guard sandbox/launcher/store/browser v5.3.3 giữ nguyên; api-agent.js, redact.js, batch.js
 không đổi. HOLD: không PR, không merge, không release, không deploy. systemd/VPS chưa kiểm chứng: UNKNOWN.
 
-Test hồi quy: `test/v542.test.js` (11 test). Cả 11 đều FAIL trên 1a8a0da (log: chạy file test này trên `git archive 1a8a0da`).
+Test hồi quy: `test/v542.test.js` (12 test). Cả 12 đều FAIL trên 1a8a0da (log: chạy file test này trên `git archive 1a8a0da`).
 Mỗi cổng có bất biến, gốc lỗi, điểm cưỡng chế chung và test sinh biến thể (không chỉ probe của audit).
 
 ## 1. Quyền sửa (Authority)
