@@ -109,7 +109,8 @@ test('v5.1 P1 mục tiêu thật (v5.3.2: kèm vô hiệu lần duyệt): đổi
 
   fs.writeFileSync(path.join(repo, 'main.txt'), 'm\n'); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'main moved');
   r = await s.answer(t, 'merge');
-  assert.equal(r.json.code, 'stale_base', 'nhánh đích có commit mới sau review');
+  // v5.4.2: nhánh đích đi tiếp làm lần duyệt cũ hết hiệu lực (dấu bối cảnh có commit gốc đã test và đầu nhánh đích).
+  assert.equal(r.json.code, 'approval_invalidated', 'nhánh đích có commit mới sau review');
   assert.deepEqual(r.json.question.options.map((o) => o.id), ['retry', 'revise', 'discard']);
   assert.ok(!fs.existsSync(path.join(repo, 'new.txt')));
   t = await s.task(t.id);

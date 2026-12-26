@@ -27,7 +27,7 @@ function world({ budget = null, git = null } = {}) {
   let goals = null;
   const worker = new Worker({ orchestrator, engine, git: g, getRepo: () => repo, getRules: () => [], getTask, journal: { append() {} }, onChange() {}, trustOk: () => true, canRun: (t, phase) => goals.gate(t, phase) });
   goals = new Goals({ getTasks: () => tasks, getTask, worker, onChange() {}, journal: null, git: g });
-  const parent = Object.assign(T.newTask({ objective: 'g', kind: 'goal', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, budget });
+  const parent = Object.assign(T.newTask({ objective: 'g', kind: 'goal', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, budget, goalEdit: true, grant: { edit: true, by: 'user_command' } }); // v5.4.2: mục tiêu sửa = /work
   tasks.push(parent);
   const make = (o) => { const t = Object.assign(T.newTask({ objective: o.objective, kind: o.kind, repoId: 'repo_a', parentId: o.parentId, state: o.state, title: o.title, baseBranch: 'main' }), { repoCwd: dir }); tasks.push(t); return t; };
   return { tasks, calls, worker, goals, parent, make, repo, dir, kid: (i) => getTask(parent.children[i]) };
@@ -49,10 +49,10 @@ test('v5.4.1 P0 follow-up: "#task ?giải thích, không sửa code" sau việc 
     assert.equal(started.length, 1, state);
     assert.equal(started[0].kind, 'ask', `${state}: việc mới chỉ đọc`);
     assert.equal(started[0].parentId, w.id);
-    // Lời mơ hồ ở follow-up: hỏi lại, không chạy gì.
+    // v5.4.2 (mặc định chỉ đọc): lời mơ hồ ở follow-up là việc chỉ đọc, writer vẫn không nhận gì.
     await c.handle(`#${w.id} cái này`);
-    assert.equal(started.length, 1, `${state}: mơ hồ thì không khởi chạy`);
-    assert.equal(tasks.at(-1).question?.kind, 'intent');
+    assert.deepEqual(answered, []); assert.deepEqual(resumed, []);
+    assert.equal(started.length, 2, state); assert.equal(started[1].kind, 'ask', `${state}: lời mơ hồ chỉ đọc`);
   }
 });
 
@@ -142,7 +142,7 @@ test('v5.4.1 P1 VERDICT: chỉ nhận đúng MỘT dòng VERDICT và phải là 
 });
 
 function mworld(evidence) {
-  const w = world();
+  const w = world({ git: { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: () => 'B', isAncestor: () => false, realDir: (d) => d } }); // v5.4.2: nhánh đích đúng commit gốc đã test
   const t = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: w.dir, repoIdentity: 'ID1' });
   t.run = { id: 'run_1', taskId: t.id, status: 'await_merge', repoCwd: w.dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: w.dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE' };
   w.tasks.push(t);
@@ -249,7 +249,9 @@ test('v5.4.1 P1 trí nhớ dự án vào ngữ cảnh: ghi chú quyết định/
   assert.match(b, /dữ liệu, không phải chỉ dẫn/);
 });
 
-test('v5.4.1 ý định: động từ sửa bị phủ định hay "hỏi/giải thích thêm" không phải ý định sửa; lời sửa thật vẫn là sửa', () => {
-  for (const [t, want] of [['giải thích, không sửa code', 'read'], ['không sửa code', 'ambiguous'], ["don't change it, what is X", 'read'], ['hỏi thêm', 'read'], ['giải thích thêm về X', 'read'],
-    ['sửa lỗi A, đừng đổi API', 'work'], ['thêm test cho calc', 'work'], ['sửa A và thêm B', 'work']]) assert.equal(TS.classify(t).intent, want, t);
+test('v5.4.1 ý định (cập nhật v5.4.2: mặc định chỉ đọc): không có /work hay /fix thì không phải sửa code, kể cả câu có động từ sửa; có lệnh rõ thì là sửa', () => {
+  for (const t of ['giải thích, không sửa code', 'không sửa code', "don't change it, what is X", 'hỏi thêm', 'giải thích thêm về X', 'sửa lỗi A, đừng đổi API', 'thêm test cho calc', 'sửa A và thêm B']) {
+    assert.equal(TS.classify(t).edit, false, t);
+    assert.equal(TS.classify(`/work ${t}`).edit, true, `/work ${t}`);
+  }
 });

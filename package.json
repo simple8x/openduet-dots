@@ -1,6 +1,6 @@
 {
   "name": "openduet",
-  "version": "5.4.1",
+  "version": "5.4.2",
   "description": "Self-hosted coding chief of staff: one coordinator, one task list, rules outside the model, memory with provenance",
   "main": "server.js",
   "scripts": {

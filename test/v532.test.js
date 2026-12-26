@@ -212,7 +212,7 @@ function wworld({ inspect } = {}) {
   const engine = { isGitRepo: () => true, worktreeTree: () => 'TREE', mergeRun: () => { w.calls.merge++; if (w.mergeThrows) throw Object.assign(new Error('xung đột giữa chừng'), { code: 'merge_conflict' }); }, cleanupWorktree: () => {} };
   const gitx = { inspect: inspect || ((cwd) => ({ ...w.ins, cwd })), headOf: () => 'HEAD1' };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
-  const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
+  const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1', grant: { edit: true, by: 'user_command' } }); // v5.4.2: việc sửa do bạn giao
   task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 'TREE' };
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: (id) => (id === repo.id ? repo : null), getRules: () => w.rules, getTask: () => task, journal: { append: (e) => w.journal.push(e) }, onChange() {}, isPaused: () => false, epoch: () => w.gen, trustOk: () => true });
   w.worker.askMerge(task);
@@ -336,7 +336,7 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
-  const t = await s.wait((await s.say('Tạo thay đổi kiểm tra crash')).json.taskId, ['needs_you']);
+  const t = await s.wait((await s.say('/work Tạo thay đổi kiểm tra crash')).json.taskId, ['needs_you']);
   assert.equal(t.question.kind, 'merge');
   const request = s.req('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice: 'pr' }, { 'idempotency-key': 'crash-pr-first' }).catch(() => null);
   let pid;

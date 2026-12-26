@@ -144,8 +144,10 @@ test('v5 coordinator.parse: cú pháp rõ ràng, không đoán', () => {
   assert.deepEqual(pick(parse('#task_ab12 @web /research so sánh')), { followUp: 'task_ab12', repo: 'web', kind: 'research', text: 'so sánh' });
   assert.notEqual(parse('/fixture abc').kind, 'fix', '/fix phải là cả từ');
   // v5.4: ý định mơ hồ không còn mặc định là sửa code (trước đây "làm X" -> work).
-  assert.equal(parse('làm X').intent, 'ambiguous'); assert.equal(parse('làm X').kind, null);
-  assert.equal(parse('sửa lỗi X').kind, 'work');
+  // v5.4.2 (bạn chốt: mặc định chỉ đọc): không có /work, /fix thì chỉ đọc, kể cả câu có động từ sửa.
+  assert.equal(parse('làm X').intent, 'read'); assert.equal(parse('làm X').kind, 'ask');
+  assert.equal(parse('sửa lỗi X').kind, 'ask'); assert.equal(parse('sửa lỗi X').edit, false);
+  assert.equal(parse('/work sửa lỗi X').kind, 'work'); assert.equal(parse('/work sửa lỗi X').edit, true);
 });
 
 test('v5 proactive: không đặt giờ thì không chạy; mốc đã chạy không chạy lại; giờ sai bị từ chối', async () => {

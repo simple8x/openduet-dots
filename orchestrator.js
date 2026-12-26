@@ -156,11 +156,23 @@ function getRepoSnapshot(cwd) {
   };
 }
 
-function createWorktree(repoCwd, runId) {
+// v5.4.2: pin = { branch, sha } (việc sửa CI): worktree tách từ đúng SHA đã pin và nhánh gốc là nhánh đã pin, không phụ
+// thuộc nhánh đang checkout. Đầu nhánh pin trên máy phải đúng SHA đó (khác: không tạo, tránh sửa trên baseline sai).
+function createWorktree(repoCwd, runId, pin = null) {
   const root = runGit(repoCwd, ['rev-parse', '--show-toplevel']);
   const prefix = runGit(repoCwd, ['rev-parse', '--show-prefix']);
-  const baseSha = runGit(repoCwd, ['rev-parse', '--verify', 'HEAD']);
-  const baseBranch = tryGit(repoCwd, ['symbolic-ref', '--short', 'HEAD']);
+  let baseSha; let baseBranch;
+  if (pin) {
+    if (!/^[0-9a-f]{40}$/.test(String(pin.sha)) || !/^[A-Za-z0-9._/-]{1,200}$/.test(String(pin.branch)) || /\.\./.test(pin.branch)) throw new Error('Pin nhánh/SHA không hợp lệ.');
+    const checkout = tryGit(repoCwd, ['symbolic-ref', '--short', 'HEAD']);
+    if (checkout !== pin.branch) throw Object.assign(new Error(`Repo đang checkout nhánh ${checkout || '(detached)'}, không phải nhánh đã pin ${pin.branch}.`), { code: 'pin_checkout' });
+    const local = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${pin.branch}^{commit}`]);
+    if (local !== pin.sha) throw Object.assign(new Error(`Nhánh ${pin.branch} trên máy (${String(local || '?').slice(0, 12)}) khác SHA đã pin ${pin.sha.slice(0, 12)}.`), { code: 'pin_moved' });
+    baseSha = pin.sha; baseBranch = pin.branch;
+  } else {
+    baseSha = runGit(repoCwd, ['rev-parse', '--verify', 'HEAD']);
+    baseBranch = tryGit(repoCwd, ['symbolic-ref', '--short', 'HEAD']);
+  }
 
   // Ẩn thư mục worktree khỏi git status / git add của repo gốc mà không sửa .gitignore của người dùng.
   const exclude = path.resolve(repoCwd, runGit(repoCwd, ['rev-parse', '--git-path', 'info/exclude']));
@@ -266,6 +278,23 @@ function commitWork({ worktreePath, title }) {
   runGit(worktreePath, ['commit', '-m', `openduet: ${title}`]);
 }
 
+// v5.4.2: nhánh đích đã đi tiếp (merge khác) -> đưa đầu nhánh đích mới vào nhánh của run trước khi test/review lại,
+// để commit gốc đã test luôn là commit merge sẽ dựa vào. Xung đột: huỷ merge, báo lỗi (không đoán cách giải).
+function refreshBase(run) {
+  if (!run.worktreePath || !run.baseBranch || !run.baseSha) return false;
+  const head = tryGit(run.repoCwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${run.baseBranch}^{commit}`]);
+  if (!head || head === run.baseSha) return false;
+  commitWork(run);
+  try {
+    runGit(run.worktreePath, ['-c', 'user.name=openduet', '-c', 'user.email=openduet@localhost', 'merge', '--no-ff', '--no-edit', head]);
+  } catch (err) {
+    if (tryGit(run.worktreePath, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) tryGit(run.worktreePath, ['merge', '--abort']);
+    throw Object.assign(new Error(`Không đưa được nhánh ${run.baseBranch} mới vào nhánh của run (xung đột). Hãy sửa tay hoặc huỷ nhánh.`), { code: 'base_conflict' });
+  }
+  run.baseSha = head;
+  return true;
+}
+
 // Dấu vân tay nội dung nhánh (v4.9, DeskDive "fresh evidence"): tree git của toàn bộ worktree, kể cả file chưa commit
 // (tôn trọng .gitignore), tính bằng một index tạm nên không đụng index/commit thật của nhánh.
 function worktreeTree({ worktreePath }) {
@@ -336,7 +365,16 @@ function mergeRun(run) {
     throw new Error('Repo đang có một merge dở dang, hãy xử lý xong trước.');
   }
   assertFresh(run);
+  // v5.4.2 (bất biến ở tầng engine, ngay trước lệnh merge): đầu nhánh đích == commit gốc đã test của run, và cây của
+  // commit nhánh == cây đã test và review. Khi đó merge --no-ff cho đúng cây đã test (nhánh đích là tổ tiên của nhánh).
+  if (run.baseSha) {
+    const head = runGit(repoCwd, ['rev-parse', '--verify', 'HEAD']);
+    if (head !== run.baseSha) throw Object.assign(new Error('Nhánh đích không còn ở commit gốc đã test. Bấm Test và review lại.'), { code: 'stale_base' });
+  }
   commitWork(run);
+  if (run.reviewedTree && runGit(worktreePath, ['rev-parse', 'HEAD^{tree}']) !== run.reviewedTree) {
+    throw Object.assign(new Error('Commit của nhánh không đúng cây đã test và review.'), { code: 'stale_target' });
+  }
   try {
     runGit(repoCwd, ['merge', '--no-ff', branchName, '-m', `Merge ${branchName}: ${title}`]);
   } catch (err) {
@@ -750,6 +788,9 @@ class Orchestrator {
     const cwd = step.web ? scratchDir() : run.workCwd;
 
     const canWrite = step.role === 'coder' || step.role === 'fixer';
+    // v5.4.2 (ranh giới thực thi của quyền sửa): bước ghi chỉ chạy khi run mang quyền sửa do Worker gắn từ quyền của việc
+    // (lệnh /work, /fix, bạn bấm chọn sửa, lịch bạn đặt, hay quyền tự sửa CI bạn bật). Không có: không khởi chạy agent ghi.
+    if (canWrite && run.editGranted !== true) throw Object.assign(new Error('Run này không có quyền sửa code (cần lệnh /work, /fix hoặc bạn bấm chọn sửa code).'), { code: 'edit_not_granted' });
     if (canWrite && process.env.OPENDUET_SANDBOX_PROFILE === 'strict') {
       // API FileTools performs host fs operations, so require the same actual
       // registered worktree boundary before any writing agent is launched.
@@ -995,6 +1036,7 @@ class Orchestrator {
     if (this.busy.has(run.id)) throw new Error('Tiến trình cũ chưa dừng hẳn, hãy thử lại sau vài giây.');
     if (run.worktreePath && !fs.existsSync(run.worktreePath)) throw new Error('Nhánh cô lập của run này không còn trên đĩa.');
     if (!run.worktreePath && run.branchName) throw new Error('Nhánh cô lập của run này đã được dọn.');
+    refreshBase(run); // v5.4.2: test/review lại luôn trên đúng commit gốc mà merge sẽ dựa vào
     // Đổi trạng thái ngay: runPlan bỏ qua run đang "stopped".
     Object.assign(run, { evidence: null, reviewedTree: null, staleTree: false, testEvidence: null });
     Object.assign(run, this.settingsFrom(channel), { status: 'running', summary: '', finishedAt: null, notes: [...(run.notes || []), ...(note ? [note] : [])] });
@@ -1073,7 +1115,7 @@ class Orchestrator {
       run.status = 'running';
       if (isolate && !run.worktreePath) {
         // Không tạo được nhánh cô lập thì dừng, tuyệt đối không lặng lẽ sửa thẳng repo gốc.
-        Object.assign(run, createWorktree(run.repoCwd, run.id));
+        Object.assign(run, createWorktree(run.repoCwd, run.id, run.pin || null));
       }
       this.onRunUpdate(run);
       if (run.setupCmd && run.worktreePath && !run.setupDone) {
@@ -1148,7 +1190,7 @@ class Orchestrator {
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
       verdict: verdict.verdict, reasons: verdict.reasons,
-      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, base: ev0.base } : null,
+      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base } : null,
       reviewTree: run.reviewedTree, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
     });
     run.staleTree = false;
@@ -1170,11 +1212,17 @@ class Orchestrator {
     for (let attempt = 1; ; attempt++) {
       run.attempt = attempt;
       const test = this.addStep(run, 'tester', attempt === 1 ? 'Chạy kiểm thử' : `Chạy lại kiểm thử (lần ${attempt})`, run.testCmd ? 'shell' : 'mock', { attempt });
+      // v5.4.2 (gốc lỗi): đối tượng được test phải được cố định TRƯỚC khi test (chụp tree), rồi xác nhận không đổi sau
+      // test. Bằng chứng ghi "tree X đã test" chỉ khi trước == sau; test làm đổi tree thì không tree nào được coi là đã test.
+      const treeBefore = treeOf();
+      const baseBefore = run.baseSha || null;
       const res = await this.runStep(run, test);
       if (run.status === 'stopped') return false;
       if (res.code === 0) {
+        const treeAfter = treeOf();
+        const same = treeBefore !== null && treeBefore === treeAfter && (run.baseSha || null) === baseBefore;
         // v5.4 (hợp đồng bằng chứng): kết quả test gắn với ĐÚNG tree, commit gốc và lệnh đã chạy. Mock không phải bằng chứng.
-        run.testEvidence = { command: run.testCmd || null, exit: 0, mock: !run.testCmd, tree: treeOf(), base: run.baseSha || null, at: nowIso() };
+        run.testEvidence = { command: run.testCmd || null, exit: 0, mock: !run.testCmd, tree: same ? treeBefore : null, treeBefore, treeAfter, base: baseBefore, at: nowIso() };
         return true;
       }
       if (attempt > run.maxRetries || run.noProgress) return false;
@@ -1221,6 +1269,8 @@ module.exports = {
   cleanupWorktree,
   getWorkDiff, // v5.3.1: xuất để test hồi quy E1
   snapshotTree,
+  createWorktree, // v5.4.2: xuất để test hồi quy pin của việc sửa CI
+  refreshBase,
   parseVerdict,
   unchangedVerified,
   clampRetries,

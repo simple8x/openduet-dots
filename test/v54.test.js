@@ -21,16 +21,18 @@ const { git, makeRepo, boot, until, sleep, OPT, tmp } = require('../testlib/e2e'
 test('v5.4 ý định: đọc/sửa/nghiên cứu/theo dõi/mục tiêu; mơ hồ KHÔNG BAO GIỜ thành sửa code', () => {
   const cases = [
     ['?vì sao lỗi', 'read'], ['/ask x', 'read'], ['/fix lỗi y', 'fix'], ['/work làm z', 'work'], ['/research a', 'research'], ['/watch CI', 'watch'], ['/goal a', 'goal'],
-    ['sửa lỗi đăng nhập', 'work'], ['Fix the login bug', 'work'], ['thêm test cho parser', 'work'],
+    // v5.4.2 (bạn chốt: mặc định chỉ đọc): động từ sửa không có /work, /fix chỉ là đọc.
+    ['sửa lỗi đăng nhập', 'read'], ['Fix the login bug', 'read'], ['thêm test cho parser', 'read'],
     ['tại sao build chậm', 'read'], ['giải thích hàm foo', 'read'], ['what does foo do', 'read'], ['foo chạy thế nào?', 'read'],
     ['nghiên cứu cách cache', 'research'], ['theo dõi CI nhánh main', 'watch'],
-    ['Sửa repo:\n1. sửa add\n2. thêm README', 'goal'],
-    ['làm X', 'ambiguous'], ['Việc A', 'ambiguous'], ['repo này', 'ambiguous'], ['', 'ambiguous'],
+    ['Sửa repo:\n1. sửa add\n2. thêm README', 'read'], ['/work Sửa repo:\n1. sửa add\n2. thêm README', 'goal'],
+    ['làm X', 'read'], ['Việc A', 'read'], ['repo này', 'read'], ['', 'read'],
   ];
   for (const [text, want] of cases) assert.equal(TS.classify(text).intent, want, text);
   for (const t of ['làm X', 'Việc A', 'xử lý cái này']) assert.ok(!['work', 'fix', 'goal'].includes(TS.classify(t).intent), `mơ hồ không được là sửa: ${t}`);
-  assert.equal(TS.classify('/fixture abc').intent, 'ambiguous', '/fix phải là cả từ');
-  assert.equal(TS.classify('theo dõi CI rồi sửa lỗi').intent, 'work', 'có động từ sửa thì là sửa (không theo dõi ngầm)');
+  assert.equal(TS.classify('/fixture abc').edit, false, '/fix phải là cả từ');
+  assert.equal(TS.classify('theo dõi CI rồi sửa lỗi').edit, false, 'v5.4.2: không có lệnh rõ thì không sửa (theo dõi là chỉ đọc)');
+  assert.equal(TS.classify('/work Sửa repo:\n1. a\n2. b').edit, true); assert.equal(TS.classify('/goal 1. sửa a\n2. sửa b').edit, false, '/goal là mục tiêu chỉ đọc');
 });
 
 test('v5.4 TaskSpec: mục tiêu, phạm vi (đường dẫn), ràng buộc, tiêu chí nghiệm thu, artifact; việc đọc không có artifact sửa; không chứa quyền', () => {
@@ -66,7 +68,7 @@ function wworld(evidence) {
   const w = { calls: { merge: 0 }, journal: [] };
   const orchestrator = { busy: new Map(), stoppers: new Map(), idle: () => Promise.resolve(), onRunUpdate: () => {}, stopRun() {}, openPr: () => Promise.resolve(), resume() {} };
   const engine = { isGitRepo: () => true, worktreeTree: () => 'TREE', mergeRun: () => { w.calls.merge++; }, cleanupWorktree: () => {} };
-  const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: () => 'HEAD1' };
+  const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: () => 'B' }; // v5.4.2: nhánh đích đúng commit gốc đã test (B)
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
   task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence, reviewedTree: 'TREE' };
@@ -253,7 +255,7 @@ test('v5.4 nghiệm thu: mục tiêu sửa lỗi repo thử -> tự chia việc,
   const repo = fixtureRepo();
   const s = await boot();
   await s.repo({ cwd: repo, testCmd: `${process.execPath} test.js` });
-  const r = await s.say('/goal Sửa lỗi cộng số âm trong repo thử:\n1. Sửa hàm add trong calc.js FIXCALC\n2. Sửa README REJECTME\n3. Cập nhật tài liệu SLOW (sau 1)');
+  const r = await s.say('/work Sửa lỗi cộng số âm trong repo thử:\n1. Sửa hàm add trong calc.js FIXCALC\n2. Sửa README REJECTME\n3. Cập nhật tài liệu SLOW (sau 1)');
   assert.equal(r.status, 200, r.text);
   const parentId = r.json.taskId;
   const kids = async () => { const st = await s.state(); const p = st.tasks.find((t) => t.id === parentId); return p.children.map((id) => st.tasks.find((t) => t.id === id)); };
@@ -268,13 +270,15 @@ test('v5.4 nghiệm thu: mục tiêu sửa lỗi repo thử -> tự chia việc,
   assert.ok(!k2.question.options.some((o) => o.id === 'merge'), 'REJECT: không có Merge');
   assert.equal((await s.answer(k2, 'merge')).json.code, 'review_rejected');
   // Duyệt việc 1 -> merge vào repo; việc 3 mở khoá và chạy.
-  assert.equal((await s.answer(k1, 'merge')).status, 200);
+  const m1 = await s.answer(k1, 'merge'); assert.equal(m1.status, 200, m1.text);
   await until(async () => (await kids())[2].state === 'working', 'việc 3 chạy sau khi việc 1 xong', 30000);
   assert.match(fs.readFileSync(path.join(repo, 'calc.js'), 'utf8'), /a \+ b;/, 'lỗi đã sửa trong repo');
   execFileSync(process.execPath, ['test.js'], { cwd: repo });
   // Huỷ việc 2 (REJECT): kết cục cancelled, không phải done.
   [k1, k2] = await kids();
-  assert.equal((await s.answer(k2, 'discard')).status, 200);
+  // v5.4.2: việc 1 đã merge làm nhánh đích đi tiếp -> lần duyệt đang chờ của việc 2 hết hiệu lực, hỏi lại bằng câu mới.
+  const d0 = await s.answer(k2, 'discard'); assert.equal(d0.json.code, 'approval_invalidated', d0.text);
+  assert.equal((await s.answer({ ...k2, question: d0.json.question }, 'discard')).status, 200);
   await until(async () => (await kids())[1].outcome === 'cancelled', 'việc 2 cancelled');
   // Sập khi việc 3 đang chạy; khởi động lại: việc 3 dừng, không tự chạy lại; merge của việc 1 không lặp.
   const merges = () => git(repo, 'log', '--oneline', '--merges').split('\n').filter(Boolean).length + git(repo, 'log', '--oneline').split('\n').length;
@@ -294,18 +298,15 @@ test('v5.4 nghiệm thu: mục tiêu sửa lỗi repo thử -> tự chia việc,
   assert.equal(st.tasks.find((t) => t.id === p2.children[1]).outcome, 'cancelled');
 });
 
-test('v5.4 ý định mơ hồ (e2e): không chạy agent nào, hỏi bạn đọc hay sửa; chọn đọc thì chỉ trả lời, không tạo nhánh', OPT, async () => {
+test('v5.4 ý định mơ hồ (e2e, cập nhật v5.4.2: mặc định chỉ đọc): lời không có lệnh rõ chỉ được trả lời, không tạo nhánh; muốn sửa phải gõ /work', OPT, async () => {
   const repo = makeRepo();
   const s = await boot(); await s.repo({ cwd: repo });
   const r = await s.say('Việc kiểm tra cái này');
-  const t = await s.task(r.json.taskId);
-  assert.equal(t.state, 'needs_you'); assert.equal(t.question.kind, 'intent'); assert.equal(t.question.recommend, 'read');
-  assert.ok(!fs.existsSync(path.join(s.home, 'agent.log')), 'chưa có agent nào chạy');
-  assert.equal((await s.answer(t, 'read')).status, 200);
-  const done = await s.wait(t.id, ['done', 'needs_you']);
+  const done = await s.wait(r.json.taskId, ['done', 'needs_you', 'stopped']);
   assert.equal(done.kind, 'ask'); assert.equal(done.state, 'done');
   assert.equal(git(repo, 'branch', '--list', 'od/*'), '', 'không tạo nhánh sửa');
-  assert.equal((await s.answer(t, 'work')).json.code, 'not_waiting', 'câu cũ không dùng lại để chuyển sang sửa');
+  const d2 = await s.wait((await s.say('Sửa lỗi cộng số âm FIXCALC')).json.taskId, ['done', 'needs_you', 'stopped']);
+  assert.equal(d2.kind, 'ask', 'câu có động từ sửa nhưng không có /work: chỉ đọc'); assert.equal(git(repo, 'branch', '--list', 'od/*'), '');
 });
 
 test('v5.4 theo dõi CI (e2e, gh giả qua broker của server): /watch mở tín hiệu theo SHA, quét lại không trùng; trí nhớ dự án có ghi chú', OPT, async () => {

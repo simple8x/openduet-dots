@@ -24,7 +24,7 @@ test('v5 e2e: xác thực, chống CSRF, OPENDUET_TRUST_LOCAL không còn tác d
 test('v5 e2e: giao việc -> nhánh cô lập tự làm -> một câu hỏi kèm đề xuất -> câu hỏi cũ và nhánh đổi bị từ chối -> sửa tiếp -> merge', OPT, async () => {
   const s = await boot(); const repo = makeRepo();
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
-  const r = await s.say('Thêm file new');
+  const r = await s.say('/work Thêm file new');
   assert.equal(r.status, 200, r.text);
   let t = await s.wait(r.json.taskId, ['needs_you', 'stopped', 'done']);
   assert.equal(t.state, 'needs_you');
@@ -88,7 +88,7 @@ test('v5 e2e: luật shared=allow -> tự merge khi đủ bằng chứng; luật
 test('v5 e2e: thư mục không phải git -> sửa thẳng thư mục là shared -> hỏi duyệt kế hoạch trước -> bắt đầu -> xong', OPT, async () => {
   const s = await boot(); const dir = tmp('od5-plain-');
   await s.repo({ cwd: dir });
-  let t = await s.wait((await s.say('Ghi file')).json.taskId, ['needs_you']);
+  let t = await s.wait((await s.say('/work Ghi file')).json.taskId, ['needs_you']);
   assert.equal(t.question.kind, 'plan');
   assert.match(t.question.why, /sửa thẳng thư mục/);
   assert.ok(!fs.existsSync(path.join(dir, 'new.txt')), 'chưa sửa gì trước khi bạn đồng ý');

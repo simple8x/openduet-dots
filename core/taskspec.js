@@ -1,43 +1,39 @@
 'use strict';
 // v5.4 (Dots/Duet: mục tiêu, không phải lệnh): hiểu ý định từ hội thoại và dựng TaskSpec.
 // Quy tắc tất định, không gọi model: đoán trước được, kiểm được, không tốn token. Model chỉ ĐỀ XUẤT kế hoạch về sau;
-// quyền do Gate quyết. Ý định mơ hồ KHÔNG BAO GIỜ được coi là sửa code: thành câu hỏi cho bạn.
+// quyền do Gate quyết.
 //
-// Ý định: read (đọc/trả lời) | fix (sửa nhanh) | work (sửa có kế hoạch) | research (nghiên cứu) | watch (theo dõi) |
-//         goal (mục tiêu nhiều việc con) | ambiguous (mơ hồ).
+// v5.4.2 (gốc lỗi ý định): quyền sửa code KHÔNG BAO GIỜ được suy từ lời tự do. Đoán "đây là lời sửa" bằng từ khoá là một
+// danh sách chặn không bao giờ đủ (mỗi câu như "giải thích vì sao chức năng sửa file bị lỗi" là một lỗ mới). Bất biến:
+//   Chỉ lệnh rõ /work hoặc /fix (hoặc bạn bấm một lựa chọn sửa code) mới mở writer. Mọi lời khác chỉ chọn GIỮA các
+//   kiểu chỉ đọc (read | research | watch). /goal là mục tiêu nhiều phần chỉ đọc; "/work" kèm danh sách là mục tiêu sửa.
+// Từ khoá chỉ còn dùng để chọn giữa các kiểu chỉ đọc, nên đoán sai không bao giờ thành sửa code.
+//
+// Ý định: read | research | watch (chỉ đọc) | work | fix (sửa, chỉ khi lệnh rõ) | goal (nhiều việc con; edit theo lệnh).
 
-const EDIT = /(^|[^\p{L}])(sửa|fix|thêm|tạo|ghi|viết|cập nhật|đổi|xoá|xóa|bỏ|implement|refactor|add|create|write|update|change|remove|delete|rename|patch|vá|chữa|nâng cấp|upgrade|migrate)(?=[^\p{L}]|$)/iu;
-const READ = /(^|[^\p{L}])(hỏi|là gì|tại sao|vì sao|giải thích|như thế nào|thế nào|ở đâu|có phải|đọc|xem|kiểm tra xem|explain|what|why|how|where|which|show|list|liệt kê|cho biết)(?=[^\p{L}]|$)/iu;
 const RESEARCH = /(^|[^\p{L}])(nghiên cứu|tìm hiểu|so sánh|khảo sát|research|compare|survey|investigate)(?=[^\p{L}]|$)/iu;
 const WATCH = /(^|[^\p{L}])(theo dõi|canh|giám sát|watch|monitor|keep an eye)(?=[^\p{L}]|$)/iu;
-// v5.4.1: động từ sửa bị phủ định ("không sửa code", "đừng đổi file", "don't change") không phải ý định sửa.
-const NEG_EDIT = new RegExp(`(^|[^\\p{L}])(không được|không|đừng|chớ|cấm|do not|don't|dont|never|no)\\s+(?:${EDIT.source.match(/\(sửa[^)]*\)/)[0].slice(1, -1)})(?=[^\\p{L}]|$)`, 'giu');
-// "hỏi thêm", "giải thích thêm", "xem thêm": "thêm" ở đây không phải động từ sửa.
-const READ_MORE = /(^|[^\p{L}])(hỏi|nói|giải thích|xem|đọc|tìm hiểu|cho biết|kể|liệt kê)\s+thêm(?=[^\p{L}]|$)/giu;
 const ITEM = /^\s*(?:\d+[.)]|[-*•])\s+(.+)$/;
 const DEP = /\((?:sau|after|phụ thuộc|depends on)\s*(?:việc|bước|task|step)?\s*([\d\s,]+)\)/i;
+const KIND_OF = { read: 'ask', fix: 'fix', work: 'work', research: 'research', watch: 'ask', goal: 'goal' };
 
-const KIND_OF = { read: 'ask', fix: 'fix', work: 'work', research: 'research', watch: 'ask', goal: 'work' };
-
-// Trả { intent, kind, text, explicit }. explicit = người dùng ghi rõ bằng cú pháp (?, /ask, /fix...).
+// -> { intent, kind, text, explicit, edit }. edit = true CHỈ khi có lệnh /work hoặc /fix.
 function classify(raw) {
   let s = String(raw || '').trim();
   let m;
-  if (s.startsWith('?')) return { intent: 'read', kind: 'ask', text: s.slice(1).trim(), explicit: true };
-  if ((m = /^\/(ask|research|fix|work|watch|goal)\b\s*/.exec(s))) {
+  if (s.startsWith('?')) return { intent: 'read', kind: 'ask', text: s.slice(1).trim(), explicit: true, edit: false };
+  if ((m = /^\/(ask|research|fix|work|watch|goal)\b\s*/i.exec(s))) {
     s = s.slice(m[0].length).trim();
-    const intent = m[1] === 'ask' ? 'read' : m[1];
-    return { intent, kind: KIND_OF[intent], text: s, explicit: true };
+    const cmd = m[1].toLowerCase();
+    const multi = s.split('\n').filter((l) => ITEM.test(l)).length >= 2;
+    if (cmd === 'goal') return { intent: 'goal', kind: 'goal', text: s, explicit: true, edit: false };
+    if (cmd === 'work' && multi) return { intent: 'goal', kind: 'goal', text: s, explicit: true, edit: true };
+    const intent = cmd === 'ask' ? 'read' : cmd;
+    return { intent, kind: KIND_OF[intent], text: s, explicit: true, edit: cmd === 'work' || cmd === 'fix' };
   }
-  const lines = s.split('\n');
-  const items = lines.filter((l) => ITEM.test(l));
-  const edit = EDIT.test(s.replace(NEG_EDIT, ' ').replace(READ_MORE, ' $2 '));
-  if (items.length >= 2 && edit) return { intent: 'goal', kind: 'work', text: s, explicit: false };
-  if (WATCH.test(s) && !edit) return { intent: 'watch', kind: 'ask', text: s, explicit: false };
-  if (RESEARCH.test(s) && !edit) return { intent: 'research', kind: 'research', text: s, explicit: false };
-  if (edit) return { intent: 'work', kind: 'work', text: s, explicit: false };
-  if (READ.test(s) || /\?\s*$/.test(s)) return { intent: 'read', kind: 'ask', text: s, explicit: false };
-  return { intent: 'ambiguous', kind: null, text: s, explicit: false };
+  if (WATCH.test(s)) return { intent: 'watch', kind: 'ask', text: s, explicit: false, edit: false };
+  if (RESEARCH.test(s)) return { intent: 'research', kind: 'research', text: s, explicit: false, edit: false };
+  return { intent: 'read', kind: 'ask', text: s, explicit: false, edit: false };
 }
 
 // Đường dẫn file nhắc trong mục tiêu (phạm vi gợi ý, không phải quyền).
@@ -49,11 +45,11 @@ function pathsIn(s) {
 const sentences = (s) => String(s).split(/\n|(?<=[.;])\s+/).map((x) => x.replace(ITEM, '$1').trim()).filter(Boolean);
 
 // TaskSpec: mục tiêu, phạm vi, ràng buộc, tiêu chí nghiệm thu, artifact mong đợi. Không chứa quyền.
-function buildSpec({ text, intent, repoId = null }) {
+function buildSpec({ text, intent, repoId = null, edit = null }) {
   const s = String(text || '').trim();
   const constraints = sentences(s).filter((x) => /(không được|đừng|không sửa|không đụng|chỉ được|must not|do not|don't|never|only)/i.test(x)).slice(0, 10);
   const accept = sentences(s).filter((x) => /(nghiệm thu|tiêu chí|acceptance|phải (pass|xanh|qua)|test .*(pass|xanh)|kết quả mong đợi)/i.test(x)).slice(0, 10);
-  const edits = ['work', 'fix', 'goal'].includes(intent);
+  const edits = edit === null ? ['work', 'fix'].includes(intent) : edit === true;
   const acceptance = [...accept];
   if (edits) acceptance.push('Lệnh test của repo thoát 0 trên đúng tree được review', 'Reviewer độc lập trả ACCEPT cho đúng tree đó');
   const artifacts = edits ? ['branch', 'diff', 'test_log', 'review'] : intent === 'watch' ? ['signal'] : ['answer'];

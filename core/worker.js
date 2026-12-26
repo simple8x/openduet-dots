@@ -18,6 +18,11 @@ const autoMergeOk = (run) => Boolean(run.evidence && run.evidence.reviewOk && T.
 const realOf = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
 const refuse = (code, error) => ({ status: 409, body: { error, code } });
 
+// Trạng thái run còn tiến trình/luồng có thể đang chạy (dừng được, chưa xác nhận dừng).
+const LIVE_RUN = new Set(['pending_start', 'planning', 'running']);
+// Trạng thái run đã yên (không còn tiến trình). Việc working mà run ở trạng thái lạ/thiếu: coi như còn sống (fail closed).
+const SETTLED_RUN = new Set(['pending_plan_approval', 'await_merge', 'failed', 'stopped', 'done', 'merged', 'rejected']);
+
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
@@ -45,7 +50,10 @@ class Worker {
   targetOf(task, repo) {
     let now = { cwd: null, identity: null, branch: null };
     try { if (repo.cwd) now = this.git.inspect(repo.cwd); } catch { /* không đo được: null, vẫn được ghi vào dấu */ }
-    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null];
+    // v5.4.2: + commit gốc đã test của run và đầu nhánh đích hiện tại: nhánh đích đi tiếp thì duyệt cũ hết hiệu lực.
+    let baseHead = null;
+    try { if (task.run?.baseBranch && task.run?.repoCwd) baseHead = this.git.headOf(task.run.repoCwd, task.run.baseBranch) || null; } catch { baseHead = null; }
+    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null, task.run?.baseSha || null, baseHead];
   }
 
   // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
@@ -110,12 +118,29 @@ class Worker {
     return null;
   }
 
+  // v5.4.2 (gốc lỗi quyền): quyền sửa là thuộc tính của việc (task.grant), do một hành động rõ của bạn cấp, và được kiểm
+  // ở MỌI đường khởi chạy agent (start, Chạy tiếp, retry, sửa tiếp, duyệt kế hoạch), rồi gắn vào run để engine kiểm lại
+  // ở từng bước ghi. Việc chỉ đọc không bao giờ có bước ghi. Việc sửa CI còn cần quyền tự sửa CI vẫn bật và cùng epoch.
+  authority(task) {
+    if (!['work', 'fix'].includes(task.kind)) return null;
+    if (task.grant?.edit !== true) return { code: 'edit_not_granted', reason: 'Việc này sửa code nhưng chưa được bạn cho phép sửa (cần lệnh /work, /fix hoặc bấm chọn sửa code).' };
+    if (task.origin === 'ci' || task.grant.by === 'ci_autofix') {
+      const repo = this.getRepo(task.repoId);
+      if (!repo || repo.ciAutofix !== true) return { code: 'edit_not_granted', reason: 'Quyền tự sửa CI của repo đã tắt.' };
+      if (!task.ciPin || task.ciPin.gen !== this.epoch()) return { code: 'stopped', reason: 'Việc sửa CI có từ trước lần Dừng tất cả; không chạy.' };
+    }
+    return null;
+  }
+
   start(task) {
+    if (task.kind === 'goal') return; // v5.4.2: việc cha của mục tiêu chỉ điều phối, không bao giờ tự chạy agent
     const repo = this.getRepo(task.repoId);
     if (!repo) return this.block(task, 'Repo của việc này không còn trong cấu hình.', 'no_repo');
     if (this.isPaused()) return this.block(task, 'Đang dừng tất cả.', 'paused');
     const untrusted = this.trustRefusal(task);
     if (untrusted) return this.block(task, untrusted, 'sandbox_required');
+    const auth = this.authority(task);
+    if (auth) return this.block(task, auth.reason, auth.code);
     // v5.4.1: việc con của mục tiêu: phụ thuộc/ngân sách/việc cha được kiểm ở đây, không chỉ ở bộ lập lịch.
     const g = this.canRun(task, 'start');
     if (g && g.wait) { Object.assign(task, { state: 'queued', waiting: { code: g.code, reason: g.reason } }); this.onChange(task); return; }
@@ -135,8 +160,14 @@ class Worker {
       task.routes = rt.routes; task.sameReviewer = rt.sameReviewer;
     }
     try { run = this.orchestrator.createRun(this.channelFor(repo), task.objective, task.kind); } catch (err) { return this.block(task, err.message, 'start_failed'); }
+    // v5.4.2 (gốc lỗi CI watch): việc sửa CI làm trên đúng nhánh/SHA đã pin, không trên nhánh đang checkout.
+    if (task.ciPin) {
+      if (!run.useWorktree) return this.block(task, 'Việc sửa CI cần worktree riêng tách từ đúng SHA đã pin; repo đang tắt worktree.', 'pin_requires_worktree');
+      run.pin = { branch: task.ciPin.branch, sha: task.ciPin.sha };
+    }
     if (task.spec) run.spec = task.spec; // v5.4: TaskSpec đi cùng run (reviewer đọc tiêu chí nghiệm thu, ràng buộc)
     run.taskId = task.id;
+    run.editGranted = this.authority(task) === null && ['work', 'fix'].includes(task.kind); // engine kiểm ở từng bước ghi
     run.autonomyMode = d.decision === 'pass' ? 'full_auto' : 'ask_each';
     task.gateCode = d.code;
     task.run = run;
@@ -199,6 +230,8 @@ class Worker {
   // nhưng bạn vẫn thấy câu hỏi, và câu hỏi được tính lại khi bạn trả lời lựa chọn khác.
   askMerge(task, stale = false) {
     const run = task.run;
+    // v5.4.2: nhánh đích không còn ở commit gốc đã test -> không hỏi Merge; hỏi Test và review lại (cập nhật nhánh gốc).
+    if (!stale && run.baseBranch && run.baseSha && this.git.headOf(run.repoCwd, run.baseBranch) !== run.baseSha) stale = 'target';
     const base = T.mergeQuestion(run, { stale });
     const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
     if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
@@ -255,6 +288,11 @@ class Worker {
     if (action === 'merge' && run.baseBranch) {
       const head = this.git.headOf(run.repoCwd, run.baseBranch);
       if (!ev.targetHead || head !== ev.targetHead) return deny('stale_base', 'Nhánh đích đã có thay đổi sau lần review; cần test và review lại.');
+      // v5.4.2 (gốc lỗi): so với commit gốc ĐÃ TEST, không phải đầu nhánh lúc hỏi (có thể đã đi tiếp trước khi hỏi).
+      // Bất biến: merge chỉ khi đầu nhánh đích == commit gốc đã test == commit gốc của run; khi đó kết quả merge có đúng
+      // tree đã test và review (engine mergeRun kiểm lại lần cuối ngay trước lệnh git merge).
+      const testedBase = run.evidence?.test?.base || null;
+      if (run.baseSha && (head !== run.baseSha || (testedBase && testedBase !== run.baseSha))) return deny('stale_base', 'Nhánh đích không còn ở commit gốc đã test; bấm Test và review lại để cập nhật nhánh gốc rồi test lại.');
     }
     if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
     try {
@@ -296,6 +334,7 @@ class Worker {
       q.consumed = true; this.persistApproval();
       this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: `intent_${choice}`, by: 'user' });
       task.kind = { read: 'ask', work: 'work', research: 'research' }[intent];
+      if (intent === 'work') task.grant = { edit: true, by: 'user_press', at: T.nowIso() }; // v5.4.2: bạn bấm chọn sửa code
       if (task.spec) task.spec = { ...TS.buildSpec({ text: task.spec.objective, intent, repoId: task.repoId }) };
       task.question = null; task.state = 'working';
       T.addUpdate(task, `Bạn chọn: ${q.options.find((o) => o.id === choice).label}.`);
@@ -308,7 +347,8 @@ class Worker {
       const changed = Object.keys(now).filter((k) => q.ctx?.[k] !== now[k]);
       if (changed.length) {
         this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, by: 'user', decision: 'invalidated', code: changed.join(',') });
-        this.setQuestion(task, q);
+        // v5.4.2: câu hỏi merge được dựng lại từ trạng thái hiện tại (bằng chứng, commit gốc), không chép lựa chọn cũ.
+        if (q.kind === 'merge' && task.run) this.askMerge(task); else this.setQuestion(task, q);
         this.onChange(task);
         return { status: 409, body: { error: `Bối cảnh đã đổi (${changed.join(', ')}) sau khi hỏi; hãy xem câu hỏi mới.`, code: 'approval_invalidated', changed, question: task.question } };
       }
@@ -327,10 +367,17 @@ class Worker {
       // Lựa chọn bị lọc vì ngoài phạm vi lúc hỏi: đo lại mục tiêu thật để trả đúng lý do, không phải "không có lựa chọn".
       const eb = ['merge', 'pr'].includes(choice) && task.run ? T.evidenceBlock(task.run) : null; // v5.4
       if (eb) return refuse(eb.code, eb.why);
+      if (choice === 'merge' && task.run?.baseSha && task.run.baseBranch && this.git.headOf(task.run.repoCwd, task.run.baseBranch) !== task.run.baseSha) { // v5.4.2
+        const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); // phạm vi/danh tính repo trước (lý do gốc hơn)
+        if (d.decision === 'deny') return refuse(d.code, d.reason);
+        return refuse('stale_base', 'Nhánh đích không còn ở commit gốc đã test; bấm Test và review lại.');
+      }
       if (q.allOptions?.includes(choice)) { const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); if (d.decision === 'deny') return refuse(d.code, d.reason); }
       return { status: 400, body: { error: 'Lựa chọn không có trong câu hỏi.', code: 'bad_choice' } };
     }
     if (['approve', 'revise', 'retry'].includes(choice)) { // v5.4.1 (audit P0): retry/sửa tiếp/duyệt cũng qua cổng của mục tiêu
+      const auth = this.authority(task); // v5.4.2: và qua cổng quyền sửa
+      if (auth) return refuse(auth.code, auth.reason);
       const g = this.canRun(task, choice === 'approve' || q.kind === 'plan' ? 'approve' : 'resume');
       if (g) return refuse(g.code, g.reason);
     }
@@ -386,11 +433,12 @@ class Worker {
     Object.assign(task, { autoTried: false, autoPending: false, blocked: null, outcome: null });
     task.attempts = [...(task.attempts || []), { n: (task.attempts || []).length + 1, at: T.nowIso(), note: T.oneLine(note || '', 80) }]; // v5.4
     T.addUpdate(task, note ? `Làm tiếp với hướng dẫn: ${note}` : 'Chạy lại.');
+    task.run.editGranted = this.authority(task) === null && ['work', 'fix'].includes(task.kind);
     this.orchestrator.resume(task.run, this.channelFor(repo), note);
   }
 
   stop(task) {
-    if (task.run && ['pending_start', 'planning', 'running'].includes(task.run.status)) { this.orchestrator.stopRun(task.run); return true; }
+    if (task.run && LIVE_RUN.has(task.run.status)) { this.orchestrator.stopRun(task.run); return true; }
     return false;
   }
 
@@ -429,8 +477,11 @@ class Worker {
     for (;;) {
       const left = pending();
       if (!left.length && extraDone) {
-        const working = tasks.filter((t) => t.state === 'working').map((t) => t.id);
-        return working.length ? { ok: false, pending: working, why: 'task_still_working' } : { ok: true, pending: [] };
+        // v5.4.2 (gốc lỗi): đo tác dụng còn sống, không đo trạng thái hiển thị. Việc cha của mục tiêu và việc theo dõi CI
+        // "working" nhưng không sở hữu tiến trình nào; việc còn sống = run còn trạng thái chạy, hiệu ứng (push/PR) đang
+        // chạy, hay tự merge đang chờ. Bất biến: xác nhận thành công khi và chỉ khi không còn tác dụng nào sống.
+        const live = tasks.filter((t) => (t.run && (LIVE_RUN.has(t.run.status) || (t.state === 'working' && !SETTLED_RUN.has(t.run.status)))) || t.effectInFlight || t.autoPending).map((t) => t.id);
+        return live.length ? { ok: false, pending: live, why: 'task_still_working' } : { ok: true, pending: [] };
       }
       if (timeoutMs !== null && Date.now() - t0 >= timeoutMs) return { ok: false, pending: left.length ? left : ['checkin'], why: 'timeout' };
       await new Promise((r) => setTimeout(r, 50));
@@ -441,6 +492,9 @@ class Worker {
     if (task.approvalInDoubt) throw Object.assign(new Error('Lần duyệt trước có kết quả chưa xác định; kiểm tra repo/remote, không chạy lại việc này.'), { status: 409, code: 'approval_in_doubt' });
     if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
     if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
+    if (task.kind === 'goal') throw Object.assign(new Error('Mục tiêu không tự chạy; chạy tiếp từng việc con.'), { status: 409, code: 'goal_container' });
+    const auth = this.authority(task); // v5.4.2: Chạy tiếp không lách được quyền sửa
+    if (auth) throw Object.assign(new Error(auth.reason), { status: 409, code: auth.code });
     const g = this.canRun(task, 'resume'); // v5.4.1 (audit P0): Chạy tiếp không lách được phụ thuộc, ngân sách hay mục tiêu đã dừng
     if (g) throw Object.assign(new Error(g.reason), { status: 409, code: g.code });
     if (!task.run) return this.start(task);

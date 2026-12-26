@@ -366,7 +366,8 @@ function startScheduled(job, gen) {
   if (isPaused() || epoch() !== gen) return journal.append({ type: 'schedule', code: 'stopped' });
   const repo = getRepo(job.repoId);
   if (!repo) return journal.append({ type: 'schedule', code: 'no_repo' });
-  const task = coordinator.createTask({ objective: job.objective, kind: job.kind || 'work', repo, origin: 'schedule' });
+  const kind = job.kind || 'work';
+  const task = coordinator.createTask({ objective: job.objective, kind, repo, origin: 'schedule', extra: ['work', 'fix'].includes(kind) ? { grant: { edit: true, by: 'schedule', job: job.id || null, at: T.nowIso() } } : {} }); // v5.4.2: lịch bạn đặt
   worker.start(task);
 }
 const proactive = new Proactive({
@@ -560,6 +561,7 @@ async function handleWrite(method, pathname, body) {
       const note = String(body.note || '').trim();
       if (note) task.objective += `\n\nGhi chú của bạn: ${note}`;
       task.origin = 'user'; // bạn nhận gợi ý: từ đây là việc bạn giao
+      if (['work', 'fix'].includes(task.kind)) task.grant = { edit: true, by: 'user_press', at: T.nowIso() }; // v5.4.2: bạn bấm Nhận
       worker.start(task);
       return ok();
     }
@@ -677,7 +679,7 @@ async function doStopAll() {
   flushState();
   journal.append({ type: 'stop_all', by: 'user', count: stopped.length });
   const deadline = STOP_CONFIRM_SEC ? Date.now() + STOP_CONFIRM_SEC * 1000 : null;
-  const r = await worker.confirmStopped(state.tasks, { timeoutMs: STOP_CONFIRM_SEC ? STOP_CONFIRM_SEC * 1000 : null, extra: checkin ? [checkin] : [] });
+  const r = await worker.confirmStopped(state.tasks, { timeoutMs: STOP_CONFIRM_SEC ? STOP_CONFIRM_SEC * 1000 : null, extra: [checkin, ciWatch ? ciWatch.idle() : null].filter(Boolean) });
   flushState();
   const unconfirmed = (pending, why, extra = {}) => {
     journal.append({ type: 'stop_all', code: 'stop_unconfirmed', count: pending.length });

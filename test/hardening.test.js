@@ -230,7 +230,7 @@ const { safeReason } = require('../orchestrator');
 
 test('v4.2 R1: gọi thẳng performStep (không qua runStep) mà ném lỗi -> bước vẫn kết thúc; qua runStep không ghi lỗi hai lần', async () => {
   const o = orch(); // getConnection trả null -> executeStep ném "API key của bước này đã bị xoá"
-  const run = { id: 'r', status: 'running', steps: [], models: {} };
+  const run = { id: 'r', status: 'running', steps: [], models: {}, editGranted: true }; // v5.4.2: bước ghi cần run mang quyền sửa
   const s1 = o.addStep(run, 'coder', 'c', 'api:gone');
   await assert.rejects(o.performStep(run, s1, 'p'), /bị xoá/);
   assert.equal(s1.status, 'failed');
