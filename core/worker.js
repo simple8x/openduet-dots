@@ -18,8 +18,9 @@ const refuse = (code, error) => ({ status: 409, body: { error, code } });
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
-  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null }) {
-    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec });
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persist = () => {}, policyRev = () => 0 }) {
+    // persist: ghi state xuống đĩa NGAY (đồng bộ, fsync). policyRev: số hiệu chính sách đã lưu, tăng ở mọi lần đổi luật.
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persist, policyRev });
   }
 
   // v5.3.1 (quyết định duyệt): một lần duyệt chỉ có hiệu lực cho đúng bối cảnh lúc hỏi. Dấu bối cảnh: hợp đồng (cấu hình repo
@@ -30,7 +31,8 @@ class Worker {
     const h = (v) => crypto.createHash('sha256').update(JSON.stringify(v ?? null)).digest('hex').slice(0, 16);
     return {
       contract: h({ rev: repo.rev || 0, trust: repo.trust, testCmd: repo.testCmd, setupCmd: repo.setupCmd, defaultAgent: repo.defaultAgent, roles: repo.roles, models: repo.models, useWorktree: repo.useWorktree, connectors: repo.connectors }),
-      policy: h(this.getRules()),
+      // v5.3.3 (F3): kèm số hiệu chính sách đã lưu: đổi luật rồi khôi phục y như cũ vẫn khác dấu, lần duyệt cũ không sống lại.
+      policy: h({ rev: this.policyRev(), rules: this.getRules() }),
       goal: h([task.objective, task.kind]),
       // v5.3.2 (B4): đích = đường dẫn repo + danh tính repo (git) + nhánh hiện tại + nhánh đích + nhánh của run. Đổi rồi
       // đổi lại vẫn vô hiệu, vì câu hỏi cũ đã bị thay bằng câu hỏi mới ở lần trả lời đầu tiên sau khi đổi.
@@ -140,7 +142,7 @@ class Worker {
     if (run.status === 'pending_plan_approval') {
       if (task.question?.kind !== 'plan') this.setQuestion(task, this.filterOptions(task, T.planQuestion(run, task.gateCode, this.isolated(task))));
     } else if (run.status === 'await_merge') {
-      if (!task.autoPending && !task.effectInFlight && (task.question?.kind !== 'merge' || task.question.tree !== (run.reviewedTree || null))) this.onReviewed(task);
+      if (!task.autoPending && !task.effectInFlight && !task.effectPending && !task.effectUnknown && (task.question?.kind !== 'merge' || task.question.tree !== (run.reviewedTree || null))) this.onReviewed(task);
     } else if (run.status === 'failed') {
       if (task.question?.kind !== 'failed') this.setQuestion(task, this.filterOptions(task, T.failedQuestion(run)));
     } else {
@@ -228,20 +230,26 @@ class Worker {
       if (!ev.targetHead || head !== ev.targetHead) return deny('stale_base', 'Nhánh đích đã có thay đổi sau lần review; cần test và review lại.');
     }
     if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
+    // v5.3.3 (F3): ghi bền "đã bắt đầu" TRƯỚC khi làm. Sập giữa chừng -> lúc khởi động đối chiếu kết quả thật hoặc chặn
+    // (không biết kết quả thì không cho làm lại bằng lần duyệt nào cũ).
+    task.effectPending = { action, by, questionId: ev?.questionId || null, targetHead: ev?.targetHead || null, at: T.nowIso() };
+    this.persist();
     try {
       if (action === 'merge') { this.engine.mergeRun(run); run.status = 'merged'; }
-      if (action === 'discard') { this.engine.cleanupWorktree(run); run.status = 'rejected'; }
+      if (action === 'discard') { this.engine.cleanupWorktree(run, { force: true }); run.status = 'rejected'; } // bạn chọn Huỷ nhánh: xoá cả file chưa theo dõi
       if (action === 'pr') {
         task.effectInFlight = true;
         try { await this.orchestrator.openPr(run); } finally { task.effectInFlight = false; }
         run.status = 'done';
       }
     } catch (err) {
+      task.effectPending = null; this.persist(); // lỗi đã biết (ném ra), không phải "không rõ kết quả"
       this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'failed', code: err.code || 'error' });
       // v5.3.2: đã bắt đầu thao tác (có thể đã có tác dụng một phần): đánh dấu để lần duyệt này không bao giờ được dùng lại.
       return { status: 409, body: { error: err.message, code: err.code || 'effect_failed', started: true } };
     }
     run.finishedAt = T.nowIso();
+    task.effectPending = null; this.persist();
     this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'done' });
     this.orchestrator.onRunUpdate(run);
     return { status: 200, body: { ok: true } };
@@ -288,10 +296,11 @@ class Worker {
     // bị từ chối trước lúc bắt đầu (không có tác dụng gì). Đã bắt đầu mà lỗi (started) -> giữ đã dùng và hỏi lại bằng câu hỏi
     // mới (id mới, bối cảnh mới): muốn làm lại phải duyệt lại.
     q.consumed = true;
+    this.persist(); // v5.3.3 (F3): đã dùng được ghi bền trước mọi tác dụng; sập rồi khởi động lại vẫn là đã dùng
     const reopen = (r) => { if (task.question === q) q.consumed = false; return r; };
     if (['merge', 'pr', 'discard'].includes(choice)) {
       let r;
-      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, questionId: q.id }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
       if (r.status === 200) return r;
       if (r.body.started) { this.askMerge(task); this.onChange(task); r.body.question = task.question; return r; }
       reopen(r);
@@ -371,7 +380,19 @@ class Worker {
     }
   }
 
-  resume(task, note = '') {
+  resume(task, note = '', { ackUnknown = false } = {}) {
+    // v5.3.3 (F3): thao tác đã bắt đầu mà không rõ kết quả: không chạy tiếp ngầm. Chỉ khi bạn xác nhận đã kiểm tra repo
+    // (ackUnknown) mới hỏi lại bằng câu hỏi MỚI; vẫn phải duyệt lại, không làm gì tự động.
+    if (task.effectUnknown) {
+      if (!ackUnknown) throw Object.assign(new Error(`Thao tác ${task.effectUnknown.action} đã bắt đầu trước khi server dừng và chưa xác định được kết quả. Kiểm tra repo/remote rồi xác nhận để được hỏi lại.`), { status: 409, code: 'effect_outcome_unknown' });
+      if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
+      this.journal.append({ type: 'effect', taskId: task.id, action: task.effectUnknown.action, by: 'user', decision: 'unknown_acknowledged', code: 'effect_outcome_unknown' });
+      Object.assign(task, { effectUnknown: null, blocked: null });
+      T.addUpdate(task, 'Bạn xác nhận đã kiểm tra; hỏi lại để duyệt mới.');
+      this.askMerge(task);
+      this.onChange(task);
+      return;
+    }
     if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
     if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
     if (!task.run) return this.start(task);
@@ -395,8 +416,61 @@ class Worker {
         T.addUpdate(t, 'Server khởi động lại giữa chừng; bấm Chạy tiếp để làm tiếp.');
       }
       if (t.autoPending || t.effectInFlight) Object.assign(t, { autoPending: false, effectInFlight: false });
+      if (t.effectPending) { this.reconcileEffect(t); continue; }
+      if (t.effectUnknown) continue; // vẫn chặn tới khi bạn xác nhận
+      // Câu hỏi đã dùng nhưng chưa có tác dụng nào được ghi: thay bằng câu hỏi mới (id mới), câu cũ không dùng lại được.
+      if (t.question?.consumed) { this.setQuestion(t, t.question); T.addUpdate(t, 'Sau khởi động lại: câu trả lời trước chưa được thực hiện; hỏi lại.'); }
       if (r && r.status === 'await_merge' && t.question?.kind !== 'merge') { this.askMerge(t); T.addUpdate(t, 'Sau khởi động lại: chờ bạn quyết merge.'); }
     }
+  }
+
+  // v5.3.3 (F3): đối chiếu thao tác đã bắt đầu trước khi server dừng. Kết quả "đã xong" hoặc "chưa bắt đầu" chỉ khi đọc được
+  // bằng chứng trên repo; còn lại là KHÔNG RÕ -> chặn (fail-closed).
+  reconcileEffect(t) {
+    const p = t.effectPending; const r = t.run;
+    let out = 'unknown';
+    try { out = r ? this.effectOutcome(r, p.action, p) : 'unknown'; } catch { out = 'unknown'; }
+    this.journal.append({ type: 'effect', taskId: t.id, action: p.action, by: p.by, decision: 'recovered', code: out });
+    t.effectPending = null;
+    if (out === 'done') {
+      if (p.action === 'merge') r.status = 'merged';
+      if (p.action === 'discard') r.status = 'rejected';
+      if (p.action === 'pr') r.status = 'done';
+      r.finishedAt ||= T.nowIso();
+      T.addUpdate(t, `Sau khởi động lại: xác nhận ${p.action} đã xong.`);
+      this.sync(r);
+    } else if (out === 'not_started') {
+      T.addUpdate(t, `Sau khởi động lại: ${p.action} chưa có tác dụng; hỏi lại để duyệt mới.`);
+      this.askMerge(t);
+    } else {
+      t.effectUnknown = { action: p.action, at: p.at };
+      t.question = null; t.state = 'stopped';
+      t.blocked = { reason: `${p.action} đã bắt đầu trước khi server dừng, chưa xác định được kết quả; kiểm tra repo/remote rồi xác nhận`, code: 'effect_outcome_unknown' };
+      T.addUpdate(t, `Sau khởi động lại: không rõ kết quả ${p.action}; đã chặn, không tự làm lại.`);
+    }
+  }
+
+  // Bằng chứng trên repo: 'done' | 'not_started' | 'unknown'.
+  effectOutcome(r, action, p = {}) {
+    const cwd = r.repoCwd;
+    if (!cwd || !this.git.realDir(cwd)) return 'unknown';
+    if (this.git.mergeInProgress(cwd)) return 'unknown';
+    const tip = r.branchName ? this.git.headOf(cwd, r.branchName) : null;
+    const wt = !!(r.worktreePath && require('fs').existsSync(r.worktreePath));
+    if (action === 'merge') {
+      if (r.status === 'merged') return 'done';
+      const base = r.baseBranch ? this.git.headOf(cwd, r.baseBranch) : null;
+      if (!tip || !base) return 'unknown'; // nhánh đã bị xoá (có thể đã merge rồi dọn) hoặc không đọc được: không đoán
+      if (tip === r.baseSha) return wt ? 'not_started' : 'unknown'; // chưa commit phần việc -> chưa merge
+      return this.git.isAncestor(cwd, tip, base) ? 'done' : (wt && p.targetHead && base === p.targetHead ? 'not_started' : 'unknown'); // nhánh đích chưa nhúc nhích = chưa merge
+    }
+    if (action === 'discard') {
+      if (!wt && !tip) return 'done';
+      if (wt && tip) return 'not_started';
+      return 'unknown';
+    }
+    if (action === 'pr') return r.prUrl ? 'done' : 'unknown'; // phía remote không kiểm được từ đây
+    return 'unknown';
   }
 }
 

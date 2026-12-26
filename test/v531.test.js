@@ -109,8 +109,10 @@ test('v5.3.1 E2 (e2e, root + UID 65534): việc chạy qua pipeline trong sandbo
   fs.mkdirSync(path.join(repo, '.openduet-worktrees'));
   execFileSync('chown', ['-R', '65534:65534', repo]);
   const s = await boot({ binOutside: true, openToSandboxUid: 65534, env: { OPENDUET_SANDBOX_UID: '65534', OPENDUET_SANDBOX_GID: '65534', OPENDUET_SANDBOX: 'required' } });
-  const st = await s.req('GET', '/api/security');
-  assert.equal(st.json.sandbox?.engineDropUid ?? st.json.engineDropUid ?? '65534', '65534');
+  // v5.3.3 (F1): đọc đúng route có thật (/api/state .security), không có giá trị dự phòng.
+  const sec = (await s.state()).security;
+  assert.equal(String(sec.sandbox.engineDropUid), '65534', JSON.stringify(sec.sandbox));
+  assert.equal(sec.sandbox.engineFailClosed, false);
   await s.repo({ cwd: repo });
   const t = await s.wait((await s.say('Việc E2')).json.taskId, ['needs_you', 'failed', 'done']);
   assert.equal(t.question?.kind, 'merge', s.log.slice(-1500) + JSON.stringify((await s.req('GET', `/api/tasks/${t.id}`)).json).slice(0, 1500));

@@ -179,12 +179,13 @@ function createWorktree(repoCwd, runId) {
 }
 
 // Chụp toàn bộ cây file hiện tại (kể cả file mới) thành một tree, không đụng index thật.
+// v5.3.3 (F2, cùng nguyên nhân E1): KHÔNG chép index thật (chép làm mất bảo vệ racy-git, bỏ sót ghi đè cùng độ dài).
+// Dựng index tạm từ HEAD bằng read-tree (không có stat) rồi add -A băm lại mọi file.
 function snapshotTree(cwd) {
   const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
   try {
-    const realIndex = path.resolve(cwd, runGit(cwd, ['rev-parse', '--git-path', 'index']));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
     const env = { GIT_INDEX_FILE: tmpIndex };
+    runGit(cwd, ['read-tree', tryGit(cwd, ['rev-parse', '--verify', 'HEAD']) || EMPTY_TREE], env);
     runGit(cwd, ['add', '-A'], env);
     return runGit(cwd, ['write-tree'], env);
   } finally {
@@ -260,6 +261,8 @@ function worktreeTree({ worktreePath }) {
 // diệt (và chờ) mọi tiến trình con trong đó TRƯỚC khi tiến trình cha nhận được sự kiện thoát. Vậy: sandbox đang chạy VÀ
 // run không còn tiến trình con nào đã đăng ký (live=false) -> không còn ai ghi. Thiếu hàng rào (không có sandbox) hoặc còn
 // tiến trình -> null (không xác minh được) -> giữ worktree và nhánh.
+// v5.3.3 (F2): cây git không thấy file bị .gitignore. Worktree mới tạo không có file nào ngoài cây, nên còn file bị bỏ qua
+// hay chưa theo dõi là dữ liệu chưa xác minh: không coi là "không đổi" (null + lý do), không xoá.
 function unchangedVerified(run, { live = false } = {}) {
   if (!run.worktreePath) return true;
   if (!SANDBOX.active || live) return null;
@@ -267,8 +270,17 @@ function unchangedVerified(run, { live = false } = {}) {
     const tree = worktreeTree(run);
     const base = runGit(run.worktreePath, ['rev-parse', `${run.baseSha || 'HEAD'}^{tree}`]);
     if (!tree || !base) return null;
-    return tree === base;
+    if (tree !== base) return false;
+    const extra = untrackedOrIgnored(run.worktreePath);
+    if (extra.length) { run.keepReason = `Không có thay đổi được git theo dõi nhưng worktree còn ${extra.length} file bị .gitignore hoặc chưa theo dõi (vd ${extra.slice(0, 3).join(', ')}); giữ nguyên worktree và nhánh để bạn kiểm tra.`; return null; }
+    return true;
   } catch { return null; }
+}
+
+// File trong worktree mà cây git không chứa: bị .gitignore ("!!") hoặc chưa theo dõi ("??").
+function untrackedOrIgnored(worktreePath) {
+  return runGit(worktreePath, ['status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all'])
+    .split('\0').filter((x) => x.startsWith('!! ') || x.startsWith('?? ')).map((x) => x.slice(3));
 }
 
 function assertFresh(run) {
@@ -300,20 +312,39 @@ function mergeRun(run) {
     if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) runGit(repoCwd, ['merge', '--abort']);
     throw new Error(conflicts ? `Xung đột ở: ${conflicts.split('\n').join(', ')}. Đã huỷ merge, nhánh vẫn còn.` : err.message);
   }
-  cleanupWorktree(run);
+  keepOrCleanup(run);
+}
+
+// Sau merge/PR (đã xong): dọn worktree nếu xác minh được; không thì giữ lại và ghi chú, không làm hỏng kết quả effect.
+function keepOrCleanup(run) {
+  try { cleanupWorktree(run); } catch (err) { run.cleanupKept = err.message; run.notes.push(`Giữ worktree: ${err.message}`); }
 }
 
 function tryWorktreeTree(run) {
   try { return worktreeTree(run); } catch (err) { logSafe('[vân tay nhánh]', err); return null; }
 }
 
-function cleanupWorktree(run) {
+// v5.3.3 (F2): force=false (dọn tự động sau merge/PR/không đổi): còn file bị .gitignore hoặc chưa theo dõi, hay không đọc
+// được trạng thái -> không xoá gì, ném lỗi. force=true chỉ khi bạn chọn "Huỷ nhánh". Xoá worktree thất bại (thư mục còn,
+// hoặc git vẫn đăng ký) -> KHÔNG xoá nhánh và các ref điểm khôi phục.
+function cleanupWorktree(run, { force = false } = {}) {
   const { repoCwd, worktreePath, branchName } = run;
+  const fail = (code, msg) => { throw Object.assign(new Error(msg), { code }); };
   if (worktreePath && fs.existsSync(worktreePath)) {
+    if (!force) {
+      // .git của worktree mất (vd lần xoá trước dở dang) thì git sẽ đọc repo cha: không còn xác minh được gì.
+      if (!fs.existsSync(path.join(worktreePath, '.git'))) fail('worktree_unverified', 'Worktree không còn file .git (có thể đã bị xoá dở); giữ nguyên thư mục và nhánh.');
+      let extra = null;
+      try { extra = untrackedOrIgnored(worktreePath); } catch { /* không đọc được: coi như chưa xác minh */ }
+      if (extra === null) fail('worktree_unverified', 'Không đọc được trạng thái worktree; giữ nguyên worktree và nhánh.');
+      if (extra.length) fail('worktree_has_unverified_files', `Worktree còn ${extra.length} file bị .gitignore hoặc chưa theo dõi (vd ${extra.slice(0, 3).join(', ')}); giữ nguyên worktree và nhánh.`);
+    }
     tryGit(repoCwd, ['worktree', 'remove', '--force', worktreePath]);
-    fs.rmSync(worktreePath, { recursive: true, force: true });
+    if (force && fs.existsSync(worktreePath)) fs.rmSync(worktreePath, { recursive: true, force: true });
+    if (fs.existsSync(worktreePath)) fail('cleanup_failed', 'Không xoá được worktree; giữ nguyên nhánh.');
   }
   tryGit(repoCwd, ['worktree', 'prune']);
+  if (worktreePath && tryGit(repoCwd, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${worktreePath}`)) fail('cleanup_failed', 'Git vẫn đăng ký worktree; giữ nguyên nhánh.');
   if (branchName) tryGit(repoCwd, ['branch', '-D', branchName]);
   for (const ref of tryGit(repoCwd, ['for-each-ref', '--format=%(refname)', `refs/openduet/${run.id}/`]).split('\n').filter(Boolean)) tryGit(repoCwd, ['update-ref', '-d', ref]);
   for (const s of run.steps) delete s.checkpoint;
@@ -921,7 +952,7 @@ class Orchestrator {
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
       const out = await exec('gh', ['pr', 'create', '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]);
       run.prUrl = (out.match(/https:\/\/\S+/) || [''])[0];
-      cleanupWorktree(run);
+      keepOrCleanup(run);
     } finally {
       this.busy.delete(run.id);
       this.wakeIdle(run.id);
@@ -1061,9 +1092,10 @@ class Orchestrator {
         this.captureDiff(run);
         if (!run.diffStat) run.diffStat = '(có thay đổi so với gốc; diff không đọc được, xem worktree)';
       } else if (v === null) {
+        if (run.keepReason) return this.failRun(run, run.keepReason);
         return this.failRun(run, SANDBOX.active ? 'Không xác minh được worktree có thay đổi hay không; giữ nguyên worktree và nhánh để bạn kiểm tra.' : 'Sandbox không chạy nên không chặn được tiến trình con còn ghi vào worktree; không xoá worktree và nhánh, giữ nguyên để bạn kiểm tra.');
       } else {
-        if (run.worktreePath) cleanupWorktree(run);
+        if (run.worktreePath) { try { cleanupWorktree(run); } catch (err) { return this.failRun(run, err.message); } }
         return this.finish(run, 'done', `ℹ️ Agent chạy xong nhưng không thay đổi file nào: ${run.title}`);
       }
     }
@@ -1147,6 +1179,7 @@ module.exports = {
   worktreeTree,
   cleanupWorktree,
   getWorkDiff, // v5.3.1: xuất để test hồi quy E1
+  snapshotTree, // v5.3.3: xuất để test hồi quy F2
   unchangedVerified,
   clampRetries,
   safeReason,

@@ -35,9 +35,10 @@ test('v5.2→v5.3 P0 sandbox: tham số chặt: không lộ "/" (không --dev-bi
   assert.ok(!pairs(opts, '--ro-bind').includes('/'), 'v5.3: không lộ cả "/" (kể cả chỉ đọc)');
   assert.ok(!opts.includes(w.app) && !opts.includes(w.policy.dataDir), 'v5.3: không mount app, không mount data');
   for (const f of ['--unshare-net', '--new-session', '--unshare-ipc', '--unshare-user', '--disable-userns', '--cap-drop']) assert.ok(opts.includes(f), f);
-  assert.deepEqual(pairs(opts, '--tmpfs'), ['/tmp', '/var/tmp', '/dev/shm', w.home]);
+  // v5.3.3 (F4): lệnh không phải git của engine: TMPDIR riêng là tmpfs riêng của lần chạy (không thấy vùng tạm engine).
+  assert.deepEqual(pairs(opts, '--tmpfs'), ['/tmp', '/var/tmp', '/dev/shm', w.home, w.tmpDir]);
   // v5.3.1 (workspace ghi được riêng cho từng run): thư mục không phải worktree run_* thì chỉ đọc với lệnh không phải git.
-  assert.deepEqual(pairs(opts, '--bind'), [w.tmpDir], 'chỉ TMPDIR riêng ghi được');
+  assert.deepEqual(pairs(opts, '--bind'), [], 'không bind ghi nào từ host');
   assert.ok(pairs(opts, '--ro-bind').includes(w.ws), 'thư mục không phải worktree của run: chỉ đọc');
   assert.equal(cwd, w.ws);
   assert.deepEqual(args.slice(cut + 1), ['sh', '-c', 'x']);
@@ -57,7 +58,7 @@ test('v5.2→v5.3 P0 sandbox: worktree git: bind thêm thư mục git chung (tro
   const repo = path.join(w.wroot, 'real'); fs.mkdirSync(repo); g(repo, 'init', '-q'); g(repo, 'commit', '-q', '--allow-empty', '-m', 'i');
   const wt = path.join(repo, '.openduet-worktrees', 'run_r1'); g(repo, 'worktree', 'add', '-q', '--detach', wt);
   const common = path.join(repo, '.git');
-  assert.deepEqual(pairs(buildStrict(engineArgs(wt, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir, wt], 'agent: chỉ worktree ghi được');
+  assert.deepEqual(pairs(buildStrict(engineArgs(wt, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [wt], 'agent: chỉ worktree ghi được (TMPDIR là tmpfs riêng)');
   assert.deepEqual(pairs(buildStrict(engineArgs(wt, w.app, w.policy.dataDir, ['git', 'add', '-A']), w.policy, {}, { trustedCaller: true }).args, '--bind'), [w.tmpDir, wt, common], 'git do server gọi: thêm .git chung');
   const inApp = path.join(w.app, 'repo'); fs.mkdirSync(inApp);
   assert.throws(() => buildStrict(engineArgs(inApp, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126);
@@ -66,7 +67,8 @@ test('v5.2→v5.3 P0 sandbox: worktree git: bind thêm thư mục git chung (tro
   assert.throws(() => buildStrict(['--dev-bind', '/', '/', '--', 'sh'], w.policy, {}), (e) => e.exit === 125, 'giao diện engine đổi: từ chối');
   const probe = buildStrict(['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/', '--proc', '/proc', '--tmpfs', w.policy.dataDir, '--chdir', '/', '--', 'true'], w.policy, {});
   assert.deepEqual(probe.args.slice(-3), ['/', '--', 'true'], 'phép thử bwrap của sandbox.js lúc nạp vẫn chạy được');
-  assert.deepEqual(pairs(probe.args, '--bind'), [w.tmpDir]);
+  assert.deepEqual(pairs(probe.args, '--bind'), []); // v5.3.3 (F4): TMPDIR riêng là tmpfs riêng
+  assert.ok(pairs(probe.args, '--tmpfs').includes(w.tmpDir));
 });
 
 test('v5.2→v5.3 P0 sandbox: môi trường con chỉ gồm tên được phép; biến bí mật của host không đi qua; danh sách thêm KHÔNG vượt được danh sách chặn', () => {

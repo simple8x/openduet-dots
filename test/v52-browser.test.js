@@ -4,53 +4,12 @@
 // trừ khi OD_REQUIRE_BROWSER=1 (CI) thì thiếu trình duyệt là FAIL.
 const { test } = require('node:test');
 const assert = require('node:assert');
-const fs = require('fs');
 const { PIN, makeRepo, boot } = require('../testlib/e2e');
 
-function findBrowser() {
-  let pkg;
-  try { pkg = JSON.parse(fs.readFileSync(require.resolve('playwright/package.json'), 'utf8')); } catch { return { why: 'chưa cài Playwright' }; }
-  const need = Number((/(\d+)/.exec(pkg.engines?.node || '0') || [0, 0])[1]);
-  if (Number(process.versions.node.split('.')[0]) < need) return { why: `Playwright ${pkg.version} cần Node >= ${need}` };
-  let pw;
-  try { pw = require('playwright'); } catch (err) { return { why: `không nạp được Playwright: ${err.message.split('\n')[0]}` }; }
-  // v5.3: OD_CHROMIUM_PATH = Chromium cài từ nguồn khác (vd npm @sparticuz/chromium khi máy không tải được bản của Playwright).
-  // v5.3.1: bỏ --single-process (Chromium tự đóng khi chạy bằng tài khoản thường).
-  const exe = process.env.OD_CHROMIUM_PATH;
-  if (exe) return fs.existsSync(exe) ? { pw, version: pkg.version, launch: { executablePath: exe, args: ['--no-sandbox', '--disable-gpu'] } } : { why: `OD_CHROMIUM_PATH=${exe} không tồn tại` };
-  try { if (!fs.existsSync(pw.chromium.executablePath())) return { why: `Playwright ${pkg.version} chưa có Chromium (chạy: npx playwright install chromium)` }; } catch { return { why: 'không tìm được Chromium' }; }
-  return { pw, version: pkg.version, launch: {} };
-}
+const { budget, hardDeadline, CAPS, capsWhy, findBrowser } = require('../testlib/browser');
 const found = findBrowser();
 const required = process.env.OD_REQUIRE_BROWSER === '1';
-// v5.3.1 (quyết định: trình duyệt phải có giới hạn số bước, thời gian thực và ngân sách; con số hoãn lại): không có số mặc định
-// trong mã. Thiếu OD_BROWSER_MAX_STEPS hoặc OD_BROWSER_WALL_MS: SKIP (hoặc FAIL khi OD_REQUIRE_BROWSER=1). Hết hạn mức: FAIL,
-// không bao giờ coi là thành công. Số dùng khi chạy thử/CI chỉ là số thử nghiệm, không phải mặc định cho VPS.
-const capInt = (v) => (/^[1-9][0-9]*$/.test(String(v || '')) ? Number(v) : null);
-const CAPS = { steps: capInt(process.env.OD_BROWSER_MAX_STEPS), wallMs: capInt(process.env.OD_BROWSER_WALL_MS) };
-const capsWhy = CAPS.steps && CAPS.wallMs ? '' : 'chưa đặt OD_BROWSER_MAX_STEPS và OD_BROWSER_WALL_MS (giới hạn bắt buộc, không có mặc định)';
-function budget() {
-  let steps = 0; const deadline = Date.now() + CAPS.wallMs;
-  const left = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new Error(`hết hạn mức thời gian trình duyệt (${CAPS.wallMs} ms): không kết luận thành công`); return ms; };
-  return { left, step: async (fn) => { if (++steps > CAPS.steps) throw new Error(`hết hạn mức số bước trình duyệt (${CAPS.steps}): không kết luận thành công`); left(); return fn(left()); }, get steps() { return steps; } };
-}
-// v5.3.2 (B5): hạn mức thời gian CỨNG cho cả vòng đời (khởi động server, mở trình duyệt, các bước, dọn dẹp). Hết hạn: diệt
-// ngay (SIGKILL, đồng bộ) mọi tài nguyên đã đăng ký rồi FAIL, không chờ thao tác đang treo. Dọn dẹp cũng nằm trong hạn mức.
-function hardDeadline(ms, body) {
-  const killers = [];
-  const reg = (kill) => { killers.push(kill); };
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      for (const k of killers.splice(0)) { try { k(); } catch { /* đã chết */ } }
-      reject(new Error(`hết hạn mức thời gian trình duyệt (${ms} ms, cả vòng đời): đã diệt tài nguyên; không kết luận thành công`));
-    }, ms);
-  });
-  const run = Promise.resolve().then(() => body(reg));
-  run.catch(() => {}); // lỗi sau khi đã hết hạn không làm hỏng tiến trình test
-  return Promise.race([run, timeout]).finally(() => clearTimeout(timer));
-}
-module.exports = { budget, hardDeadline, CAPS };
+
 
 test('v5.2 P2 trình duyệt thật: đăng nhập, mở giao diện, giao việc hỏi đáp, thấy việc xong; không lỗi console/trang', { timeout: (CAPS.wallMs || 0) + 60000, skip: (!required && ((!found.pw && found.why) || capsWhy)) || false }, async () => {
   assert.ok(found.pw, `OD_REQUIRE_BROWSER=1 nhưng ${found.why}`);
@@ -58,11 +17,15 @@ test('v5.2 P2 trình duyệt thật: đăng nhập, mở giao diện, giao việ
   const errors = [];
   await hardDeadline(CAPS.wallMs, async (reg) => {
     const b = budget();
-    const s = await boot();
-    reg(() => s.hardKill());
+    const s = await boot({ onChild: reg });
     await s.repo({ cwd: makeRepo() });
-    const browser = await found.pw.chromium.launch({ ...found.launch, timeout: b.left() });
-    reg(() => browser.process()?.kill('SIGKILL'));
+    if (reg.expired) return;
+    // v5.3.3 (F5): Browser của Playwright không có process(); trước đây hàm diệt ném lỗi (bị nuốt) nên hết hạn KHÔNG diệt được
+    // Chromium. Mở bằng launchServer để có tiến trình thật mà diệt, rồi kết nối tới nó.
+    const server = await found.pw.chromium.launchServer({ ...found.launch, timeout: b.left() });
+    reg(() => server.process().kill('SIGKILL'));
+    if (reg.expired) return;
+    const browser = await found.pw.chromium.connect(server.wsEndpoint(), { timeout: b.left() });
     try {
       const context = await browser.newContext();
       const page = await context.newPage();
@@ -80,7 +43,7 @@ test('v5.2 P2 trình duyệt thật: đăng nhập, mở giao diện, giao việ
       await b.step((t) => page.click('header nav button[data-tab="settings"]', { timeout: t }));
       await b.step((t) => page.waitForSelector('#tab-settings h3', { timeout: t }));
       await context.close();
-    } finally { await browser.close(); await s.kill(); }
+    } finally { await browser.close(); await server.close(); await s.kill(); }
   });
   assert.deepEqual(errors, []);
 });
@@ -97,6 +60,24 @@ test('v5.3.1 giới hạn trình duyệt: hết số bước hoặc hết thời
     await new Promise((r) => setTimeout(r, 60));
     await assert.rejects(c.step(async () => 'ok'), /hết hạn mức thời gian/);
   } finally { Object.assign(CAPS, saved); }
+});
+
+test('v5.3.3 F5 trình duyệt thật: hết hạn trong lúc Chromium đang mở; trình duyệt mở xong SAU hạn bị diệt ngay lúc đăng ký, không còn tiến trình', { timeout: 60000, skip: (!required && !found.pw && found.why) || false }, async () => {
+  assert.ok(found.pw, `OD_REQUIRE_BROWSER=1 nhưng ${found.why}`);
+  let browser = null; let pid = null;
+  try {
+  await assert.rejects(hardDeadline(1, async (reg) => { // 1 ms: số thử nghiệm; Chromium (ấm) mở mất vài chục ms, nên hết hạn khi đang mở
+    browser = await found.pw.chromium.launchServer({ ...found.launch, timeout: 30000 });
+    pid = browser.process().pid;
+    reg(() => browser.process().kill('SIGKILL'));
+  }), /hết hạn mức thời gian trình duyệt \(1 ms/);
+  const end = Date.now() + 30000;
+  while (!pid && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(pid, 'Chromium đã mở (sau hạn)');
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  while (alive() && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(alive(), false, 'Chromium mở muộn đã bị diệt');
+  } finally { if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* đã chết */ } } } // test lỗi cũng không để lại Chromium
 });
 
 test('v5.3.2 B5 hạn mức cứng cả vòng đời: thao tác treo (kể cả lúc khởi động hoặc dọn dẹp) bị diệt và FAIL đúng hạn', async () => {

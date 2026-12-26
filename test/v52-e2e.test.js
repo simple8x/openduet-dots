@@ -175,14 +175,29 @@ test('v5.2 P1 production: thiếu cấu hình bắt buộc thì không khởi đ
   const prod = await boot({ env: { OPENDUET_ENV: '' }, expectExit: true });
   assert.equal(prod.exitCode, 1);
   for (const name of ['OPENDUET_LOGIN_MAX_FAILS', 'OPENDUET_CONNECTOR_TIMEOUT_SEC', 'OPENDUET_STOP_CONFIRM_SEC', 'OPENDUET_RETENTION_DAYS']) assert.match(prod.log, new RegExp(name));
+  // Số dưới đây chỉ dùng cho test, không phải giá trị vận hành.
   const full = { OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '3', OPENDUET_LOGIN_LOCK_SEC: '60', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '20', OPENDUET_RETENTION_DAYS: 'unbounded' };
-  const ok = await boot({ env: full });
-  assert.match(ok.log, /Chế độ {7}: production/);
-  assert.equal((await ok.state()).security.mode, 'production');
+  // v5.3.3 (F4): production không có strict -> không khởi động.
+  const legacy = await boot({ env: full, expectExit: true });
+  assert.equal(legacy.exitCode, 1); assert.match(legacy.log, /strict/);
   for (const bad of [{ OPENDUET_ENV: 'staging' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '0' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '-5' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: 'abc' }, { OPENDUET_CONNECTOR_TIMEOUT_SEC: '99999999' }, { OPENDUET_RETENTION_DAYS: 'mãi' }, { OPENDUET_TRUSTED_PROXIES: 'không-phải-ip' }]) {
     const r = await boot({ env: { ...full, ...bad }, expectExit: true });
     assert.equal(r.exitCode, 1, JSON.stringify(bad));
   }
+});
+
+const BWRAP_OK = require('child_process').spawnSync('sh', ['-c', 'command -v bwrap && bwrap --ro-bind / / true']).status === 0;
+test('v5.3.3 F4 production: strict + sandbox chạy thật + tự kiểm đạt thì mới mở cổng', { ...OPT, skip: (process.getuid() === 0 && 'chạy bằng tài khoản thường') || (!BWRAP_OK && process.env.OD_REQUIRE_BWRAP !== '1' && 'không có bubblewrap chạy được') || false }, async () => {
+  const full = { OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '3', OPENDUET_LOGIN_LOCK_SEC: '60', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '20', OPENDUET_RETENTION_DAYS: 'unbounded', ...strictEnv(tmp('od52-root-'), { OPENDUET_STRICT_NETWORK: 'none', OPENDUET_SANDBOX: 'required' }) };
+  const ok = await boot({ env: full });
+  const st = (await ok.state()).security;
+  assert.equal(st.mode, 'production');
+  assert.equal(st.sandbox.verified, true, 'production chỉ mở cổng khi tự kiểm đạt');
+  assert.match(ok.log, /Chế độ {7}: production/);
+  // Tự kiểm không đạt (bwrap giả không cách ly) -> không mở cổng.
+  const fakeDir = tmp('od533-fb-'); fs.writeFileSync(path.join(fakeDir, 'bwrap'), FAKE_BWRAP, { mode: 0o755 });
+  const bad = await boot({ env: { ...full, OPENDUET_BWRAP_REAL: path.join(fakeDir, 'bwrap') }, expectExit: true });
+  assert.equal(bad.exitCode, 1); assert.match(bad.log, /tự kiểm|Sandbox|sandbox/);
 });
 
 test('v5.2 P1 chống dò PIN sau proxy: chỉ tin X-Forwarded-For từ proxy tin cậy; mỗi khách một bộ đếm; khách không giả được danh tính', OPT, async () => {

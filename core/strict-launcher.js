@@ -53,6 +53,19 @@ function parseEngineArgs(argv) {
   return { appRo, data, cwd, cmd };
 }
 
+// v5.3.3 (F1): thư mục trạng thái riêng của dịch vụ được phép nằm trong /var/lib, đúng như deploy/setup-layout.sh dựng:
+// /var/lib/<tên> (root hoặc chính tài khoản dịch vụ làm chủ, không ai khác ghi được, không symlink) và thư mục con
+// /var/lib/<tên>/<con> THUỘC chính tài khoản đang chạy (không phải root), không ai khác ghi được. Đường dẫn phải sâu ít nhất
+// 2 cấp (vd /var/lib/openduet/repos). /var/lib, /var/lib/<tên>, thư mục của tài khoản khác hay ghi được bởi người khác: từ chối.
+function ownStateDir(r, s) {
+  if (s !== '/var/lib' || typeof process.getuid !== 'function' || process.getuid() === 0) return false;
+  const parts = r.split(path.sep); // ['', 'var', 'lib', '<tên>', '<con>', ...]
+  if (parts.length < 5 || !parts[3] || !parts[4]) return false;
+  const uid = process.getuid();
+  const ok = (p, owners) => { let st; try { st = fs.lstatSync(p); } catch { return false; } return st.isDirectory() && !st.isSymbolicLink() && owners.includes(st.uid) && (st.mode & 0o022) === 0; };
+  return ok(path.join('/var/lib', parts[3]), [0, uid]) && ok(path.join('/var/lib', parts[3], parts[4]), [uid]);
+}
+
 // Kiểm một thư mục ghi được (workspace root, workspace, git dir, bind ghi). Trả realpath hoặc ném lỗi.
 // prot: { app, data, home, tmpDir, ro: [...] } (đã realpath).
 function checkWritable(p, prot, what) {
@@ -62,7 +75,7 @@ function checkWritable(p, prot, what) {
   const st = fs.statSync(r);
   if (!st.isDirectory() && !st.isFile()) refuse(`${what}: không phải thư mục hay file thường (${r}).`);
   if (r === '/') refuse(`${what}: không được là "/".`);
-  for (const s of SYSTEM) if (inside(s, r) || inside(r, s)) refuse(`${what}: trùng hoặc chồng lấn vùng hệ thống ${s} (${r}).`);
+  for (const s of SYSTEM) if ((inside(s, r) && !ownStateDir(r, s)) || inside(r, s)) refuse(`${what}: trùng hoặc chồng lấn vùng hệ thống ${s} (${r}).`);
   for (const [name, q] of [['app', prot.app], ['data', prot.data], ['HOME', prot.home]]) if (q && inside(r, q)) refuse(`${what}: chứa (hoặc là) thư mục ${name} (${r}).`);
   for (const [name, q] of [['app', prot.app], ['data', prot.data]]) if (q && inside(q, r)) refuse(`${what}: nằm trong thư mục ${name} (${r}).`);
   for (const q of prot.ro || []) if (inside(r, q)) refuse(`${what}: chứa đường dẫn chỉ-đọc ${q} (${r}).`);
@@ -208,7 +221,8 @@ function auditMounts(args, P) {
     for (const q of [P.app, P.data]) if (inside(m.dest, q) || inside(q, m.dest)) refuse(`Kiểm toán mount: ${m.dest} làm lộ app/data.`);
     if (m.type !== 'rw') continue;
     if (m.src !== m.dest || real(m.src) !== m.src) refuse(`Kiểm toán mount: bind ghi phải là đường dẫn thật, nguồn = đích (${m.src}).`);
-    for (const s of SYSTEM) if (inside(s, m.dest) || inside(m.dest, s)) refuse(`Kiểm toán mount: bind ghi ${m.dest} chồng vùng hệ thống ${s}.`);
+    // v5.3.3 (F1): cùng quy tắc với checkWritable (thư mục trạng thái riêng của dịch vụ trong /var/lib được phép).
+    for (const s of SYSTEM) if ((inside(s, m.dest) && !ownStateDir(m.dest, s)) || inside(m.dest, s)) refuse(`Kiểm toán mount: bind ghi ${m.dest} chồng vùng hệ thống ${s}.`);
     for (const q of [P.home, ...P.ro, ...SYSTEM_RO]) if (q && inside(m.dest, q)) refuse(`Kiểm toán mount: bind ghi ${m.dest} che ${q}.`);
   }
   return mounts;
@@ -232,7 +246,22 @@ function buildStrict(argv, policy, env, ctx = {}) {
   if (L && L.kind === 'worktree') {
     rw.push(L.top);
     if (engineGit) rw.push(L.common); else { ro.push(L.common); roFiles.push(path.join(L.top, '.git')); }
-  } else if (L && L.kind === 'canonical' && engineGit) rw.push(L.top);
+  } else if (L && L.kind === 'canonical' && engineGit) {
+    rw.push(L.top);
+    // v5.3.3 (F1): workspace của từng run nằm ngoài repo (<repo>/.openduet-worktrees là symlink tới OPENDUET_WORKSPACES_DIR/<id>,
+    // xem linkWorkspaces). git của engine tạo/xoá worktree ở đó nên cần ghi được đích của symlink: đích phải là thư mục thật
+    // nằm trong một workspace root đã duyệt và qua cùng kiểm tra như mọi thư mục ghi được. Không thì không bind (git báo lỗi).
+    const wl = path.join(L.top, '.openduet-worktrees');
+    let wst = null; try { wst = fs.lstatSync(wl); } catch { /* chưa có */ }
+    if (wst && wst.isSymbolicLink()) {
+      const target = real(wl);
+      if (!target || !fs.statSync(target).isDirectory()) refuse(`${wl}: đích symlink không phải thư mục.`);
+      if (!P.roots.some((root) => inside(root, target) && root !== target)) refuse(`${wl} trỏ ra ngoài mọi workspace root được duyệt (${target}).`);
+      checkWritable(target, P.prot, 'Thư mục worktree của repo');
+      if (inside(L.top, target) || inside(target, L.top)) refuse(`${wl}: đích chồng lấn repo.`);
+      rw.push(target);
+    }
+  }
   else if (L) ro.push(L.top);
   const args = ['--die-with-parent', '--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session'];
   if (P.uid === 0) args.push('--uid', '65534', '--gid', '65534'); // server chạy root: trong sandbox là nobody
@@ -246,7 +275,9 @@ function buildStrict(argv, policy, env, ctx = {}) {
   }
   for (const e of ETC_RO) args.push('--ro-bind-try', e, e);
   for (const r of P.ro) args.push('--ro-bind', r, r);
-  args.push('--bind', P.tmp, P.tmp);
+  // v5.3.3 (F4): TMPDIR riêng chứa index tạm của engine: chỉ git do engine gọi được ghi. Agent, lệnh test, connector: mỗi lần
+  // chạy một tmpfs RIÊNG ở cùng đường dẫn (TMPDIR vẫn dùng được, nhưng không thấy file tạm của engine hay của run khác).
+  if (engineGit) args.push('--bind', P.tmp, P.tmp); else args.push('--tmpfs', P.tmp);
   for (const b of P.binds) args.push('--bind', b.path, b.path);
   for (const d of rw) args.push('--bind', d, d);
   for (const d of ro) args.push('--ro-bind', d, d);
@@ -298,4 +329,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildStrict, parseEngineArgs, locate, verifyWorktree, gitCommonDir, gitDirs, envAllowed, normalizePolicy, checkRoot, checkWritable, checkReadOnly, auditMounts, BASE_ENV, DENY, CRED, SYSTEM };
+module.exports = { buildStrict, parseEngineArgs, locate, verifyWorktree, gitCommonDir, gitDirs, envAllowed, normalizePolicy, checkRoot, checkWritable, checkReadOnly, auditMounts, ownStateDir, BASE_ENV, DENY, CRED, SYSTEM };

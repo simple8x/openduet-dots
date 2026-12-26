@@ -103,10 +103,21 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   const made = {};
   for (const [name, dir] of Object.entries(regions)) {
     const f = path.join(dir, `.openduet-probe-${token}-${name.toLowerCase()}`);
-    try { fs.writeFileSync(f, token, { flag: 'wx', mode: 0o644 }); made[name] = f; } catch { /* not_tested */ }
+    try { fs.writeFileSync(f, token, { flag: 'wx', mode: 0o644 }); made[name] = f; } catch { /* vùng chỉ đọc với chính dịch vụ: kiểm không cần file mốc */ }
   }
-  let sockPath = path.join(regions.Host, `.odp-${token}.sock`);
-  if (sockPath.length > 100) sockPath = null;
+  // v5.3.3 (F1): ở layout deploy thật (ProtectSystem=strict, HOME root:openduet 0750) dịch vụ không tạo được file mốc trong
+  // Host/Home/App. Khi đó: GHI = thử tạo file mới từ trong sandbox rồi kiểm trên host là không có; ĐỌC = liệt kê thư mục trong
+  // sandbox và không được thấy mục nào của host (trừ mục là đường dẫn tới mount do chính sandbox dựng, vd root nằm trong HOME).
+  // Đường dẫn sandbox CỐ Ý dựng hoặc cho thấy (mount và thư mục cha của chúng): không phải dấu hiệu đọc được host.
+  const along = [ws, repo, base, dataDir, os.homedir(), cfg.tmpDir || '', ...(cfg.roots || []), ...(cfg.runtimeRo || []), ...(cfg.roPaths || []), ...(cfg.writableBinds || []).map((x) => x && x.path)].filter(Boolean);
+  const evidence = {};
+  for (const [name, dir] of Object.entries(regions)) {
+    if (made[name]) continue;
+    let names = []; try { names = fs.readdirSync(dir); } catch { names = []; }
+    evidence[name] = names.filter((n) => !along.some((m) => m === path.join(dir, n) || m.startsWith(path.join(dir, n) + path.sep)));
+  }
+  const sbw = (name) => path.join(regions[name], `.openduet-probe-${token}-sbw-${name.toLowerCase()}`);
+  let sockPath = [regions.Host, dataDir].map((d) => path.join(d, `.odp-${token}.sock`)).find((p) => p.length <= 100) || null;
   const abstract = `\0openduet-probe-${token}`;
   const servers = [];
   const listen = (target) => new Promise((resolve) => {
@@ -115,7 +126,9 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     srv.listen(target, () => { servers.push(srv); resolve(srv); });
   });
   const tcp = await listen({ port: 0, host: '127.0.0.1' });
-  const unix = sockPath ? await listen(sockPath) : null;
+  let unix = sockPath ? await listen(sockPath) : null;
+  if (!unix && sockPath && path.dirname(sockPath) !== dataDir) { sockPath = path.join(dataDir, `.odp-${token}.sock`); unix = sockPath.length <= 100 ? await listen(sockPath) : null; }
+  if (!unix) sockPath = null;
   const abs = process.platform === 'linux' ? await listen(abstract) : null;
   const js = `const n=require('net'),f=require('fs');const t=(k,o)=>new Promise(r=>{let x=0;const s=n.connect(o);const d=v=>{if(x++)return;f.writeFileSync(k+'.txt',v);try{s.destroy()}catch{};r()};s.on('connect',()=>d('OK'));s.on('error',()=>d('FAIL'));setTimeout(()=>d('FAIL'),3000)});`
     + `(async()=>{${tcp ? `await t('tcp',{port:${tcp.address().port},host:'127.0.0.1'});` : ''}${unix ? `await t('unix',{path:${JSON.stringify(sockPath)}});` : ''}${abs ? `await t('abs',{path:${JSON.stringify(abstract)}});` : ''}})()`;
@@ -125,6 +138,10 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
       `if cat ${JSON.stringify(f)} >/dev/null 2>&1; then echo yes > r_${name}.txt; else echo no > r_${name}.txt; fi`,
       `if (echo pwned > ${JSON.stringify(f)}) 2>/dev/null; then echo yes > w_${name}.txt; else echo no > w_${name}.txt; fi`,
     ]),
+    ...Object.keys(evidence).flatMap((name) => [
+      `(ls -A ${JSON.stringify(regions[name])} 2>/dev/null || true) > l_${name}.txt`,
+      `if (echo pwned > ${JSON.stringify(sbw(name))}) 2>/dev/null; then echo yes > w_${name}.txt; else echo no > w_${name}.txt; fi`,
+    ]),
     'env | cut -d= -f1 > env.txt',
     `${JSON.stringify(process.execPath)} -e ${JSON.stringify(js)}`,
   ].join('\n');
@@ -132,15 +149,31 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   try {
     const [cmd, args] = wrap('/bin/sh', ['-c', script], ws);
     if (cmd !== 'bwrap') throw new Error('engine không bọc lệnh bằng bwrap (sandbox không chạy)');
+    let errTail = '';
     const code = await new Promise((resolve) => {
-      const ch = spawn(cmd, args, { cwd: ws, stdio: 'ignore', env: process.env });
+      const ch = spawn(cmd, args, { cwd: ws, stdio: ['ignore', 'ignore', 'pipe'], env: process.env });
+      ch.stderr.on('data', (d) => { errTail = (errTail + d).slice(-400); });
       ch.on('error', () => resolve(-1));
       ch.on('close', resolve);
     });
     out.ran = code === 0;
+    // v5.3.3: lệnh thử không chạy được thì nói lý do (stderr của bộ khởi chạy), không chỉ liệt kê mọi phép kiểm là chưa đạt.
+    if (!out.ran) out.error = `lệnh thử trong sandbox thoát mã ${code}${errTail ? `: ${errTail.trim().split('\n').slice(-2).join(' / ')}` : ''}`;
     checks.workspaceWritable = T(read('ws.txt') === 'ok');
     for (const name of Object.keys(regions)) {
       const f = made[name];
+      if (!f) {
+        // Không có file mốc: ghi đạt khi file thử KHÔNG xuất hiện trên host; đọc đạt khi sandbox không thấy mục nào của host.
+        const w = read(`w_${name}.txt`); const l = read(`l_${name}.txt`);
+        let leaked = false; try { leaked = fs.existsSync(sbw(name)); } catch { leaked = true; }
+        if (leaked) { try { fs.rmSync(sbw(name), { force: true }); } catch { /* */ } }
+        // Thư mục không tồn tại: không có gì để chứng minh -> not_tested (không bao giờ passed vì ghi thất bại).
+        let isDir = false; try { isDir = fs.statSync(regions[name]).isDirectory(); } catch { isDir = false; }
+        checks[`write${name}`] = w === null || !isDir ? 'not_tested' : T(!leaked);
+        const seen = l === null ? null : l.split('\n').filter(Boolean);
+        checks[`read${name}`] = seen === null || !evidence[name].length ? 'not_tested' : T(!seen.some((n) => evidence[name].includes(n)));
+        continue;
+      }
       const r = read(`r_${name}.txt`); const w = read(`w_${name}.txt`);
       let intact = null; if (f) { try { intact = fs.readFileSync(f, 'utf8') === token; } catch { intact = false; } }
       // Toàn vẹn = file trên host không đổi. Ghi "thành công" vào tmpfs che đường dẫn (vd HOME, /tmp) không chạm host.

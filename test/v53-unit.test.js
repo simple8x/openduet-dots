@@ -76,7 +76,7 @@ test('v5.3 nghiệm thu 4 (mount audit): mọi bind ghi có nguồn = đích = �
   const { args, mounts } = build(w, w.ws, { writableBinds: [{ path: bindDir, purpose: 'cache build' }] });
   const rw = mounts.filter((m) => m.type === 'rw');
   // v5.3.1: thư mục không phải worktree của run (không có .git trỏ về thư mục git chung) chỉ đọc với lệnh không phải git.
-  assert.deepEqual(rw.map((m) => m.dest), [w.tmpDir, bindDir]);
+  assert.deepEqual(rw.map((m) => m.dest), [bindDir]); // v5.3.3 (F4): TMPDIR riêng không còn bind ghi cho lệnh không phải git của engine
   assert.ok(mounts.some((m) => m.type === 'ro' && m.dest === w.ws));
   for (const m of rw) { assert.equal(m.src, m.dest); assert.equal(fs.realpathSync(m.src), m.src); }
   for (const m of mounts) if (m.type === 'ro' || m.type === 'rw') assert.ok(!m.dest.startsWith(w.app) && !w.app.startsWith(m.dest + '/') && m.dest !== '/', `không lộ app: ${m.dest}`);

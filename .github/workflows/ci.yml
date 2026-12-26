@@ -26,12 +26,14 @@ jobs:
       - run: npm test
         env:
           OD_REQUIRE_BWRAP: '1'
-      - name: root (E2 hồi quy, B3 giả lập dịch vụ)
+      - name: root (E2 hồi quy, B3 giả lập dịch vụ, v5.3.3 layout deploy thật)
         run: |
           id odtest >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin odtest
           # Tài khoản sandbox (65534, odtest) phải đọc được thư mục app; /home/runner không cho người khác vào: chạy từ bản sao.
           sudo rm -rf /opt/od-ci && sudo cp -a "$GITHUB_WORKSPACE" /opt/od-ci && sudo chmod -R a+rX /opt/od-ci
-          cd /opt/od-ci && sudo env "PATH=$PATH" node --test --test-concurrency=1 test/v531.test.js test/v532.test.js
+          # v5.3.3 (F1): OD_DEPLOY_E2E=1 dựng layout deploy thật (/srv/openduet, /var/lib/openduet, /opt/openduet, /etc/openduet,
+          # tài khoản openduet) trên runner dùng một lần, chạy hết vòng rồi dọn. Test từ chối nếu các đường dẫn đó đã có.
+          cd /opt/od-ci && sudo env "PATH=$PATH:/usr/sbin:/sbin" OD_DEPLOY_E2E=1 node --test --test-concurrency=1 test/v531.test.js test/v532.test.js test/v533.test.js
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -12,7 +12,8 @@ const clean = (t, max = 500) => String(t ?? '').replace(/\s+/g, ' ').trim().slic
 
 class Memory {
   constructor(data = {}) {
-    this.data = { goals: data.goals || [], rules: data.rules || [], facts: data.facts || [] };
+    // v5.3.3 (F3): policyRev chỉ tăng (lưu cùng memory.json), mỗi lần đổi luật +1; dùng trong dấu bối cảnh của lần duyệt.
+    this.data = { goals: data.goals || [], rules: data.rules || [], facts: data.facts || [], policyRev: Number.isSafeInteger(data.policyRev) && data.policyRev > 0 ? data.policyRev : 0 };
   }
 
   addGoal(text, source) {
@@ -28,6 +29,7 @@ class Memory {
     if (source !== 'user') throw Object.assign(new Error('Luật chỉ đến từ lời của bạn.'), { status: 403 });
     const r = { id: id('rule'), ...validateRule(rule), text: clean(text, 200), source, at: new Date().toISOString() };
     this.data.rules.push(r);
+    this.data.policyRev++;
     return r;
   }
 
@@ -52,9 +54,11 @@ class Memory {
     const before = this.data[kind].length;
     this.data[kind] = this.data[kind].filter((x) => x.id !== itemId);
     if (this.data[kind].length === before) throw Object.assign(new Error('Không có mục này.'), { status: 404 });
+    if (kind === 'rules') this.data.policyRev++;
   }
 
   rules() { return this.data.rules; }
+  policyRev() { return this.data.policyRev; }
 
   // Phần bộ nhớ đưa vào brief của worker: chỉ thứ bạn nói hoặc đã xác nhận.
   brief(repoId) {

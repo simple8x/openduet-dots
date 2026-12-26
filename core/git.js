@@ -37,4 +37,11 @@ function inspect(cwd) {
   return { cwd: real, identity: real ? identity(real) : null, branch: real ? currentBranch(real) : null };
 }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir };
+// v5.3.3 (F3): bằng chứng để đối chiếu thao tác dở dang sau khi khởi động lại.
+function isAncestor(cwd, a, b) {
+  if (!/^[0-9a-f]{40,64}$/.test(a || '') || !/^[0-9a-f]{40,64}$/.test(b || '')) return false;
+  try { git(cwd, ['merge-base', '--is-ancestor', a, b]); return true; } catch { return false; } // mã 1 = không phải tổ tiên
+}
+function mergeInProgress(cwd) { return !!tryGit(cwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']); }
+
+module.exports = { inspect, identity, currentBranch, headOf, realDir, isAncestor, mergeInProgress };

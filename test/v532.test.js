@@ -285,8 +285,8 @@ exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-
     assert.match(probe.stdout, /NoNewPrivs:\s*1/, `môi trường giả lập không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
     assert.ok(!/CANON-WRITE|USR-WRITE/.test(probe.stdout), probe.stdout); assert.match(probe.stdout, /CLONE-WRITE/);
     s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: repos, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required' } });
-    const sec = await s.req('GET', '/api/security');
-    assert.ok(sec.json.sandbox?.verified ?? sec.json.verified ?? true, JSON.stringify(sec.json).slice(0, 600));
+    const sec = (await s.state()).security; // v5.3.3 (F1): route có thật, không dự phòng
+    assert.equal(sec.sandbox.verified, true, JSON.stringify(sec.sandbox.check).slice(0, 600));
     await s.repo({ cwd: path.join(repos, 'demo') });
     const t = await s.wait((await s.say('Việc B3 dịch vụ')).json.taskId, ['needs_you', 'failed', 'done']);
     assert.equal(t.question?.kind, 'merge', s.log.slice(-1200) + JSON.stringify(t.updates?.slice(-3)));

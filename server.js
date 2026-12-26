@@ -144,6 +144,10 @@ const { Proactive, validTimes, dueSlot, HHMM } = require('./core/proactive');
 // v5.3.1 (E2): server chạy bằng root mà không hạ quyền được cho sandbox -> không khởi động (fail-closed).
 if (sandbox.failClosed) die(`Sandbox fail-closed: ${sandbox.reason}.`);
 if (sandbox.required && !sandbox.active) die(`OPENDUET_SANDBOX=required nhưng ${sandbox.reason}. Không chạy code agent khi không có cách ly.`);
+// v5.3.3 (F4): production chỉ chạy ở hồ sơ strict với sandbox chạy thật; tự kiểm cách ly phải đạt trước khi mở cổng
+// (xem startServer). Hồ sơ engine (legacy, TMPDIR dùng chung) chỉ còn cho development.
+if (RUN_MODE === 'production' && LAUNCH.profile !== 'strict') die('Production bắt buộc OPENDUET_SANDBOX_PROFILE=strict (hồ sơ engine dùng chung TMPDIR, chỉ cho development).');
+if (RUN_MODE === 'production' && !sandbox.active) die(`Production bắt buộc sandbox chạy thật (${sandbox.reason}).`);
 if (LAUNCH.profile === 'strict' && !sandbox.active) console.error(`[!] Hồ sơ strict nhưng sandbox không chạy (${sandbox.reason}): repo không tin cậy sẽ bị từ chối.`);
 
 // ---------- Xác thực (port từ v4.8.1, bỏ OPENDUET_TRUST_LOCAL) ----------
@@ -315,7 +319,7 @@ function onTaskChange(task) {
   if (task.state === 'done') postChat('claude', task.answer ? `${task.title}\n\n${task.answer}` : `${task.title}: ${task.result || 'xong.'}`, task.id);
   if (task.state === 'stopped' && task.blocked) postChat('claude', `${task.title}: dừng vì ${task.blocked.reason}`, task.id);
 }
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persist: flushState, policyRev: () => memory.policyRev() });
 const coordinator = new Coordinator({
   getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git,
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
@@ -524,7 +528,7 @@ async function handleWrite(method, pathname, body) {
     if (isPaused() && ['answer', 'resume', 'accept'].includes(op)) throw httpError(409, 'Đang dừng tất cả. Bấm Bật lại trước.', 'paused');
     if (op === 'answer') return worker.answer(task, body);
     if (op === 'stop') { if (!worker.stop(task)) throw httpError(409, 'Việc này không đang chạy.'); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
-    if (op === 'resume') { worker.resume(task, String(body.note || '').trim()); return ok(); }
+    if (op === 'resume') { worker.resume(task, String(body.note || '').trim(), { ackUnknown: body.ackUnknown === true }); return ok(); }
     if (op === 'accept' || op === 'dismiss') {
       if (task.state !== 'proposed') throw httpError(409, 'Đây không phải gợi ý đang chờ.');
       journal.append({ type: op, taskId: task.id, by: 'user' });
@@ -793,6 +797,7 @@ async function startServer() {
     SANDBOX_CHECK = await launcher.probe({ wrap, appDir: __dirname, dataDir: DATA_DIR, cfg: LAUNCH, allowedEnv: (n) => envAllowed(n, LAUNCH.envAllow) || ['PWD', 'OLDPWD', 'SHLVL', '_'].includes(n) });
     journal.append({ type: 'sandbox_check', decision: SANDBOX_CHECK.verified ? 'verified' : 'failed', code: SANDBOX_CHECK.error ? 'probe_error' : null });
   }
+  if (RUN_MODE === 'production' && !SANDBOX_CHECK?.verified) die(`Production: tự kiểm cách ly lúc khởi động chưa đạt${SANDBOX_CHECK?.failed?.length ? ` (${SANDBOX_CHECK.failed.join(', ')})` : ''}${SANDBOX_CHECK?.error ? ` (${SANDBOX_CHECK.error})` : ''}; không mở cổng.`);
   server.listen(PORT, HOST, onListen);
 }
 startServer().catch((err) => die(`Không khởi động được: ${err.message}`));
