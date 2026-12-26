@@ -3,13 +3,53 @@
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import tempfile
 import unittest
+import uuid
 from typing import Any, Dict, List, Optional
 
 from orchestra.core.models import ModelTurn, ToolCall
 from orchestra.core.system import System
+
+_AF_UNIX: Optional[bool] = None
+
+
+def af_unix_available() -> bool:
+    """Can this host create and use a unix socket?
+
+    The broker between the core and the worker speaks over a unix socket.
+    A host that blocks AF_UNIX cannot run the worker path at all: the
+    tests that need it are skipped with that reason, not failed.
+    """
+    global _AF_UNIX
+    if _AF_UNIX is not None:
+        return _AF_UNIX
+    path = os.path.join(tempfile.gettempdir(), "orchestra-probe-" + uuid.uuid4().hex[:8])
+    server = None
+    client = None
+    try:
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(path)
+        _AF_UNIX = True
+    except OSError:
+        _AF_UNIX = False
+    finally:
+        for handle in (client, server):
+            try:
+                if handle is not None:
+                    handle.close()
+            except OSError:
+                pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return _AF_UNIX
 
 
 def make_remote(root: str) -> str:
@@ -121,6 +161,11 @@ class Base(unittest.TestCase):
         self.system.set_settings(verification=verification)
 
     def create(self, goal: str = "change something", repo: str = "demo", kind: str = "code"):
+        if not af_unix_available():
+            self.skipTest(
+                "this host blocks AF_UNIX: the broker cannot open its unix socket, "
+                "so the worker path cannot run here"
+            )
         return self.system.router.create_task(
             goal=goal, kind=kind, repo=repo, source="test", thread="t-" + goal[:8]
         )

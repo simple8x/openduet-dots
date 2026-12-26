@@ -329,6 +329,9 @@ CI: `.github/workflows/ci.yml`
 - **Bản đồ uid đầy đủ**: cần `newuidmap` (gói `uidmap`). Ở môi trường không
   có helper, worker chạy với uid 0 *bên trong* namespace (vẫn bị chặn bởi
   mount/net/pid + drop capability). CI cài `uidmap` để kiểm tra đường đầy đủ.
+- **AF_UNIX**: broker giữa core và worker dùng unix socket. Host chặn AF_UNIX
+  không chạy được đường worker (và test tương ứng bị skip kèm lý do). Đây là
+  giới hạn của nền tảng, không phải của thiết kế.
 - **`/proc`**: không mount được procfs mới bên trong user namespace trên host
   ghi `/proc` bị khoá; sandbox chạy không có `/proc`. Một số công cụ cần
   `/proc` sẽ không chạy.

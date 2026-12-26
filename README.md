@@ -29,6 +29,11 @@ mỗi kênh; mọi quyết định hành động đều phải kèm ba trích d�
     Storage:  SQLite WAL (một file), outbox giao dịch
     API:      HTTP API viết bằng stdlib (không cần FastAPI)
 
+Yêu cầu máy chủ cho đường chạy thật: `git`, kernel namespace (user/mount/net/pid),
+và **AF_UNIX** (broker giữa core và worker nói chuyện qua unix socket). Host
+chặn AF_UNIX không chạy được đường worker; test tương ứng được **skip** kèm lý
+do, không phải fail.
+
 ## Cài trên VPS
 
 Docker (khuyến nghị):
