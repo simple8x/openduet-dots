@@ -3,6 +3,8 @@
 # Lưu ý: ubuntu-24.04 có thể chặn user namespace không đặc quyền (AppArmor); khi đó test sandbox sẽ FAIL, không skip.
 # Đổi runner hay chính sách AppArmor là quyết định của chủ hệ thống, workflow này không tự nới.
 # Job "browser" cài Playwright ghim 1.61.1 + Chromium và BẮT BUỘC chạy smoke test (thiếu trình duyệt là FAIL).
+# v5.3.1: bước "root" chạy test hồi quy E2 bằng sudo (hạ UID/GID, fail-closed). Giới hạn trình duyệt (số bước, thời gian)
+# bắt buộc; số trong workflow là SỐ THỬ NGHIỆM cho CI, KHÔNG phải mặc định cho VPS (con số thật: UNKNOWN, chủ hệ thống đặt).
 name: test
 on: [push, pull_request]
 permissions:
@@ -24,6 +26,8 @@ jobs:
       - run: npm test
         env:
           OD_REQUIRE_BWRAP: '1'
+      - name: root (E2 hồi quy)
+        run: sudo env "PATH=$PATH" node --test test/v531.test.js
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -36,3 +40,5 @@ jobs:
       - run: node --test test/v52-browser.test.js
         env:
           OD_REQUIRE_BROWSER: '1'
+          OD_BROWSER_MAX_STEPS: '50'   # thử nghiệm CI, không phải mặc định
+          OD_BROWSER_WALL_MS: '60000'  # thử nghiệm CI, không phải mặc định

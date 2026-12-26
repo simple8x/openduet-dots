@@ -1,0 +1,47 @@
+# OpenDuet: dịch vụ systemd chạy bằng tài khoản riêng, KHÔNG phải root (quyết định chủ hệ thống, v5.3.1).
+# TRẠNG THÁI: PROPOSED, CHƯA KIỂM TRÊN VPS (máy thử không có systemd). Không cài trên production cho tới khi chủ hệ thống
+# kiểm và duyệt. Các tuỳ chọn có thể phá bubblewrap/user namespace (PrivateUsers, RestrictNamespaces, SystemCallFilter,
+# ProtectKernelTunables, MemoryDenyWriteExecute, ...) CỐ Ý không bật vì chưa kiểm chứng thực tế.
+# Giới hạn tài nguyên (MemoryMax, TasksMax, CPUQuota), thời gian dừng, khoảng restart: UNKNOWN, chủ hệ thống đặt.
+
+[Unit]
+Description=OpenDuet orchestrator (non-root)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openduet
+Group=openduet
+WorkingDirectory=/opt/openduet
+EnvironmentFile=/etc/openduet/openduet.env
+ExecStart=/usr/bin/node /opt/openduet/server.js
+Restart=on-failure
+# RestartSec=UNKNOWN
+
+# Cứng hoá đã được duyệt.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# ProtectSystem=strict: chỉ các thư mục sau ghi được. Repo gốc (/srv/openduet/repositories) KHÔNG nằm trong danh sách:
+# chỉ đọc với dịch vụ. GIỚI HẠN ENGINE: engine tạo worktree bằng `git worktree add` trong repo gốc và merge vào repo gốc,
+# nên chế độ ghi worktree/merge cần thêm đường dẫn repo vào ReadWritePaths (quyết định của chủ hệ thống, xem CHANGES-v5.3.1).
+ReadWritePaths=/var/lib/openduet /var/log/openduet /opt/openduet/data
+# ReadWritePaths=/srv/openduet/repositories/<repo-duoc-duyet>   (chỉ khi chủ hệ thống duyệt merge vào repo gốc)
+
+# Giới hạn tài nguyên: UNKNOWN (chưa đo).
+# MemoryMax=
+# TasksMax=
+# CPUQuota=
+# TimeoutStopSec=
+Delegate=no
+
+[Install]
+WantedBy=multi-user.target

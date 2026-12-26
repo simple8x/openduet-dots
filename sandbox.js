@@ -3,6 +3,11 @@
 // Agent, lệnh test và git (có thể chạy hook/config trong repo) đều là code không tin cậy.
 // Trên Linux có bubblewrap: che thư mục data/ (API key, PIN), khoá ghi mã nguồn server và
 // tách PID namespace để không đọc được môi trường của tiến trình server.
+// v5.3.1 (E2, được duyệt sửa engine): server chạy bằng root thì bwrap (không đặc quyền) vẫn giữ uid 0 và toàn bộ capability
+// cho code trong sandbox. Khi là root: hạ UID/GID (OPENDUET_SANDBOX_UID/GID, chủ hệ thống chọn, khác 0) bằng setpriv TRƯỚC
+// bwrap, bỏ mọi capability, no_new_privs; lúc nạp kiểm lại trong sandbox (uid, gid, CapEff = 0). Thiếu cấu hình, setpriv/bwrap
+// không chạy hay kiểm không khớp: FAIL-CLOSED, mọi lệnh bọc đều bị từ chối (không chạy thẳng bằng root). Không phải root:
+// hành vi như cũ.
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -10,6 +15,7 @@ const { execFileSync } = require('child_process');
 const APP_DIR = fs.realpathSync(__dirname);
 const DATA_DIR = path.join(APP_DIR, 'data');
 const MODE = process.env.OPENDUET_SANDBOX || 'auto'; // auto | required | off
+const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 const inside = (dir, target) => target === dir || target.startsWith(dir + path.sep);
 const isProtected = (realPath) => inside(DATA_DIR, realPath);
@@ -21,22 +27,39 @@ function bwrapArgs(cwd) {
   return args;
 }
 
-const status = { active: false, reason: '' };
-if (MODE === 'off') status.reason = 'đã tắt bằng OPENDUET_SANDBOX=off';
-else if (process.platform !== 'linux') status.reason = 'chỉ hỗ trợ Linux';
+const ID = /^[1-9][0-9]*$/;
+const drop = IS_ROOT ? { uid: String(process.env.OPENDUET_SANDBOX_UID || ''), gid: String(process.env.OPENDUET_SANDBOX_GID || '') } : null;
+// Lệnh khởi chạy bwrap: root -> setpriv hạ quyền rồi exec bwrap.
+const launch = (args) => (drop ? ['setpriv', ['--reuid', drop.uid, '--regid', drop.gid, '--clear-groups', '--inh-caps=-all', '--bounding-set=-all', '--no-new-privs', 'bwrap', ...args]] : ['bwrap', args]);
+
+const status = { active: false, reason: '', failClosed: false, dropUid: drop ? drop.uid : null };
+const closed = (reason) => { status.active = false; status.failClosed = true; status.reason = reason; };
+if (IS_ROOT && (!ID.test(drop.uid) || !ID.test(drop.gid))) closed('server chạy bằng root nhưng chưa đặt OPENDUET_SANDBOX_UID/OPENDUET_SANDBOX_GID (số khác 0): không chạy lệnh nào bằng root');
+else if (MODE === 'off') { if (IS_ROOT) closed('server chạy bằng root: không cho tắt sandbox (OPENDUET_SANDBOX=off)'); else status.reason = 'đã tắt bằng OPENDUET_SANDBOX=off'; }
+else if (process.platform !== 'linux') { if (IS_ROOT) closed('chỉ hỗ trợ Linux'); else status.reason = 'chỉ hỗ trợ Linux'; }
 else {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    execFileSync('bwrap', [...bwrapArgs('/'), 'true'], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+    const [c, a] = launch([...bwrapArgs('/'), 'true']);
+    execFileSync(c, a, { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+    if (drop) {
+      // Kiểm lại: bên trong sandbox đúng uid/gid đã hạ và không còn capability nào.
+      const [c2, a2] = launch([...bwrapArgs('/'), '/bin/sh', '-c', 'id -u; id -g; grep "^CapEff:" /proc/self/status']);
+      const out = execFileSync(c2, a2, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }).trim().split('\n');
+      const cap = (out[2] || '').replace(/^CapEff:\s*/, '');
+      if (out[0] !== drop.uid || out[1] !== drop.gid || !/^0+$/.test(cap)) throw Object.assign(new Error(`kiểm hạ quyền không khớp (uid ${out[0]}, gid ${out[1]}, CapEff ${cap})`), { verify: true });
+    }
     status.active = true;
   } catch (err) {
-    status.reason = err.code === 'ENOENT' ? 'chưa cài bubblewrap' : `bubblewrap không chạy được: ${String(err.stderr || err.message).trim().split('\n')[0]}`;
+    const why = err.verify ? err.message : err.code === 'ENOENT' ? `chưa cài ${drop ? 'setpriv hoặc ' : ''}bubblewrap` : `bubblewrap không chạy được: ${String(err.stderr || err.message).trim().split('\n')[0]}`;
+    if (IS_ROOT) closed(why); else status.reason = why;
   }
 }
 
 function wrap(cmd, args, cwd) {
+  if (status.failClosed) throw Object.assign(new Error(`Sandbox fail-closed: ${status.reason}`), { code: 'sandbox_fail_closed' });
   if (!status.active) return [cmd, args];
-  return ['bwrap', [...bwrapArgs(fs.realpathSync(cwd)), cmd, ...args]];
+  return launch([...bwrapArgs(fs.realpathSync(cwd)), cmd, ...args]);
 }
 
 // Biến OPENDUET_* (có PIN) không bao giờ truyền xuống tiến trình con.

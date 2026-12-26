@@ -77,7 +77,11 @@ test('v5.1 P0 Dừng tất cả: việc đang chờ merge không merge được 
   assert.equal((await s2.answer(t2, 'merge')).json.code, 'paused');
   assert.ok(!fs.existsSync(path.join(repo, 'new.txt')), 'không merge khi đang dừng');
   await s2.req('POST', '/api/resume_all');
-  assert.equal((await s2.answer(t2, 'merge')).status, 200);
+  // v5.3.1 (quyết định duyệt): Dừng tất cả đổi thế hệ (owner epoch) -> lần duyệt hỏi trước đó bị vô hiệu, hỏi lại.
+  const inv = await s2.answer(t2, 'merge');
+  assert.equal(inv.json.code, 'approval_invalidated');
+  assert.deepEqual(inv.json.changed, ['epoch']);
+  assert.equal((await s2.answer({ ...t2, question: inv.json.question }, 'merge')).status, 200);
   assert.ok(fs.existsSync(path.join(repo, 'new.txt')));
 });
 

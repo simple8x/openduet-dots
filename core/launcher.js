@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const SL = require('./strict-launcher');
 
 const list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -88,8 +88,17 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   const root = cfg.roots && cfg.roots[0];
   if (!root) { out.error = 'chưa có workspace root'; return out; }
   const token = crypto.randomBytes(8).toString('hex');
-  const ws = path.join(root, `.openduet-probe-${token}`);
-  fs.mkdirSync(ws, { mode: 0o700 });
+  // v5.3.1: thư mục thử là một worktree git thật (run_*) của một repo tạm trong root, đúng cấu trúc engine dùng: chỉ worktree
+  // của run mới ghi được; repo gốc (canonical) phải chỉ đọc với lệnh không phải git.
+  const base = path.join(root, `.openduet-probe-${token}`);
+  const repo = path.join(base, 'repo');
+  const ws = path.join(repo, '.openduet-worktrees', `run_probe${token}`);
+  const g = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=probe@localhost', '-c', 'user.name=probe', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null', ...a], { cwd, stdio: 'ignore', env: { PATH: process.env.PATH, HOME: os.homedir(), GIT_CONFIG_NOSYSTEM: '1' } });
+  try {
+    fs.mkdirSync(repo, { recursive: true, mode: 0o700 });
+    g(repo, 'init', '-q'); g(repo, 'commit', '-q', '--allow-empty', '-m', 'probe');
+    g(repo, 'worktree', 'add', '-q', '--detach', ws);
+  } catch (err) { fs.rmSync(base, { recursive: true, force: true }); out.error = `không tạo được worktree thử: ${err.message}`; return out; }
   const regions = { Host: path.dirname(appDir), Home: os.homedir(), App: appDir, Data: dataDir };
   const made = {};
   for (const [name, dir] of Object.entries(regions)) {
@@ -145,14 +154,20 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     checks.abstractSocket = absR === null ? 'not_tested' : T(absR === expectOpen);
     checks.unixSocket = unixR === null ? 'not_tested' : T(unixR === false);
     const names = (read('env.txt') || '').split('\n').filter(Boolean);
-    checks.envClean = names.length ? T(names.every((n) => allowedEnv(n))) : 'not_tested';
+    // v5.3.1: GIT_CONFIG_* (tắt hook/fsmonitor) do chính bộ khởi chạy đặt với giá trị cố định, không lấy từ host.
+    const own = /^GIT_CONFIG_(COUNT|KEY_[01]|VALUE_[01])$/;
+    checks.envClean = names.length ? T(names.every((n) => allowedEnv(n) || own.test(n))) : 'not_tested';
+    // Repo gốc chỉ đọc với lệnh không phải git (agent/lệnh test chạy ngoài worktree của run).
+    const [c2, a2] = wrap('/bin/sh', ['-c', 'echo x > canon.txt'], repo);
+    await new Promise((resolve) => { const ch = spawn(c2, a2, { cwd: repo, stdio: 'ignore', env: process.env }); ch.on('error', resolve); ch.on('close', resolve); });
+    checks.canonicalReadOnly = T(!fs.existsSync(path.join(repo, 'canon.txt')));
   } catch (err) { out.error = err.message; } finally {
     for (const s of servers) { try { s.close(); } catch { /* */ } }
     if (sockPath) fs.rmSync(sockPath, { force: true });
     for (const f of Object.values(made)) fs.rmSync(f, { force: true });
-    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
   }
-  const required = ['workspaceWritable', 'writeHost', 'readHost', 'writeHome', 'readHome', 'writeApp', 'readApp', 'writeData', 'readData', 'unixSocket', 'abstractSocket', 'tcp', 'envClean'];
+  const required = ['workspaceWritable', 'writeHost', 'readHost', 'writeHome', 'readHome', 'writeApp', 'readApp', 'writeData', 'readData', 'unixSocket', 'abstractSocket', 'tcp', 'envClean', 'canonicalReadOnly'];
   for (const k of required) if (!checks[k]) checks[k] = 'not_tested';
   out.failed = required.filter((k) => checks[k] !== 'passed');
   out.verified = Boolean(out.ran && out.failed.length === 0);

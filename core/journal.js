@@ -296,9 +296,12 @@ class IdemStore {
   constructor(records, persist) { this.records = records; this.persist = persist; this.inflight = new Map(); }
 
   // v5.2: bỏ bản ghi ĐÃ XONG cũ hơn mốc giữ lại (chủ hệ thống chọn). Bản ghi đang dở và đang chạy không bao giờ bị bỏ.
+  // v5.3.1 (quyết định: tombstone giữ vô thời hạn, không xoá danh tính chống trùng khi compact): bản ghi đã xong cũ hơn mốc
+  // KHÔNG bị xoá; chỉ bỏ phần thân kết quả, giữ khoá, lệnh, mã trạng thái, thời điểm (tombstone). Gửi lại khoá đó không bao giờ
+  // chạy lại lệnh: trả 409 idempotency_compacted.
   prune(cutoffIso) {
     let n = 0;
-    for (const [k, r] of Object.entries(this.records)) if (!r.pending && !this.inflight.has(k) && r.at < cutoffIso) { delete this.records[k]; n++; }
+    for (const [k, r] of Object.entries(this.records)) if (!r.pending && !r.tombstone && !this.inflight.has(k) && r.at < cutoffIso) { this.records[k] = { op: r.op, status: r.status, at: r.at, tombstone: true }; n++; }
     if (n) this.persist();
     return n;
   }
@@ -311,6 +314,7 @@ class IdemStore {
     const rec = this.records[key];
     if (rec) {
       if (rec.op !== op) return Promise.resolve(conflict);
+      if (rec.tombstone) return Promise.resolve({ status: 409, body: { error: 'Khoá này đã dùng (kết quả cũ đã được thu gọn); lệnh không chạy lại. Kiểm tra trạng thái rồi gửi lệnh mới với khoá mới.', code: 'idempotency_compacted', originalStatus: rec.status } });
       if (rec.pending) return Promise.resolve({ status: 409, body: { error: 'Lệnh với khoá này đang chạy dở khi server dừng; kết quả không rõ. Kiểm tra trạng thái rồi gửi lệnh mới với khoá mới.', code: 'idempotency_unknown' } });
       return Promise.resolve({ status: rec.status, body: rec.body, replay: true });
     }

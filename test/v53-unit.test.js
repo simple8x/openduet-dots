@@ -19,7 +19,7 @@ const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'od53-')
 const engineArgs = (cwd, app, data, cmd = ['sh', '-c', 'x']) => ['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/', '--proc', '/proc', '--ro-bind', app, app, '--tmpfs', data, '--chdir', cwd, '--', ...cmd];
 function world() {
   const root = tmp();
-  const app = path.join(root, 'app'); const wroot = path.join(root, 'roots'); const ws = path.join(wroot, 'ws'); const tmpDir = path.join(root, 't'); const home = path.join(root, 'home');
+  const app = path.join(root, 'app'); const wroot = path.join(root, 'roots'); const ws = path.join(wroot, 'run_ws1'); const tmpDir = path.join(root, 't'); const home = path.join(root, 'home');
   for (const d of [app, path.join(app, 'data'), wroot, ws, tmpDir, home]) fs.mkdirSync(d, { recursive: true });
   const policy = { appDir: app, dataDir: path.join(app, 'data'), tmpDir, home, network: 'none', roots: [wroot], writableBinds: [], roPaths: [], envAllow: [] };
   return { root, app, ws, wroot, tmpDir, home, policy };
@@ -75,7 +75,9 @@ test('v5.3 nghiệm thu 4 (mount audit): mọi bind ghi có nguồn = đích = �
   const bindDir = path.join(w.root, 'cache'); fs.mkdirSync(bindDir);
   const { args, mounts } = build(w, w.ws, { writableBinds: [{ path: bindDir, purpose: 'cache build' }] });
   const rw = mounts.filter((m) => m.type === 'rw');
-  assert.deepEqual(rw.map((m) => m.dest), [w.tmpDir, bindDir, w.ws]);
+  // v5.3.1: thư mục không phải worktree của run (không có .git trỏ về thư mục git chung) chỉ đọc với lệnh không phải git.
+  assert.deepEqual(rw.map((m) => m.dest), [w.tmpDir, bindDir]);
+  assert.ok(mounts.some((m) => m.type === 'ro' && m.dest === w.ws));
   for (const m of rw) { assert.equal(m.src, m.dest); assert.equal(fs.realpathSync(m.src), m.src); }
   for (const m of mounts) if (m.type === 'ro' || m.type === 'rw') assert.ok(!m.dest.startsWith(w.app) && !w.app.startsWith(m.dest + '/') && m.dest !== '/', `không lộ app: ${m.dest}`);
   const P = SL.normalizePolicy(w.policy);
@@ -129,7 +131,7 @@ test('v5.3 nghiệm thu 8 (probe completeness): bwrap bỏ qua cách ly -> từn
     const cfg = { tmpDir: w.tmpDir, network: 'none', roots: [w.wroot] };
     const r = await launcher.probe({ wrap, appDir: w.app, dataDir: w.policy.dataDir, cfg, allowedEnv: () => true });
     assert.equal(r.verified, false);
-    for (const k of ['writeHost', 'readHost', 'writeApp', 'readApp', 'writeData', 'readData', 'writeHome', 'readHome', 'unixSocket', 'abstractSocket', 'tcp']) assert.equal(r.checks[k], 'failed', k);
+    for (const k of ['writeHost', 'readHost', 'writeApp', 'readApp', 'writeData', 'readData', 'writeHome', 'readHome', 'unixSocket', 'abstractSocket', 'tcp', 'canonicalReadOnly']) assert.equal(r.checks[k], 'failed', k);
     assert.equal(r.checks.workspaceWritable, 'passed');
     // HOME và data không tồn tại: không tạo được tệp canh gác -> not_tested (không phải passed)
     process.env.HOME = path.join(w.root, 'khong-co-home');
@@ -140,7 +142,7 @@ test('v5.3 nghiệm thu 8 (probe completeness): bwrap bỏ qua cách ly -> từn
     const r3 = await launcher.probe({ wrap, appDir: w.app, dataDir: w.policy.dataDir, cfg: { ...cfg, roots: [] }, allowedEnv: () => true });
     assert.equal(r3.verified, false, 'không có root: không kiểm được');
   } finally { process.env.PATH = oldPath; process.env.HOME = oldHome; }
-  assert.deepEqual(fs.readdirSync(w.wroot), ['ws'], 'dọn thư mục probe');
+  assert.deepEqual(fs.readdirSync(w.wroot), ['run_ws1'], 'dọn thư mục probe');
 });
 
 test('v5.3 nghiệm thu 16-19 (schema): config {}, [], thiếu PIN, thiếu sessionSecret, sai kiểu; state/memory/api-keys sai cấu trúc hay sai entry đều có lỗi; bản hợp lệ thì không', () => {

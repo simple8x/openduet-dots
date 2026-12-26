@@ -5,6 +5,7 @@
 const fs = require('fs');
 const gate = require('./gate');
 const T = require('./tasks');
+const crypto = require('crypto');
 
 function actionOf(choice, isolated) {
   return { merge: 'merge', pr: 'pr', discard: 'discard', revise: isolated ? 'work' : 'work_in_place', retry: isolated ? 'work' : 'work_in_place', approve: isolated ? 'work' : 'work_in_place' }[choice] || null;
@@ -17,8 +18,28 @@ const refuse = (code, error) => ({ status: 409, body: { error, code } });
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
-  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null }) {
-    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy });
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null }) {
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec });
+  }
+
+  // v5.3.1 (quyết định duyệt): một lần duyệt chỉ có hiệu lực cho đúng bối cảnh lúc hỏi. Dấu bối cảnh: hợp đồng (cấu hình repo
+  // ảnh hưởng tới việc chạy), chính sách (luật), mục tiêu của việc, thế hệ Dừng tất cả (owner epoch). Đích (nhánh, nội dung)
+  // được kiểm riêng (stale_base, stale_target, out_of_scope).
+  approvalContext(task) {
+    const repo = this.getRepo(task.repoId) || {};
+    const h = (v) => crypto.createHash('sha256').update(JSON.stringify(v ?? null)).digest('hex').slice(0, 16);
+    return {
+      contract: h({ trust: repo.trust, testCmd: repo.testCmd, setupCmd: repo.setupCmd, defaultAgent: repo.defaultAgent, roles: repo.roles, models: repo.models, useWorktree: repo.useWorktree, connectors: repo.connectors }),
+      policy: h(this.getRules()),
+      goal: h([task.objective, task.kind]),
+      epoch: this.epoch(),
+    };
+  }
+
+  // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
+  setQuestion(task, q) {
+    const { id, at, consumed, ctx, ...rest } = q; // eslint-disable-line no-unused-vars
+    return T.setQuestion(task, { ...rest, ctx: this.approvalContext(task) });
   }
 
   channelFor(repo) {
@@ -79,6 +100,8 @@ class Worker {
     const readOnly = task.kind === 'ask' || task.kind === 'research';
     const isolated = this.isolated(task);
     const action = readOnly ? (task.kind === 'ask' ? 'answer' : 'research') : (isolated ? 'work' : 'work_in_place');
+    // v5.3.1 (quyết định: workspace ghi được riêng cho từng run): không sửa thẳng repo gốc khi chính sách không cho.
+    if (action === 'work_in_place' && !this.inPlaceAllowed()) return this.block(task, 'Hồ sơ sandbox strict chỉ cho ghi trong workspace riêng của từng run (worktree git). Repo này không tạo được worktree (không phải git hoặc đã tắt worktree).', 'per_run_workspace_required');
     const d = this.decide(task, action, 'agent');
     if (d.decision === 'deny') return this.block(task, d.reason, d.code);
     let run;
@@ -106,11 +129,11 @@ class Worker {
     task.evidence = run.evidence || null;
     const st = T.stateOfRun(run.status);
     if (run.status === 'pending_plan_approval') {
-      if (task.question?.kind !== 'plan') T.setQuestion(task, this.filterOptions(task, T.planQuestion(run, task.gateCode, this.isolated(task))));
+      if (task.question?.kind !== 'plan') this.setQuestion(task, this.filterOptions(task, T.planQuestion(run, task.gateCode, this.isolated(task))));
     } else if (run.status === 'await_merge') {
       if (!task.autoPending && !task.effectInFlight && (task.question?.kind !== 'merge' || task.question.tree !== (run.reviewedTree || null))) this.onReviewed(task);
     } else if (run.status === 'failed') {
-      if (task.question?.kind !== 'failed') T.setQuestion(task, this.filterOptions(task, T.failedQuestion(run)));
+      if (task.question?.kind !== 'failed') this.setQuestion(task, this.filterOptions(task, T.failedQuestion(run)));
     } else {
       task.question = null;
       task.state = st;
@@ -146,7 +169,7 @@ class Worker {
     const base = T.mergeQuestion(run, { stale });
     const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
     if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
-    T.setQuestion(task, q);
+    this.setQuestion(task, q);
   }
 
   onReviewed(task) {
@@ -219,6 +242,29 @@ class Worker {
     if (this.isPaused()) return refuse('paused', 'Đang dừng tất cả. Bấm Bật lại trước.');
     if (task.state !== 'needs_you' || !q) return refuse('not_waiting', 'Việc này không chờ bạn trả lời.');
     if (questionId !== q.id) return { status: 409, body: { error: 'Câu hỏi đã thay đổi, hãy xem câu hỏi mới.', code: 'stale_question', question: q } };
+    // v5.3.1: duyệt dùng một lần (consume-once): đang/đã xử lý một câu trả lời cho câu hỏi này thì từ chối câu thứ hai.
+    if (q.consumed) return { status: 409, body: { error: 'Câu hỏi này đã được trả lời.', code: 'approval_consumed' } };
+    // v5.3.1: vô hiệu ngay khi bối cảnh đổi; hỏi lại với bối cảnh mới.
+    if (q.ctx) {
+      const now = this.approvalContext(task);
+      const changed = Object.keys(now).filter((k) => q.ctx[k] !== now[k]);
+      if (changed.length) {
+        this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, by: 'user', decision: 'invalidated', code: changed.join(',') });
+        this.setQuestion(task, q);
+        this.onChange(task);
+        return { status: 409, body: { error: `Bối cảnh đã đổi (${changed.join(', ')}) sau khi hỏi; hãy xem câu hỏi mới.`, code: 'approval_invalidated', changed, question: task.question } };
+      }
+    }
+    // v5.3.1: TTL riêng cho từng effect không đảo ngược được (merge, pr, discard); số do chủ hệ thống đặt, không đặt = không hết hạn.
+    if (['merge', 'pr', 'discard'].includes(choice)) {
+      const ttl = this.approvalTtlSec(choice);
+      if (ttl && Date.now() - Date.parse(q.at) > ttl * 1000) {
+        this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: choice, by: 'user', decision: 'expired', code: 'approval_expired' });
+        this.setQuestion(task, q);
+        this.onChange(task);
+        return { status: 409, body: { error: `Câu hỏi đã quá thời hạn duyệt cho ${choice}; hãy xem câu hỏi mới.`, code: 'approval_expired', question: task.question } };
+      }
+    }
     if (!q.options.some((o) => o.id === choice)) {
       // Lựa chọn bị lọc vì ngoài phạm vi lúc hỏi: đo lại mục tiêu thật để trả đúng lý do, không phải "không có lựa chọn".
       if (q.allOptions?.includes(choice)) { const d = this.decide(task, actionOf(choice, this.isolated(task)), 'user'); if (d.decision === 'deny') return refuse(d.code, d.reason); }
@@ -229,7 +275,9 @@ class Worker {
     this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: choice, by: 'user' });
     if (choice === 'revise' && !text) return { status: 400, body: { error: 'Hãy ghi hướng dẫn cho agent.', code: 'note_required' } };
     if (['merge', 'pr', 'discard'].includes(choice)) {
-      const r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user');
+      q.consumed = true;
+      let r;
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } finally { if (task.question === q && r?.status !== 200) q.consumed = false; }
       if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
       return r;
     }

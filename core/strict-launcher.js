@@ -176,6 +176,12 @@ function buildStrict(argv, policy, env) {
   const P = normalizePolicy(policy);
   const probeOnly = p.cwd === '/' && p.cmd.length === 1 && p.cmd[0] === 'true'; // phép thử bwrap của sandbox.js lúc nạp
   const w = probeOnly ? { ws: null, common: null } : checkWorkspace(p.cwd, P);
+  // v5.3.1 (quyết định: workspace ghi được riêng cho từng run): chỉ worktree của một run (thư mục run_* có .git trỏ về thư
+  // mục git chung) mới ghi được với agent/lệnh test. Thư mục khác (vd repo gốc, việc chỉ đọc) được mount CHỈ ĐỌC và không
+  // bind thư mục git chung. Lệnh git của engine (tạo/xoá worktree, merge) vẫn ghi được repo gốc nhưng tắt hook và fsmonitor.
+  const isGit = path.basename(p.cmd[0]) === 'git';
+  const perRun = Boolean(w.ws && w.common && /^run_[A-Za-z0-9]+$/.test(path.basename(w.ws)));
+  const writable = Boolean(w.ws) && (perRun || isGit);
   const args = ['--die-with-parent', '--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session'];
   if (P.uid === 0) args.push('--uid', '65534', '--gid', '65534'); // server chạy root: trong sandbox là nobody
   if (P.network === 'none') args.push('--unshare-net');
@@ -190,14 +196,16 @@ function buildStrict(argv, policy, env) {
   for (const r of P.ro) args.push('--ro-bind', r, r);
   args.push('--bind', P.tmp, P.tmp);
   for (const b of P.binds) args.push('--bind', b.path, b.path);
-  if (w.ws) args.push('--bind', w.ws, w.ws);
-  if (w.common && !inside(w.ws, w.common)) args.push('--bind', w.common, w.common);
+  if (w.ws) args.push(writable ? '--bind' : '--ro-bind', w.ws, w.ws);
+  if (writable && w.common && !inside(w.ws, w.common)) args.push('--bind', w.common, w.common);
   args.push('--chdir', w.ws || '/', '--', ...p.cmd);
   const mounts = auditMounts(args, P);
   const out = {};
   for (const [k, v] of Object.entries(env)) if (envAllowed(k, policy.envAllow || [])) out[k] = v;
   out.TMPDIR = P.tmp;
-  return { args, env: out, cwd: w.ws || '/', mounts };
+  // Tắt hook và fsmonitor của repo cho mọi lệnh trong sandbox (cấu hình mức dòng lệnh, ưu tiên cao nhất).
+  Object.assign(out, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false' });
+  return { args, env: out, cwd: w.ws || '/', mounts, perRun, writable };
 }
 
 // Ghi sổ sandbox đang chạy: pid namespace + pid init (để Dừng tất cả kiểm độc lập).

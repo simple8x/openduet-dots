@@ -36,7 +36,9 @@ test('v5.2→v5.3 P0 sandbox: tham số chặt: không lộ "/" (không --dev-bi
   assert.ok(!opts.includes(w.app) && !opts.includes(w.policy.dataDir), 'v5.3: không mount app, không mount data');
   for (const f of ['--unshare-net', '--new-session', '--unshare-ipc', '--unshare-user', '--disable-userns', '--cap-drop']) assert.ok(opts.includes(f), f);
   assert.deepEqual(pairs(opts, '--tmpfs'), ['/tmp', '/var/tmp', '/dev/shm', w.home]);
-  assert.deepEqual(pairs(opts, '--bind'), [w.tmpDir, w.ws], 'chỉ TMPDIR riêng và workspace ghi được');
+  // v5.3.1 (workspace ghi được riêng cho từng run): thư mục không phải worktree run_* thì chỉ đọc với lệnh không phải git.
+  assert.deepEqual(pairs(opts, '--bind'), [w.tmpDir], 'chỉ TMPDIR riêng ghi được');
+  assert.ok(pairs(opts, '--ro-bind').includes(w.ws), 'thư mục không phải worktree của run: chỉ đọc');
   assert.equal(cwd, w.ws);
   assert.deepEqual(args.slice(cut + 1), ['sh', '-c', 'x']);
   const host = buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), { ...w.policy, network: 'host' }, {});
@@ -48,7 +50,11 @@ test('v5.2→v5.3 P0 sandbox: worktree git: bind thêm thư mục git chung (tro
   const repoGit = path.join(w.wroot, 'repo', '.git'); fs.mkdirSync(path.join(repoGit, 'worktrees', 'r1'), { recursive: true });
   fs.writeFileSync(path.join(repoGit, 'worktrees', 'r1', 'commondir'), '../..\n');
   fs.writeFileSync(path.join(w.ws, '.git'), `gitdir: ${path.join(repoGit, 'worktrees', 'r1')}\n`);
-  assert.deepEqual(pairs(buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir, w.ws, repoGit]);
+  // v5.3.1: chỉ worktree của run (tên run_*) mới ghi được và mới bind thư mục git chung.
+  assert.deepEqual(pairs(buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir]);
+  const runWs = path.join(w.wroot, 'run_r1'); fs.mkdirSync(runWs);
+  fs.writeFileSync(path.join(runWs, '.git'), `gitdir: ${path.join(repoGit, 'worktrees', 'r1')}\n`);
+  assert.deepEqual(pairs(buildStrict(engineArgs(runWs, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir, runWs, repoGit]);
   const inApp = path.join(w.app, 'repo'); fs.mkdirSync(inApp);
   assert.throws(() => buildStrict(engineArgs(inApp, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126);
   assert.throws(() => buildStrict(engineArgs(w.root, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126, 'workspace chứa app');
@@ -63,7 +69,7 @@ test('v5.2→v5.3 P0 sandbox: môi trường con chỉ gồm tên được phép
   const w = world();
   const env = { PATH: '/usr/bin', HOME: '/h', LC_ALL: 'C', GIT_INDEX_FILE: '/x', GIT_TOKEN: 'S1', GH_TOKEN: 'S2', ANTHROPIC_API_KEY: 'S3', AWS_SECRET_ACCESS_KEY: 'S4', MY_HOST_SECRET: 'S5', DATABASE_URL: 'S6', OPENDUET_PIN: 'S7' };
   const out = buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), w.policy, env).env;
-  assert.deepEqual(Object.keys(out).sort(), ['GIT_INDEX_FILE', 'HOME', 'LC_ALL', 'PATH', 'TMPDIR']);
+  assert.deepEqual(Object.keys(out).sort(), ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'GIT_INDEX_FILE', 'HOME', 'LC_ALL', 'PATH', 'TMPDIR']);
   assert.equal(out.TMPDIR, w.tmpDir);
   assert.ok(!Object.values(out).some((v) => /^S\d$/.test(v)));
   const extra = buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), { ...w.policy, envAllow: ['DATABASE_URL', 'GH_TOKEN', 'ANTHROPIC_API_KEY'] }, env).env;
@@ -177,6 +183,9 @@ test('v5.2→v5.3 P1 lưu giữ: journal cũ chuyển sang segment đúng thứ 
   let persisted = 0;
   const store = new IdemStore(records, () => persisted++);
   assert.equal(store.prune(cutoff), 1);
-  assert.deepEqual(Object.keys(records).sort(), ['new_done1', 'old_pend1'], 'bản đang dở không bao giờ bị bỏ');
+  // v5.3.1 (quyết định: tombstone giữ vô thời hạn): bản cũ đã xong không bị xoá, chỉ thu gọn thành tombstone.
+  assert.deepEqual(Object.keys(records).sort(), ['new_done1', 'old_done1', 'old_pend1'], 'không xoá danh tính chống trùng');
+  assert.deepEqual(records.old_done1, { op: 'A', status: 200, at: old, tombstone: true });
+  assert.ok(records.old_pend1.pending, 'bản đang dở không bao giờ bị đụng tới');
   assert.equal(persisted, 1);
 });

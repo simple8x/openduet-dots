@@ -218,7 +218,8 @@ test('v5.2 P1 lưu giữ: khoá idempotency và sự kiện journal cũ hơn s�
   fs.writeFileSync(jf, [...old, ...lines.slice(3)].join('\n') + '\n');
   const r = await boot({ dir: s.dir, env: { OPENDUET_RETENTION_DAYS: '1' } });
   const st2 = JSON.parse(fs.readFileSync(sf, 'utf8'));
-  assert.ok(!st2.idem['old-key-0001'], 'khoá đã xong, hết hạn: bị bỏ');
+  // v5.3.1 (quyết định: tombstone giữ vô thời hạn): khoá hết hạn chỉ bị thu gọn, danh tính chống trùng còn nguyên.
+  assert.deepEqual(st2.idem['old-key-0001'], { op, status: 200, at: '2026-01-01T00:00:00.000Z', tombstone: true }, 'khoá đã xong, hết hạn: thu gọn thành tombstone');
   assert.ok(st2.idem['recent-key-01'], 'khoá trong hạn: giữ');
   assert.equal((await r.say('?mới', k)).headers['idempotent-replay'], 'true', 'trong hạn vẫn phát lại, không chạy trùng');
   // v5.3: lưu trữ theo segment có manifest + sha256 (data/journal.archive/).

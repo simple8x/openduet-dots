@@ -2,7 +2,7 @@
 // OpenDuet v5.3: một người điều phối, một danh sách việc, luật ngoài model, bộ nhớ có nguồn.
 // Kiến trúc: ARCHITECTURE-v5.md. Engine thực thi (orchestrator.js, api-agent.js, redact.js, sandbox.js, batch.js)
 // giữ nguyên byte từ v4.9. v5.1: CHANGES-v5.1.md. v5.2: CHANGES-v5.2.md (theo REVIEW_FINDINGS_v5.1).
-// v5.3: CHANGES-v5.3.md (theo REVIEW_FINDINGS_v5.2).
+// v5.3: CHANGES-v5.3.md (theo REVIEW_FINDINGS_v5.2). v5.3.1: CHANGES-v5.3.1.md (sửa có giới hạn theo quyết định của chủ hệ thống).
 
 const http = require('http');
 const fs = require('fs');
@@ -39,6 +39,8 @@ function envInt(name) {
 }
 // v5.2 (P1): chế độ chạy. Không đặt = production (an toàn trước). development phải đặt rõ, chỉ để chạy thử/test.
 const RUN_MODE = process.env.OPENDUET_ENV || 'production';
+// v5.3.1 (quyết định: tài khoản riêng không phải root, systemd riêng): production không chạy bằng root.
+if (RUN_MODE === 'production' && typeof process.getuid === 'function' && process.getuid() === 0) die('Không chạy server bằng root ở production. Dùng tài khoản riêng (openduet) và deploy/openduet.service.');
 if (!['production', 'development'].includes(RUN_MODE)) die(`OPENDUET_ENV phải là production hoặc development (đang là "${RUN_MODE}").`);
 const LOGIN_MAX_FAILS = envInt('OPENDUET_LOGIN_MAX_FAILS');
 const LOGIN_LOCK_SEC = envInt('OPENDUET_LOGIN_LOCK_SEC');
@@ -46,6 +48,8 @@ if ((LOGIN_MAX_FAILS === null) !== (LOGIN_LOCK_SEC === null)) die('Đặt cả O
 const LOGIN_LIMIT_ON = LOGIN_MAX_FAILS !== null;
 const CONNECTOR_TIMEOUT_SEC = envInt('OPENDUET_CONNECTOR_TIMEOUT_SEC');
 const STOP_CONFIRM_SEC = envInt('OPENDUET_STOP_CONFIRM_SEC');
+// v5.3.1: TTL duyệt riêng cho từng effect không đảo ngược được. Không có TTL chung. Không đặt = không hết hạn (số: UNKNOWN).
+const APPROVAL_TTL = { merge: envInt('OPENDUET_APPROVAL_TTL_MERGE_SEC'), pr: envInt('OPENDUET_APPROVAL_TTL_PR_SEC'), discard: envInt('OPENDUET_APPROVAL_TTL_DISCARD_SEC') };
 const RETENTION_RAW = process.env.OPENDUET_RETENTION_DAYS;
 const RETENTION_DAYS = RETENTION_RAW === undefined || RETENTION_RAW === '' ? null : RETENTION_RAW === 'unbounded' ? 'unbounded' : envInt('OPENDUET_RETENTION_DAYS');
 // Proxy tin cậy: chỉ khi kết nối đến từ một IP trong danh sách này mới đọc X-Forwarded-For để lấy IP khách cho chống dò PIN.
@@ -60,6 +64,10 @@ if (RUN_MODE === 'production') {
   if (RETENTION_DAYS === null) missing.push('OPENDUET_RETENTION_DAYS (số ngày hoặc "unbounded")');
   if (missing.length) die(`Chế độ production cần bạn đặt: ${missing.join('; ')}. Giá trị do bạn chọn; chạy thử thì đặt OPENDUET_ENV=development.`);
 }
+// v5.3.1: thư mục chứa workspace của từng run, tách khỏi repo gốc (vd /var/lib/openduet/workspaces). Tuỳ chọn; đặt thì
+// <repo>/.openduet-worktrees là symlink tới <thư mục này>/<id repo>.
+const WORKSPACES_DIR = process.env.OPENDUET_WORKSPACES_DIR ? path.resolve(process.env.OPENDUET_WORKSPACES_DIR) : null;
+if (WORKSPACES_DIR && (!path.isAbsolute(process.env.OPENDUET_WORKSPACES_DIR) || !fs.existsSync(WORKSPACES_DIR) || !fs.statSync(WORKSPACES_DIR).isDirectory())) die(`OPENDUET_WORKSPACES_DIR phải là thư mục tuyệt đối đã tồn tại (${process.env.OPENDUET_WORKSPACES_DIR}).`);
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 
 // v5.2 (P1): chỉ hỗ trợ MỘT tiến trình server trên một thư mục data (idempotency, journal, state nằm trong bộ nhớ một
@@ -133,6 +141,8 @@ const { Worker } = require('./core/worker');
 const { Coordinator } = require('./core/coordinator');
 const { connectors } = require('./core/connectors');
 const { Proactive, validTimes, dueSlot, HHMM } = require('./core/proactive');
+// v5.3.1 (E2): server chạy bằng root mà không hạ quyền được cho sandbox -> không khởi động (fail-closed).
+if (sandbox.failClosed) die(`Sandbox fail-closed: ${sandbox.reason}.`);
 if (sandbox.required && !sandbox.active) die(`OPENDUET_SANDBOX=required nhưng ${sandbox.reason}. Không chạy code agent khi không có cách ly.`);
 if (LAUNCH.profile === 'strict' && !sandbox.active) console.error(`[!] Hồ sơ strict nhưng sandbox không chạy (${sandbox.reason}): repo không tin cậy sẽ bị từ chối.`);
 
@@ -305,7 +315,7 @@ function onTaskChange(task) {
   if (task.state === 'done') postChat('claude', task.answer ? `${task.title}\n\n${task.answer}` : `${task.title}: ${task.result || 'xong.'}`, task.id);
   if (task.state === 'stopped' && task.blocked) postChat('claude', `${task.title}: dừng vì ${task.blocked.reason}`, task.id);
 }
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null });
 const coordinator = new Coordinator({
   getRepos: () => state.repos, getSettings: () => state.settings, getTask, worker, git,
   addTask: (t) => { state.tasks.push(t); lastState.set(t.id, t.state); saveState(); broadcast('task', T.publicTask(t)); },
@@ -352,6 +362,24 @@ function checkCwd(cwd) {
   try { ok = fs.statSync(String(cwd)).isDirectory(); } catch { /* */ }
   if (!ok) throw httpError(400, `Thư mục không tồn tại: ${cwd}`);
   return path.resolve(String(cwd));
+}
+// v5.3.1: workspace của từng run nằm ngoài repo gốc: <repo>/.openduet-worktrees -> <OPENDUET_WORKSPACES_DIR>/<id repo>.
+// Không xoá gì: đã có .openduet-worktrees (không phải symlink đúng chỗ) thì từ chối để bạn chuyển thủ công.
+function linkWorkspaces(repo) {
+  if (!WORKSPACES_DIR) return;
+  const dotgit = path.join(repo.cwd, '.git');
+  let isRepoRoot = false; try { isRepoRoot = fs.statSync(dotgit).isDirectory(); } catch { /* */ }
+  if (!isRepoRoot) throw httpError(400, 'OPENDUET_WORKSPACES_DIR: thư mục repo phải là gốc của một repo git (có thư mục .git).');
+  const target = path.join(WORKSPACES_DIR, repo.id);
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  const link = path.join(repo.cwd, '.openduet-worktrees');
+  let st = null; try { st = fs.lstatSync(link); } catch { /* chưa có */ }
+  if (!st) fs.symlinkSync(target, link);
+  else if (!st.isSymbolicLink() || fs.realpathSync(link) !== fs.realpathSync(target)) throw httpError(400, `${link} đã tồn tại và không trỏ tới ${target}. Chuyển các worktree cũ thủ công rồi thử lại.`);
+  const ex = path.join(dotgit, 'info', 'exclude');
+  fs.mkdirSync(path.dirname(ex), { recursive: true });
+  const cur = fs.existsSync(ex) ? fs.readFileSync(ex, 'utf8') : '';
+  if (!cur.split('\n').includes('.openduet-worktrees')) fs.appendFileSync(ex, `${cur && !cur.endsWith('\n') ? '\n' : ''}.openduet-worktrees\n`);
 }
 const NAME = /^[\w.-]{1,40}$/;
 function checkRepo(b, old = {}) {
@@ -417,8 +445,12 @@ const security = () => ({
     profile: LAUNCH.profile, engineActive: sandbox.active, reason: sandbox.reason, required: sandbox.required, verified: Boolean(SANDBOX_CHECK?.verified), check: SANDBOX_CHECK,
     network: LAUNCH.profile === 'strict' ? LAUNCH.network : null, untrustedAllowed: untrustedAllowed(), untrustedAgents: 'api_only',
     workspaceRoots: LAUNCH.roots, writableBinds: LAUNCH.writableBinds, roPaths: LAUNCH.roPaths, runtimeRo: LAUNCH.runtimeRo,
-    runningAsRoot: LAUNCH.uid === 0,
+    runningAsRoot: LAUNCH.uid === 0, engineFailClosed: Boolean(sandbox.failClosed), engineDropUid: sandbox.dropUid || null,
+    perRunWorkspace: LAUNCH.profile === 'strict', workspacesDir: WORKSPACES_DIR,
   },
+  approvals: { consumeOnce: true, invalidateOn: ['contract', 'policy', 'goal', 'epoch', 'target'], ttlSec: APPROVAL_TTL },
+  idempotency: { tombstones: 'indefinite' },
+  deployment: { dedicatedCgroup: Boolean(tracker.cgroup?.dedicated), uid: LAUNCH.uid },
   stop: { confirmSec: STOP_CONFIRM_SEC, guarantee: tracker.guarantee(LAUNCH.profile) },
   journalArchive: ARCHIVE_STATUS,
   stopConfirmSec: STOP_CONFIRM_SEC, retentionDays: RETENTION_DAYS, trustedProxies: TRUSTED_PROXIES.length,
@@ -554,6 +586,7 @@ async function handleWrite(method, pathname, body) {
   }
   if (pathname === '/api/repos' && method === 'POST') {
     const repo = checkRepo(body);
+    linkWorkspaces(repo);
     state.repos.push(repo);
     saveState();
     broadcast('repos', state.repos);
@@ -563,7 +596,7 @@ async function handleWrite(method, pathname, body) {
   if (rm) {
     const old = getRepo(rm[1]);
     if (!old) return notFound('Không có repo này.');
-    if (method === 'PUT') { const next = checkRepo(body, old); Object.assign(old, next); saveState(); broadcast('repos', state.repos); return ok(old); }
+    if (method === 'PUT') { const next = checkRepo(body, old); linkWorkspaces(next); Object.assign(old, next); saveState(); broadcast('repos', state.repos); return ok(old); }
     if (method === 'DELETE') {
       if (state.tasks.some((t) => t.repoId === old.id && ACTIVE_TASK(t))) throw httpError(409, 'Repo còn việc đang chạy hoặc chờ bạn.');
       state.repos = state.repos.filter((r) => r !== old);

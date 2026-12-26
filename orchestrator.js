@@ -211,13 +211,15 @@ function clip(text, max) {
 
 // Diff đầy đủ so với commit gốc: gồm cả file mới, file đã commit và chưa commit.
 // Dùng index tạm nên không đụng tới vùng staging của người dùng.
+// v5.3.1 (E1, được duyệt sửa engine): KHÔNG chép index thật sang file tạm. Chép làm mới mtime của index nên git mất bảo vệ
+// "racy git": file bị ghi đè CÙNG độ dài trong cùng nhịp đồng hồ filesystem với lúc tạo worktree trông như chưa đổi và bị
+// bỏ sót. Index tạm được dựng từ cây gốc bằng read-tree (không có thông tin stat), nên `add -A` băm lại mọi file.
 function getWorkDiff(cwd, baseSha) {
   const tmpIndex = path.join(os.tmpdir(), uid('od-index'));
   try {
-    const realIndex = path.resolve(cwd, runGit(cwd, ['rev-parse', '--git-path', 'index']));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
     const env = { GIT_INDEX_FILE: tmpIndex };
     const base = baseSha || tryGit(cwd, ['rev-parse', '--verify', 'HEAD']) || EMPTY_TREE;
+    runGit(cwd, ['read-tree', base], env);
     runGit(cwd, ['add', '-A'], env);
     return {
       stat: clip(runGit(cwd, ['diff', '--cached', '--stat', base], env), 3000),
@@ -249,6 +251,18 @@ function worktreeTree({ worktreePath }) {
   } finally {
     fs.rmSync(env.GIT_INDEX_FILE, { force: true });
   }
+}
+
+// v5.3.1 (E1): xác minh độc lập (cây git dựng từ index không có stat, băm lại mọi file) rằng worktree đúng bằng cây gốc.
+// true = chắc chắn không đổi; false = có thay đổi; null = không xác minh được. Run không có worktree: không có gì để xoá.
+function unchangedVerified(run) {
+  if (!run.worktreePath) return true;
+  try {
+    const tree = worktreeTree(run);
+    const base = runGit(run.worktreePath, ['rev-parse', `${run.baseSha || 'HEAD'}^{tree}`]);
+    if (!tree || !base) return null;
+    return tree === base;
+  } catch { return null; }
 }
 
 function assertFresh(run) {
@@ -1035,8 +1049,17 @@ class Orchestrator {
 
     const readable = this.captureDiff(run);
     if (readable && !run.diffStat && !isMock) {
-      if (run.worktreePath) cleanupWorktree(run);
-      return this.finish(run, 'done', `ℹ️ Agent chạy xong nhưng không thay đổi file nào: ${run.title}`);
+      // v5.3.1 (E1): không xoá worktree/nhánh khi chưa xác minh độc lập là không có thay đổi.
+      const v = unchangedVerified(run);
+      if (v === false) {
+        this.captureDiff(run);
+        if (!run.diffStat) run.diffStat = '(có thay đổi so với gốc; diff không đọc được, xem worktree)';
+      } else if (v === null) {
+        return this.failRun(run, 'Không xác minh được worktree có thay đổi hay không; giữ nguyên worktree và nhánh để bạn kiểm tra.');
+      } else {
+        if (run.worktreePath) cleanupWorktree(run);
+        return this.finish(run, 'done', `ℹ️ Agent chạy xong nhưng không thay đổi file nào: ${run.title}`);
+      }
     }
 
     const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer);
@@ -1117,6 +1140,8 @@ module.exports = {
   mergeRun,
   worktreeTree,
   cleanupWorktree,
+  getWorkDiff, // v5.3.1: xuất để test hồi quy E1
+  unchangedVerified,
   clampRetries,
   safeReason,
   uid,
