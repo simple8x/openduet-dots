@@ -26,8 +26,10 @@ jobs:
       - run: npm test
         env:
           OD_REQUIRE_BWRAP: '1'
-      - name: root (E2 hồi quy)
-        run: sudo env "PATH=$PATH" node --test test/v531.test.js
+      - name: root (E2 hồi quy, B3 giả lập dịch vụ)
+        run: |
+          id odtest >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin odtest
+          sudo env "PATH=$PATH" node --test --test-concurrency=1 test/v531.test.js test/v532.test.js
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

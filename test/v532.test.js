@@ -19,6 +19,7 @@ const HAS = (bin) => spawnSync('sh', ['-c', `command -v ${bin}`]).status === 0;
 const BWRAP = HAS('bwrap') && spawnSync('bwrap', ['--ro-bind', '/', '/', 'true']).status === 0;
 const NEED_BWRAP = { skip: (IS_ROOT && 'chạy bằng tài khoản thường') || (!BWRAP && (process.env.OD_REQUIRE_BWRAP === '1' ? false : 'không có bubblewrap chạy được')) || false };
 const ROOT_BWRAP = { skip: (!IS_ROOT && 'chỉ chạy bằng root (CI: bước sudo riêng)') || (!(HAS('bwrap') && HAS('setpriv')) && 'thiếu bwrap/setpriv') || false, timeout: 180000 };
+const HAS_ODTEST = spawnSync('id', ['-u', 'odtest']).status === 0;
 const tmp = (p = 'od532-') => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)));
 const G = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
@@ -233,7 +234,7 @@ test('v5.3.2 E2: root chưa đặt UID: git của engine (snapshot, diff, merge,
 
 // ---------- B3: giả lập dịch vụ (ProtectSystem=strict, ProtectHome, PrivateTmp, PrivateDevices, NoNewPrivileges, bounding rỗng) ----------
 // /proc giữ của host (systemd không làm /proc chỉ đọc với ProtectSystem=strict; ProtectKernelTunables KHÔNG bật).
-test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc; dịch vụ không phải root chạy cả vòng việc trên bản clone riêng (worktree, commit, merge); repo đã duyệt không đổi', ROOT_BWRAP, async () => {
+test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc; dịch vụ không phải root chạy cả vòng việc trên bản clone riêng (worktree, commit, merge); repo đã duyệt không đổi', { ...ROOT_BWRAP, skip: ROOT_BWRAP.skip || (!HAS_ODTEST && 'cần tài khoản thường odtest (CI tạo ở bước root)') || false }, async () => {
   const U = String(spawnSync('id', ['-u', 'odtest'], { encoding: 'utf8' }).stdout.trim() || '');
   assert.ok(U, 'cần tài khoản thường odtest để giả lập tài khoản dịch vụ');
   const base = fs.realpathSync(fs.mkdtempSync('/srv/od532-emu-')); fs.chmodSync(base, 0o755);
