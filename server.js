@@ -596,7 +596,7 @@ async function handleWrite(method, pathname, body) {
   if (rm) {
     const old = getRepo(rm[1]);
     if (!old) return notFound('Không có repo này.');
-    if (method === 'PUT') { const next = checkRepo(body, old); linkWorkspaces(next); Object.assign(old, next); saveState(); broadcast('repos', state.repos); return ok(old); }
+    if (method === 'PUT') { const next = checkRepo(body, old); linkWorkspaces(next); Object.assign(old, next); old.rev = (old.rev || 0) + 1; /* v5.3.2 (B4): mọi lần sửa repo, kể cả sửa rồi sửa lại, làm mất hiệu lực các lần duyệt đang chờ */ saveState(); broadcast('repos', state.repos); return ok(old); }
     if (method === 'DELETE') {
       if (state.tasks.some((t) => t.repoId === old.id && ACTIVE_TASK(t))) throw httpError(409, 'Repo còn việc đang chạy hoặc chờ bạn.');
       state.repos = state.repos.filter((r) => r !== old);

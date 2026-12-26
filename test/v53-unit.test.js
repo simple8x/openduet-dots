@@ -61,13 +61,13 @@ test('v5.3 nghiệm thu 3 (git metadata escape): .git/commondir trỏ tới /, t
   // gitdir trỏ thẳng ra ngoài root
   const outGit = path.join(w.root, 'ngoai-git'); fs.mkdirSync(outGit);
   fs.writeFileSync(path.join(w.ws, '.git'), `gitdir: ${outGit}\n`);
-  refused(() => build(w, w.ws), /ngoài mọi workspace root/);
+  refused(() => build(w, w.ws), null);
   fs.writeFileSync(path.join(w.ws, '.git'), 'rác\n');
   refused(() => build(w, w.ws), /gitdir/);
-  // hợp lệ: commondir trong root
+  // v5.3.2 (B2): commondir hợp lệ nhưng worktree chưa đăng ký (không có liên kết ngược) vẫn bị từ chối.
   fs.writeFileSync(path.join(w.ws, '.git'), `gitdir: ${gd}\n`);
   fs.writeFileSync(path.join(gd, 'commondir'), '../..\n');
-  assert.ok(build(w, w.ws).args.includes(path.join(w.wroot, 'repo', '.git')));
+  refused(() => build(w, w.ws), /gitdir|đăng ký/);
 });
 
 test('v5.3 nghiệm thu 4 (mount audit): mọi bind ghi có nguồn = đích = đường dẫn thật, không che/lộ vùng bảo vệ; tham số dựng sai bị kiểm toán chặn', () => {

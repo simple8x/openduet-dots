@@ -29,11 +29,20 @@ class Worker {
     const repo = this.getRepo(task.repoId) || {};
     const h = (v) => crypto.createHash('sha256').update(JSON.stringify(v ?? null)).digest('hex').slice(0, 16);
     return {
-      contract: h({ trust: repo.trust, testCmd: repo.testCmd, setupCmd: repo.setupCmd, defaultAgent: repo.defaultAgent, roles: repo.roles, models: repo.models, useWorktree: repo.useWorktree, connectors: repo.connectors }),
+      contract: h({ rev: repo.rev || 0, trust: repo.trust, testCmd: repo.testCmd, setupCmd: repo.setupCmd, defaultAgent: repo.defaultAgent, roles: repo.roles, models: repo.models, useWorktree: repo.useWorktree, connectors: repo.connectors }),
       policy: h(this.getRules()),
       goal: h([task.objective, task.kind]),
+      // v5.3.2 (B4): đích = đường dẫn repo + danh tính repo (git) + nhánh hiện tại + nhánh đích + nhánh của run. Đổi rồi
+      // đổi lại vẫn vô hiệu, vì câu hỏi cũ đã bị thay bằng câu hỏi mới ở lần trả lời đầu tiên sau khi đổi.
+      target: h(this.targetOf(task, repo)),
       epoch: this.epoch(),
     };
+  }
+
+  targetOf(task, repo) {
+    let now = { cwd: null, identity: null, branch: null };
+    try { if (repo.cwd) now = this.git.inspect(repo.cwd); } catch { /* không đo được: null, vẫn được ghi vào dấu */ }
+    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null];
   }
 
   // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
@@ -229,7 +238,8 @@ class Worker {
       }
     } catch (err) {
       this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'failed', code: err.code || 'error' });
-      return refuse(err.code || 'effect_failed', err.message);
+      // v5.3.2: đã bắt đầu thao tác (có thể đã có tác dụng một phần): đánh dấu để lần duyệt này không bao giờ được dùng lại.
+      return { status: 409, body: { error: err.message, code: err.code || 'effect_failed', started: true } };
     }
     run.finishedAt = T.nowIso();
     this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'done' });
@@ -274,20 +284,27 @@ class Worker {
     const text = String(note || '').trim();
     this.journal.append({ type: 'answer', taskId: task.id, questionId: q.id, action: choice, by: 'user' });
     if (choice === 'revise' && !text) return { status: 400, body: { error: 'Hãy ghi hướng dẫn cho agent.', code: 'note_required' } };
+    // v5.3.2 (hợp đồng dùng một lần, áp dụng cho MỌI câu trả lời): câu hỏi bị đánh dấu đã dùng TRƯỚC khi làm. Chỉ mở lại khi
+    // bị từ chối trước lúc bắt đầu (không có tác dụng gì). Đã bắt đầu mà lỗi (started) -> giữ đã dùng và hỏi lại bằng câu hỏi
+    // mới (id mới, bối cảnh mới): muốn làm lại phải duyệt lại.
+    q.consumed = true;
+    const reopen = (r) => { if (task.question === q) q.consumed = false; return r; };
     if (['merge', 'pr', 'discard'].includes(choice)) {
-      q.consumed = true;
       let r;
-      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } finally { if (task.question === q && r?.status !== 200) q.consumed = false; }
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
+      if (r.status === 200) return r;
+      if (r.body.started) { this.askMerge(task); this.onChange(task); r.body.question = task.question; return r; }
+      reopen(r);
       if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
       return r;
     }
     const a = actionOf(choice, this.isolated(task));
     if (a) {
       const untrusted = this.trustRefusal(task);
-      if (untrusted) return refuse('sandbox_required', untrusted);
+      if (untrusted) return reopen(refuse('sandbox_required', untrusted));
       const d = this.decide(task, a, 'user');
-      if (d.decision === 'deny') return refuse(d.code, d.reason);
-      if (this.orchestrator.busy.has(run.id)) return refuse('busy', 'Tiến trình cũ chưa dừng hẳn, thử lại sau vài giây.');
+      if (d.decision === 'deny') return reopen(refuse(d.code, d.reason));
+      if (this.orchestrator.busy.has(run.id)) return reopen(refuse('busy', 'Tiến trình cũ chưa dừng hẳn, thử lại sau vài giây.'));
     }
     task.question = null;
     if (choice === 'approve') { run.status = 'running'; this.orchestrator.executePlan(run); }

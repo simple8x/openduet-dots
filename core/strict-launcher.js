@@ -129,19 +129,63 @@ function normalizePolicy(policy) {
   return { app, data, tmp, home, ro, roots, binds, prot, network: policy.network, uid: policy.uid };
 }
 
-function checkWorkspace(cwd, P) {
-  const ws = real(cwd);
-  if (!ws) refuse(`Thư mục làm việc không tồn tại (${cwd}).`);
-  checkWritable(ws, P.prot, 'Thư mục làm việc');
-  if (!P.roots.some((root) => inside(root, ws))) refuse(`Thư mục làm việc ${ws} nằm ngoài mọi workspace root được duyệt.`);
-  const g = gitDirs(ws);
-  let common = null;
-  if (g) {
-    common = checkWritable(g.common, P.prot, 'Thư mục git chung');
-    if (!P.roots.some((root) => inside(root, common))) refuse(`Thư mục git chung ${common} nằm ngoài mọi workspace root được duyệt.`);
-    if (!inside(common, g.gitdir)) refuse(`gitdir ${g.gitdir} không nằm trong thư mục git chung.`);
+// v5.3.2 (B1/B2, review độc lập v5.3.1): loại workspace xác định bằng METADATA GIT, không bằng tên thư mục.
+//  - canonical: thư mục có .git là thư mục thật (repo gốc).
+//  - worktree : thư mục có .git là FILE, và là worktree ĐÃ ĐĂNG KÝ của một repo gốc trong root, do engine đặt:
+//      .git (file thường, không symlink) -> gitdir = <repo>/.git/worktrees/<x>; <x>/commondir -> <repo>/.git (thư mục thật);
+//      <x>/gitdir (liên kết ngược git ghi khi đăng ký) trỏ đúng về <worktree>/.git; worktree nằm trực tiếp trong
+//      <repo>/.openduet-worktrees (đường dẫn thật). Sai bất kỳ điều nào: từ chối chạy (không hạ xuống "chỉ đọc").
+//  - plain    : không có .git ở thư mục làm việc hay thư mục cha trong root.
+// Repo lồng trong repo (trừ worktree đã xác minh nằm trong chính repo gốc của nó) bị từ chối.
+function readOneLine(file, what) {
+  let st; try { st = fs.lstatSync(file); } catch { refuse(`${what}: không có ${file}.`); }
+  if (!st.isFile()) refuse(`${what}: ${file} không phải file thường.`);
+  const t = fs.readFileSync(file, 'utf8');
+  if (t.length > 4096 || t.replace(/\n$/, '').includes('\n')) refuse(`${what}: ${file} không đúng dạng một dòng.`);
+  return t.replace(/\n$/, '');
+}
+function verifyWorktree(top, P) {
+  const m = /^gitdir: (\/.+)$/.exec(readOneLine(path.join(top, '.git'), 'Worktree'));
+  if (!m) refuse('Worktree: .git không có dòng "gitdir: <đường dẫn tuyệt đối>" hợp lệ.');
+  const gitdir = real(m[1]);
+  if (!gitdir) refuse('Worktree: gitdir trong .git không tồn tại.');
+  const common = real(path.resolve(gitdir, readOneLine(path.join(gitdir, 'commondir'), 'Worktree')));
+  if (!common) refuse('Worktree: commondir không tồn tại.');
+  if (path.dirname(gitdir) !== path.join(common, 'worktrees')) refuse('Worktree: gitdir không phải thư mục quản trị worktree của repo.');
+  const canonical = path.dirname(common);
+  if (path.basename(common) !== '.git') refuse('Worktree: thư mục git chung không phải <repo>/.git.');
+  let cst; try { cst = fs.lstatSync(path.join(canonical, '.git')); } catch { cst = null; }
+  if (!cst || !cst.isDirectory() || real(path.join(canonical, '.git')) !== common) refuse('Worktree: repo gốc không có .git là thư mục thật.');
+  if (!P.roots.some((root) => inside(root, canonical))) refuse(`Thư mục git chung ${common} nằm ngoài mọi workspace root được duyệt.`);
+  checkWritable(canonical, P.prot, 'Repo gốc');
+  if (real(readOneLine(path.join(gitdir, 'gitdir'), 'Worktree')) !== path.join(top, '.git')) refuse('Worktree chưa đăng ký với repo gốc (liên kết ngược gitdir không khớp).');
+  const wtDir = real(path.join(canonical, '.openduet-worktrees'));
+  if (!wtDir || path.dirname(top) !== wtDir) refuse('Worktree không nằm trong thư mục worktree của engine (<repo>/.openduet-worktrees).');
+  return { common, canonical, gitdir };
+}
+function locate(cwd, P) {
+  const start = real(cwd);
+  if (!start) refuse(`Thư mục làm việc không tồn tại (${cwd}).`);
+  checkWritable(start, P.prot, 'Thư mục làm việc');
+  if (!P.roots.some((root) => inside(root, start))) refuse(`Thư mục làm việc ${start} nằm ngoài mọi workspace root được duyệt.`);
+  const found = [];
+  for (let d = start; P.roots.some((root) => inside(root, d)); d = path.dirname(d)) {
+    let st; try { st = fs.lstatSync(path.join(d, '.git')); } catch { st = null; }
+    if (st) found.push({ dir: d, st });
+    if (P.roots.includes(d) || d === '/') break;
   }
-  return { ws, common };
+  if (!found.length) return { kind: 'plain', top: start, cwd: start };
+  const { dir: top, st } = found[0];
+  checkWritable(top, P.prot, 'Thư mục repo');
+  if (st.isSymbolicLink()) refuse('.git là symlink: từ chối.');
+  let L;
+  if (st.isDirectory()) L = { kind: 'canonical', top, cwd: start };
+  else if (st.isFile()) L = { kind: 'worktree', top, cwd: start, ...verifyWorktree(top, P) };
+  else refuse('.git không phải file hay thư mục thường.');
+  const outer = found.slice(1);
+  const okNest = L.kind === 'worktree' && outer.length === 1 && outer[0].dir === L.canonical;
+  if (outer.length && !okNest) refuse('Repo git lồng trong repo khác: từ chối.');
+  return L;
 }
 
 // Kiểm toán danh sách mount đã dựng. Trả danh sách mount (để chẩn đoán) hoặc ném lỗi.
@@ -151,6 +195,7 @@ function auditMounts(args, P) {
     const a = args[i];
     if (['--bind', '--ro-bind', '--ro-bind-try', '--symlink'].includes(a)) { mounts.push({ type: a === '--bind' ? 'rw' : a === '--symlink' ? 'symlink' : 'ro', src: args[i + 1], dest: args[i + 2] }); i += 2; }
     else if (['--tmpfs', '--dev', '--proc', '--chdir', '--uid', '--gid'].includes(a)) { if (['--tmpfs', '--dev', '--proc'].includes(a)) mounts.push({ type: a.slice(2), dest: args[i + 1] }); i += 1; }
+    else if (a === '--remount-ro' && args[i + 1] === '/') i += 1; // v5.3.2: chỉ cho đúng "gốc chỉ đọc"
     else if (a === '--dev-bind' || a === '--dev-bind-try' || a === '--bind-try' || a === '--remount-ro') refuse(`Kiểm toán mount: không dùng ${a}.`);
   }
   const has = (f) => args.slice(0, args.indexOf('--')).includes(f);
@@ -170,18 +215,25 @@ function auditMounts(args, P) {
 }
 
 // Trả { args, env, cwd, mounts } hoặc ném lỗi kèm mã thoát. Hàm thuần để test được.
-function buildStrict(argv, policy, env) {
+// ctx.trustedCaller: tiến trình gọi shim là chính tiến trình server (kiểm bằng ppid ở phần chạy, xem dưới).
+function buildStrict(argv, policy, env, ctx = {}) {
   const p = parseEngineArgs(argv);
   if (!p) refuse('Tham số sandbox không đúng dạng mong đợi (giao diện engine đã đổi?): từ chối chạy.', 125);
   const P = normalizePolicy(policy);
   const probeOnly = p.cwd === '/' && p.cmd.length === 1 && p.cmd[0] === 'true'; // phép thử bwrap của sandbox.js lúc nạp
-  const w = probeOnly ? { ws: null, common: null } : checkWorkspace(p.cwd, P);
-  // v5.3.1 (quyết định: workspace ghi được riêng cho từng run): chỉ worktree của một run (thư mục run_* có .git trỏ về thư
-  // mục git chung) mới ghi được với agent/lệnh test. Thư mục khác (vd repo gốc, việc chỉ đọc) được mount CHỈ ĐỌC và không
-  // bind thư mục git chung. Lệnh git của engine (tạo/xoá worktree, merge) vẫn ghi được repo gốc nhưng tắt hook và fsmonitor.
-  const isGit = path.basename(p.cmd[0]) === 'git';
-  const perRun = Boolean(w.ws && w.common && /^run_[A-Za-z0-9]+$/.test(path.basename(w.ws)));
-  const writable = Boolean(w.ws) && (perRun || isGit);
+  const L = probeOnly ? null : locate(p.cwd, P);
+  // v5.3.2 (B1): quyền ghi .git chỉ cho lệnh git DO ENGINE GỌI. "Engine gọi" = shim được chính tiến trình server khởi chạy
+  // (ppid) VÀ lệnh là đúng "git" như engine truyền. Code trong sandbox không khởi chạy được shim (shim nằm trong data/, bị che;
+  // không tạo được user namespace lồng: --disable-userns), nên không giả danh được engine. Agent, lệnh test và mọi lệnh khác:
+  //  - worktree đã xác minh: chỉ ghi được file trong worktree; file .git của worktree và thư mục git chung CHỈ ĐỌC.
+  //  - repo gốc và thư mục khác: CHỈ ĐỌC.
+  const engineGit = Boolean(ctx.trustedCaller) && p.cmd[0] === 'git';
+  const rw = []; const ro = []; const roFiles = [];
+  if (L && L.kind === 'worktree') {
+    rw.push(L.top);
+    if (engineGit) rw.push(L.common); else { ro.push(L.common); roFiles.push(path.join(L.top, '.git')); }
+  } else if (L && L.kind === 'canonical' && engineGit) rw.push(L.top);
+  else if (L) ro.push(L.top);
   const args = ['--die-with-parent', '--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session'];
   if (P.uid === 0) args.push('--uid', '65534', '--gid', '65534'); // server chạy root: trong sandbox là nobody
   if (P.network === 'none') args.push('--unshare-net');
@@ -196,16 +248,19 @@ function buildStrict(argv, policy, env) {
   for (const r of P.ro) args.push('--ro-bind', r, r);
   args.push('--bind', P.tmp, P.tmp);
   for (const b of P.binds) args.push('--bind', b.path, b.path);
-  if (w.ws) args.push(writable ? '--bind' : '--ro-bind', w.ws, w.ws);
-  if (writable && w.common && !inside(w.ws, w.common)) args.push('--bind', w.common, w.common);
-  args.push('--chdir', w.ws || '/', '--', ...p.cmd);
+  for (const d of rw) args.push('--bind', d, d);
+  for (const d of ro) args.push('--ro-bind', d, d);
+  for (const f of roFiles) args.push('--ro-bind', f, f);
+  // v5.3.2: gốc sandbox (tmpfs do bwrap dựng) chỉ đọc: không tạo được file "giả" ở chỗ của repo gốc hay bất kỳ đâu ngoài
+  // các mount ghi được đã liệt kê.
+  args.push('--remount-ro', '/', '--chdir', L ? L.cwd : '/', '--', ...p.cmd);
   const mounts = auditMounts(args, P);
   const out = {};
   for (const [k, v] of Object.entries(env)) if (envAllowed(k, policy.envAllow || [])) out[k] = v;
   out.TMPDIR = P.tmp;
   // Tắt hook và fsmonitor của repo cho mọi lệnh trong sandbox (cấu hình mức dòng lệnh, ưu tiên cao nhất).
   Object.assign(out, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false' });
-  return { args, env: out, cwd: w.ws || '/', mounts, perRun, writable };
+  return { args, env: out, cwd: L ? L.cwd : '/', mounts, kind: L ? L.kind : 'probe', engineGit, rw, ro: [...ro, ...roFiles] };
 }
 
 // Ghi sổ sandbox đang chạy: pid namespace + pid init (để Dừng tất cả kiểm độc lập).
@@ -223,7 +278,7 @@ if (require.main === module) {
   try { policy = JSON.parse(fs.readFileSync(policyFile, 'utf8')); } catch { console.error('[strict-launcher] không đọc được chính sách'); process.exit(125); }
   if (!policy.real) { console.error('[strict-launcher] chưa cài bubblewrap'); process.exit(127); }
   let built;
-  try { built = buildStrict(argv, policy, process.env); } catch (err) { console.error(`[strict-launcher] ${err.message}`); process.exit(err.exit || 125); }
+  try { built = buildStrict(argv, policy, process.env, { trustedCaller: Boolean(policy.serverPid) && process.ppid === policy.serverPid }); } catch (err) { console.error(`[strict-launcher] ${err.message}`); process.exit(err.exit || 125); }
   const args = ['--info-fd', '3', ...built.args];
   const child = spawn(policy.real, args, { stdio: ['inherit', 'inherit', 'inherit', 'pipe'], env: built.env });
   let info = '';
@@ -243,4 +298,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildStrict, parseEngineArgs, gitCommonDir, gitDirs, envAllowed, normalizePolicy, checkRoot, checkWritable, checkReadOnly, auditMounts, BASE_ENV, DENY, CRED, SYSTEM };
+module.exports = { buildStrict, parseEngineArgs, locate, verifyWorktree, gitCommonDir, gitDirs, envAllowed, normalizePolicy, checkRoot, checkWritable, checkReadOnly, auditMounts, BASE_ENV, DENY, CRED, SYSTEM };

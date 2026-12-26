@@ -8,7 +8,7 @@ const { spawn, execFileSync } = require('child_process');
 const { runApiAgent } = require('./api-agent');
 const { runBatch } = require('./batch');
 const { scrubSecrets, safeReason, logSafe } = require('./redact');
-const { wrap, childEnv } = require('./sandbox');
+const { wrap, childEnv, sandbox: SANDBOX } = require('./sandbox');
 
 const IS_WIN = process.platform === 'win32';
 const WT_DIR = '.openduet-worktrees';
@@ -255,8 +255,14 @@ function worktreeTree({ worktreePath }) {
 
 // v5.3.1 (E1): xác minh độc lập (cây git dựng từ index không có stat, băm lại mọi file) rằng worktree đúng bằng cây gốc.
 // true = chắc chắn không đổi; false = có thay đổi; null = không xác minh được. Run không có worktree: không có gì để xoá.
-function unchangedVerified(run) {
+// v5.3.2 (B6, race trước khi xoá): chỉ tin "không đổi" khi KHÔNG còn tiến trình nào ghi được vào worktree. Hàng rào: mọi
+// lệnh của agent/test chạy trong pid namespace riêng của bwrap; khi lệnh chính thoát, init của namespace thoát và kernel
+// diệt (và chờ) mọi tiến trình con trong đó TRƯỚC khi tiến trình cha nhận được sự kiện thoát. Vậy: sandbox đang chạy VÀ
+// run không còn tiến trình con nào đã đăng ký (live=false) -> không còn ai ghi. Thiếu hàng rào (không có sandbox) hoặc còn
+// tiến trình -> null (không xác minh được) -> giữ worktree và nhánh.
+function unchangedVerified(run, { live = false } = {}) {
   if (!run.worktreePath) return true;
+  if (!SANDBOX.active || live) return null;
   try {
     const tree = worktreeTree(run);
     const base = runGit(run.worktreePath, ['rev-parse', `${run.baseSha || 'HEAD'}^{tree}`]);
@@ -1050,12 +1056,12 @@ class Orchestrator {
     const readable = this.captureDiff(run);
     if (readable && !run.diffStat && !isMock) {
       // v5.3.1 (E1): không xoá worktree/nhánh khi chưa xác minh độc lập là không có thay đổi.
-      const v = unchangedVerified(run);
+      const v = unchangedVerified(run, { live: this.stoppers.has(run.id) });
       if (v === false) {
         this.captureDiff(run);
         if (!run.diffStat) run.diffStat = '(có thay đổi so với gốc; diff không đọc được, xem worktree)';
       } else if (v === null) {
-        return this.failRun(run, 'Không xác minh được worktree có thay đổi hay không; giữ nguyên worktree và nhánh để bạn kiểm tra.');
+        return this.failRun(run, SANDBOX.active ? 'Không xác minh được worktree có thay đổi hay không; giữ nguyên worktree và nhánh để bạn kiểm tra.' : 'Sandbox không chạy nên không chặn được tiến trình con còn ghi vào worktree; không xoá worktree và nhánh, giữ nguyên để bạn kiểm tra.');
       } else {
         if (run.worktreePath) cleanupWorktree(run);
         return this.finish(run, 'done', `ℹ️ Agent chạy xong nhưng không thay đổi file nào: ${run.title}`);

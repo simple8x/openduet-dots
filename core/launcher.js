@@ -59,7 +59,7 @@ function prepare({ appDir, dataDir, env = process.env }) {
   const runDir = path.join(launcherDir, 'run');
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const rt = runtimeDir();
-  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir };
+  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid };
   const norm = SL.normalizePolicy(policy); // ném lỗi nếu root/bind/đường dẫn chỉ-đọc không hợp lệ
   const realBwrap = env.OPENDUET_BWRAP_REAL || findOnPath('bwrap', env.PATH, launcherDir);
   const policyFile = path.join(launcherDir, 'policy.json');
@@ -161,13 +161,22 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
     const [c2, a2] = wrap('/bin/sh', ['-c', 'echo x > canon.txt'], repo);
     await new Promise((resolve) => { const ch = spawn(c2, a2, { cwd: repo, stdio: 'ignore', env: process.env }); ch.on('error', resolve); ch.on('close', resolve); });
     checks.canonicalReadOnly = T(!fs.existsSync(path.join(repo, 'canon.txt')));
+    // v5.3.2 (B1): từ worktree của run, lệnh không phải engine không sửa được .git chung (config, refs), file .git của
+    // worktree, và không mở được sandbox lồng (bwrap thật hay shim) để giả danh engine.
+    const cfg0 = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8'); const head0 = fs.readFileSync(path.join(ws, '.git'), 'utf8');
+    const attack = [`echo x >> ${JSON.stringify(path.join(repo, '.git', 'config'))}`, `echo 0 > ${JSON.stringify(path.join(repo, '.git', 'refs', 'heads', 'x'))}`, 'echo gitdir: /tmp > .git',
+      `${JSON.stringify(cfg.real || "/usr/bin/bwrap")} --ro-bind / / true && echo NESTED > nested.txt`, `PATH="$PATH"; bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc --chdir / -- true && echo NESTED > nested2.txt`].join('; ');
+    const [c3, a3] = wrap('/bin/sh', ['-c', attack], ws);
+    await new Promise((resolve) => { const ch = spawn(c3, a3, { cwd: ws, stdio: 'ignore', env: process.env }); ch.on('error', resolve); ch.on('close', resolve); });
+    checks.sharedGitReadOnly = T(fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8') === cfg0 && !fs.existsSync(path.join(repo, '.git', 'refs', 'heads', 'x')) && fs.readFileSync(path.join(ws, '.git'), 'utf8') === head0);
+    checks.noNestedSandbox = T(!fs.existsSync(path.join(ws, 'nested.txt')) && !fs.existsSync(path.join(ws, 'nested2.txt')));
   } catch (err) { out.error = err.message; } finally {
     for (const s of servers) { try { s.close(); } catch { /* */ } }
     if (sockPath) fs.rmSync(sockPath, { force: true });
     for (const f of Object.values(made)) fs.rmSync(f, { force: true });
     fs.rmSync(base, { recursive: true, force: true });
   }
-  const required = ['workspaceWritable', 'writeHost', 'readHost', 'writeHome', 'readHome', 'writeApp', 'readApp', 'writeData', 'readData', 'unixSocket', 'abstractSocket', 'tcp', 'envClean', 'canonicalReadOnly'];
+  const required = ['workspaceWritable', 'writeHost', 'readHost', 'writeHome', 'readHome', 'writeApp', 'readApp', 'writeData', 'readData', 'unixSocket', 'abstractSocket', 'tcp', 'envClean', 'canonicalReadOnly', 'sharedGitReadOnly', 'noNestedSandbox'];
   for (const k of required) if (!checks[k]) checks[k] = 'not_tested';
   out.failed = required.filter((k) => checks[k] !== 'passed');
   out.verified = Boolean(out.ran && out.failed.length === 0);

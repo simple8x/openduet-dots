@@ -1,4 +1,4 @@
-# OpenDuet: dịch vụ systemd chạy bằng tài khoản riêng, KHÔNG phải root (quyết định chủ hệ thống, v5.3.1).
+# OpenDuet: dịch vụ systemd chạy bằng tài khoản riêng, KHÔNG phải root (quyết định chủ hệ thống, v5.3.1; quyền v5.3.2).
 # TRẠNG THÁI: PROPOSED, CHƯA KIỂM TRÊN VPS (máy thử không có systemd). Không cài trên production cho tới khi chủ hệ thống
 # kiểm và duyệt. Các tuỳ chọn có thể phá bubblewrap/user namespace (PrivateUsers, RestrictNamespaces, SystemCallFilter,
 # ProtectKernelTunables, MemoryDenyWriteExecute, ...) CỐ Ý không bật vì chưa kiểm chứng thực tế.
@@ -30,11 +30,14 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
-# ProtectSystem=strict: chỉ các thư mục sau ghi được. Repo gốc (/srv/openduet/repositories) KHÔNG nằm trong danh sách:
-# chỉ đọc với dịch vụ. GIỚI HẠN ENGINE: engine tạo worktree bằng `git worktree add` trong repo gốc và merge vào repo gốc,
-# nên chế độ ghi worktree/merge cần thêm đường dẫn repo vào ReadWritePaths (quyết định của chủ hệ thống, xem CHANGES-v5.3.1).
+# v5.3.2 (B3) mô hình quyền:
+#  - Repo đã duyệt (/srv/openduet/repositories/<repo>, root sở hữu) CHỈ ĐỌC với dịch vụ: không nằm trong ReadWritePaths.
+#  - Dịch vụ làm việc trên bản clone riêng của nó: /var/lib/openduet/repos/<repo> (deploy/clone-approved-repo.sh). Engine
+#    tạo worktree, commit, merge trong bản clone này. Đưa kết quả về repo đã duyệt là việc của chủ hệ thống (git fetch/pull
+#    từ bản clone), không phải của dịch vụ.
+#  - Trong sandbox: chỉ lệnh git do chính tiến trình server gọi mới ghi được .git của bản clone; agent và lệnh test chỉ ghi
+#    được file trong worktree của run (xem CHANGES-v5.3.2, B1/B2).
 ReadWritePaths=/var/lib/openduet /var/log/openduet /opt/openduet/data
-# ReadWritePaths=/srv/openduet/repositories/<repo-duoc-duyet>   (chỉ khi chủ hệ thống duyệt merge vào repo gốc)
 
 # Giới hạn tài nguyên: UNKNOWN (chưa đo).
 # MemoryMax=

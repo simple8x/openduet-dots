@@ -49,6 +49,8 @@ const go = () => {
     // v5.3: nội dung lần 2 khác độ dài lần 1. Ghi đè CÙNG độ dài ngay sau khi engine tạo worktree (cùng nhịp đồng hồ của
     // filesystem) bị getWorkDiff của engine bỏ sót (index copy làm mất bảo vệ "racy git"): lỗi engine, xem CHANGES-v5.3.
     // v5.3.1 SAMESIZE: ghi đè a.txt CÙNG độ dài ngay sau khi tạo worktree (hồi quy E1 trên engine đã sửa).
+    // v5.3.2 LINGER: không sửa gì, để lại tiến trình nền (setsid) ghi dấu sau 1,5 s (hồi quy B6: phải bị diệt trước khi kiểm/xoá).
+    if (has('LINGER')) { const m = /LINGER:(\\S+)/.exec(input)[1]; cp.spawn('setsid', ['/bin/sh', '-c', 'sleep 1.5; echo late > ' + JSON.stringify(m) + '; exec sleep 987659'], { stdio: 'ignore', detached: true }).unref(); console.log('coded'); return; }
     if (has('SAMESIZE')) fs.writeFileSync('a.txt', 'b\\n');
     else fs.writeFileSync('new.txt', 'NEW ' + (has('LAN-2') ? 'LAN-2 (lan 2)' : 'LAN-1') + '\\n');
     console.log('coded');
@@ -92,7 +94,7 @@ async function until(fn, what, ms = 15000) {
 // binOutside: agent/gh giả nằm NGOÀI thư mục app (hồ sơ strict chỉ cho mount chỉ-đọc ngoài app). cgroup: thư mục cgroup v2
 // riêng để server khởi động trong đó (thử xác nhận Dừng tất cả theo cgroup).
 // openToSandboxUid (v5.3.1, chỉ cho test root + hạ UID): thư mục app/bin đọc được bởi tài khoản sandbox.
-async function boot({ env = {}, dir, expectExit = false, binOutside = false, cgroup = null, pathPrefix = '', openToSandboxUid = false } = {}) {
+async function boot({ env = {}, dir, expectExit = false, binOutside = false, cgroup = null, pathPrefix = '', openToSandboxUid = false, launchPrefix = null } = {}) {
   let bin;
   if (!dir) {
     dir = path.join(tmp('od5-app-'), 'app');
@@ -102,15 +104,17 @@ async function boot({ env = {}, dir, expectExit = false, binOutside = false, cgr
     fs.writeFileSync(path.join(bin, 'claude'), FAKE, { mode: 0o755 });
     fs.writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
     if (openToSandboxUid) for (const d of [path.dirname(dir), bin, path.dirname(bin)]) if (d !== os.tmpdir()) fs.chmodSync(d, 0o755);
-  } else bin = path.join(dir, 'fakebin');
+  } else bin = typeof binOutside === 'string' ? binOutside : path.join(dir, 'fakebin');
   const home = path.join(path.dirname(dir), 'home'); fs.mkdirSync(home, { recursive: true });
   if (openToSandboxUid) fs.chownSync(home, openToSandboxUid, openToSandboxUid); // HOME của agent thuộc tài khoản sandbox
   const port = await freePort();
-  const [file, argv] = cgroup ? ['/bin/sh', ['-c', `echo $$ > ${JSON.stringify(path.join(cgroup, 'cgroup.procs'))} && exec ${JSON.stringify(process.execPath)} server.js`]] : [process.execPath, ['server.js']];
+  // launchPrefix (v5.3.2, chỉ cho test giả lập dịch vụ): lệnh bọc ngoài server (vd bwrap mount namespace + setpriv).
+  const [file, argv] = launchPrefix ? [launchPrefix[0], [...launchPrefix.slice(1), process.execPath, 'server.js']] : cgroup ? ['/bin/sh', ['-c', `echo $$ > ${JSON.stringify(path.join(cgroup, 'cgroup.procs'))} && exec ${JSON.stringify(process.execPath)} server.js`]] : [process.execPath, ['server.js']];
   const child = spawn(file, argv, { cwd: dir, env: { PATH: `${pathPrefix ? `${pathPrefix}:` : ''}${bin}:/usr/bin:/bin`, HOME: home, GIT_CONFIG_NOSYSTEM: '1', PORT: String(port), HOST: '127.0.0.1', OPENDUET_PIN: PIN, OPENDUET_ENV: 'development', ...env } });
   const s = { dir, port, log: '', cookie: '', home, exitCode: null, bin };
   child.stdout.on('data', (d) => (s.log += d)); child.stderr.on('data', (d) => (s.log += d));
   const gone = new Promise((r) => child.on('close', (code) => { s.exitCode = code; r(code); }));
+  s.hardKill = () => { try { child.kill('SIGKILL'); } catch { /* đã thoát */ } }; // v5.3.2: cho hạn mức thời gian cứng
   // Dừng server và CHỜ: SIGTERM (server tự dừng tiến trình agent của nó), quá hạn thì SIGKILL; rồi đóng luồng stdio.
   s.kill = async () => {
     if (s.exitCode === null && child.exitCode === null && child.signalCode === null) {

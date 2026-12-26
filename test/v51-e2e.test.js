@@ -85,19 +85,26 @@ test('v5.1 P0 Dừng tất cả: việc đang chờ merge không merge được 
   assert.ok(fs.existsSync(path.join(repo, 'new.txt')));
 });
 
-test('v5.1 P1 mục tiêu thật: đổi nhánh, đổi đường dẫn, đổi repo ở cùng đường dẫn -> từ chối; nhánh đích có commit mới -> test lại rồi mới merge', OPT, async () => {
+test('v5.1 P1 mục tiêu thật (v5.3.2: kèm vô hiệu lần duyệt): đổi nhánh, đổi đường dẫn, đổi repo ở cùng đường dẫn -> từ chối; nhánh đích có commit mới -> test lại rồi mới merge', OPT, async () => {
   const s = await boot(); const repo = makeRepo();
   const rp = await s.repo({ cwd: repo, testCmd: 'test -f new.txt' });
   let t = await s.wait((await s.say('Việc Y')).json.taskId, ['needs_you']);
+  // v5.3.2 (B4): mỗi lần đích đổi (nhánh, đường dẫn, danh tính) thì lần duyệt đang chờ bị vô hiệu và hỏi lại; câu hỏi mới
+  // trả lời khi đích vẫn lệch thì bị từ chối out_of_scope như trước.
+  const reask = async (why) => { const x = await s.answer(t, 'merge'); assert.equal(x.json.code, 'approval_invalidated', why); t = { ...t, question: x.json.question }; return x; };
   git(repo, 'checkout', '-q', '-b', 'dev');
+  await reask('đổi nhánh');
   let r = await s.answer(t, 'merge');
   assert.equal(r.json.code, 'out_of_scope', 'repo đang ở nhánh khác nhánh gốc');
   git(repo, 'checkout', '-q', 'main');
+  await reask('đổi nhánh lại');
 
   const other = makeRepo();
   await s.req('PUT', `/api/repos/${rp.id}`, { cwd: other });
+  await reask('đổi đường dẫn');
   assert.equal((await s.answer(t, 'merge')).json.code, 'out_of_scope', 'đường dẫn repo đã đổi');
   await s.req('PUT', `/api/repos/${rp.id}`, { cwd: repo });
+  await reask('đổi đường dẫn lại');
 
   fs.writeFileSync(path.join(repo, 'main.txt'), 'm\n'); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'main moved');
   r = await s.answer(t, 'merge');
@@ -117,6 +124,8 @@ test('v5.1 P1 mục tiêu thật: đổi nhánh, đổi đường dẫn, đổi 
   fs.mkdirSync(repo); git(repo, 'init', '-q', '-b', 'main'); git(repo, 'config', 'user.email', 't@t'); git(repo, 'config', 'user.name', 't');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n'); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'impostor');
   r = await s.answer(t, 'merge');
+  assert.equal(r.json.code, 'approval_invalidated', 'danh tính repo đổi');
+  r = await s.answer({ ...t, question: r.json.question }, 'merge');
   assert.equal(r.json.code, 'out_of_scope', 'repo khác ở cùng đường dẫn');
   assert.ok(!fs.existsSync(path.join(repo, 'new.txt')));
   assert.ok(wt);

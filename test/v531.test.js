@@ -129,7 +129,7 @@ function shimWorld() {
   const wt = path.join(repo, '.openduet-worktrees', 'run_abc123');
   git(repo, 'worktree', 'add', '-q', '--detach', wt);
   const policy = { appDir: app, dataDir: path.join(app, 'data'), tmpDir, home, network: 'none', roots: [wroot], writableBinds: [], roPaths: [], envAllow: [] };
-  const build = (cwd, cmd) => SL.buildStrict(['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/', '--proc', '/proc', '--ro-bind', app, app, '--tmpfs', policy.dataDir, '--chdir', cwd, '--', ...cmd], policy, {});
+  const build = (cwd, cmd, ctx = {}) => SL.buildStrict(['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/', '--proc', '/proc', '--ro-bind', app, app, '--tmpfs', policy.dataDir, '--chdir', cwd, '--', ...cmd], policy, {}, ctx);
   return { repo: fs.realpathSync(repo), wt: fs.realpathSync(wt), build };
 }
 const bindOf = (args, p) => { for (let i = 0; i < args.length - 2; i++) if ((args[i] === '--bind' || args[i] === '--ro-bind') && args[i + 1] === p) return args[i]; return null; };
@@ -137,12 +137,14 @@ const bindOf = (args, p) => { for (let i = 0; i < args.length - 2; i++) if ((arg
 test('v5.3.1 workspace riêng từng run: worktree run_* ghi được; repo gốc với lệnh không phải git CHỈ ĐỌC và không bind thư mục git chung; git của engine ghi được; mọi lệnh tắt hook/fsmonitor', () => {
   const w = shimWorld();
   const common = fs.realpathSync(path.join(w.repo, '.git'));
+  // v5.3.2: agent trong worktree: worktree ghi được, .git chung chỉ đọc (B1).
   const a = w.build(w.wt, ['sh', '-c', 'x']);
-  assert.equal(a.perRun, true); assert.equal(bindOf(a.args, w.wt), '--bind'); assert.equal(bindOf(a.args, common), '--bind');
+  assert.equal(a.kind, 'worktree'); assert.equal(bindOf(a.args, w.wt), '--bind'); assert.equal(bindOf(a.args, common), '--ro-bind');
   const b = w.build(w.repo, ['sh', '-c', 'x']);
-  assert.equal(b.perRun, false); assert.equal(bindOf(b.args, w.repo), '--ro-bind'); assert.equal(bindOf(b.args, common), null);
-  const c = w.build(w.repo, ['git', 'worktree', 'add']);
-  assert.equal(bindOf(c.args, w.repo), '--bind');
+  assert.equal(b.kind, 'canonical'); assert.equal(bindOf(b.args, w.repo), '--ro-bind');
+  const c = w.build(w.repo, ['git', 'worktree', 'add'], { trustedCaller: true });
+  assert.equal(bindOf(c.args, w.repo), '--bind', 'git do chính server gọi');
+  assert.equal(bindOf(w.build(w.repo, ['git', 'worktree', 'add']).args, w.repo), '--ro-bind', 'git không phải do server gọi: chỉ đọc');
   for (const x of [a, b, c]) {
     assert.equal(x.env.GIT_CONFIG_KEY_0, 'core.hooksPath'); assert.equal(x.env.GIT_CONFIG_VALUE_0, '/dev/null');
     assert.equal(x.env.GIT_CONFIG_KEY_1, 'core.fsmonitor'); assert.equal(x.env.GIT_CONFIG_VALUE_1, 'false');
@@ -150,7 +152,7 @@ test('v5.3.1 workspace riêng từng run: worktree run_* ghi được; repo gố
   // Tên giống run_* nhưng không phải worktree (không có .git trỏ về git chung) thì không được ghi.
   const fake = path.join(w.repo, 'run_fake1'); fs.mkdirSync(fake);
   const d = w.build(fs.realpathSync(fake), ['sh', '-c', 'x']);
-  assert.notEqual(d.perRun, true);
+  assert.equal(bindOf(d.args, fs.realpathSync(fake)), null, 'không bind riêng thư mục giả'); assert.equal(bindOf(d.args, w.repo), '--ro-bind');
 });
 
 // ---------- Duyệt (worker) ----------

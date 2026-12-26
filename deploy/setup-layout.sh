@@ -2,6 +2,7 @@
 # Dựng bố cục thư mục đã được duyệt cho OpenDuet (v5.3.1). TRẠNG THÁI: PROPOSED, CHƯA CHẠY TRÊN VPS NÀO.
 # Chạy bằng root, một lần, sau khi chủ hệ thống duyệt. Không xoá, không ghi đè gì đã có: thư mục/tài khoản đã tồn tại thì giữ.
 #   /srv/openduet/repositories/<repo>   repo gốc, CHỈ ĐỌC với dịch vụ (root sở hữu, nhóm openduet đọc được)
+#   /var/lib/openduet/repos/<repo>      bản clone của dịch vụ (engine tạo worktree/merge ở đây)
 #   /var/lib/openduet/workspaces/<id>   workspace ghi được riêng cho từng run
 #   /var/lib/openduet/state, journal    trạng thái, journal (sandbox: Deny)
 #   /var/log/openduet                   log (sandbox: Deny)
@@ -17,6 +18,7 @@ mk() { # mk <đường dẫn> <chủ> <nhóm> <quyền>; không đổi thư mụ
 mk /srv/openduet root root 0755
 mk /srv/openduet/repositories root openduet 0750
 mk /var/lib/openduet root openduet 0750
+mk /var/lib/openduet/repos openduet openduet 0700
 mk /var/lib/openduet/workspaces openduet openduet 0700
 mk /var/lib/openduet/state openduet openduet 0700
 mk /var/lib/openduet/journal openduet openduet 0700

@@ -47,14 +47,18 @@ test('v5.2→v5.3 P0 sandbox: tham số chặt: không lộ "/" (không --dev-bi
 
 test('v5.2→v5.3 P0 sandbox: worktree git: bind thêm thư mục git chung (trong root); workspace trong/chứa app, "/" hay ngoài root bị từ chối; tham số lạ bị từ chối', () => {
   const w = world();
+  // v5.3.2 (B2): worktree phải là worktree git ĐÃ ĐĂNG KÝ do engine đặt trong <repo>/.openduet-worktrees; cấu trúc giả bị từ chối.
   const repoGit = path.join(w.wroot, 'repo', '.git'); fs.mkdirSync(path.join(repoGit, 'worktrees', 'r1'), { recursive: true });
   fs.writeFileSync(path.join(repoGit, 'worktrees', 'r1', 'commondir'), '../..\n');
   fs.writeFileSync(path.join(w.ws, '.git'), `gitdir: ${path.join(repoGit, 'worktrees', 'r1')}\n`);
-  // v5.3.1: chỉ worktree của run (tên run_*) mới ghi được và mới bind thư mục git chung.
-  assert.deepEqual(pairs(buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir]);
-  const runWs = path.join(w.wroot, 'run_r1'); fs.mkdirSync(runWs);
-  fs.writeFileSync(path.join(runWs, '.git'), `gitdir: ${path.join(repoGit, 'worktrees', 'r1')}\n`);
-  assert.deepEqual(pairs(buildStrict(engineArgs(runWs, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir, runWs, repoGit]);
+  assert.throws(() => buildStrict(engineArgs(w.ws, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126, 'worktree giả (chưa đăng ký) bị từ chối');
+  const { execFileSync: x } = require('child_process');
+  const g = (cwd, ...a) => x('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'init.defaultBranch=main', ...a], { cwd, stdio: 'ignore' });
+  const repo = path.join(w.wroot, 'real'); fs.mkdirSync(repo); g(repo, 'init', '-q'); g(repo, 'commit', '-q', '--allow-empty', '-m', 'i');
+  const wt = path.join(repo, '.openduet-worktrees', 'run_r1'); g(repo, 'worktree', 'add', '-q', '--detach', wt);
+  const common = path.join(repo, '.git');
+  assert.deepEqual(pairs(buildStrict(engineArgs(wt, w.app, w.policy.dataDir), w.policy, {}).args, '--bind'), [w.tmpDir, wt], 'agent: chỉ worktree ghi được');
+  assert.deepEqual(pairs(buildStrict(engineArgs(wt, w.app, w.policy.dataDir, ['git', 'add', '-A']), w.policy, {}, { trustedCaller: true }).args, '--bind'), [w.tmpDir, wt, common], 'git do server gọi: thêm .git chung');
   const inApp = path.join(w.app, 'repo'); fs.mkdirSync(inApp);
   assert.throws(() => buildStrict(engineArgs(inApp, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126);
   assert.throws(() => buildStrict(engineArgs(w.root, w.app, w.policy.dataDir), w.policy, {}), (e) => e.exit === 126, 'workspace chứa app');
