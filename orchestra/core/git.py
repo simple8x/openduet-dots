@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import tree
 from .gitread import LocalGitReader  # noqa: F401  (re-export)
 from .sandbox import sanitized_env
 from .store import dumps, loads, now
@@ -156,7 +157,32 @@ class GitWorkspace:
         self.scrub_config(ticket_id)
         return path
 
-    def _git(self, path: str, args: List[str], timeout: int = 120, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def _git(
+        self,
+        path: str,
+        args: List[str],
+        timeout: int = 120,
+        env: Optional[Dict[str, str]] = None,
+        stdin: bytes = b"",
+    ) -> Dict[str, Any]:
+        if stdin:
+            try:
+                proc = subprocess.run(
+                    ["git"] + args,
+                    cwd=path,
+                    input=stdin,
+                    capture_output=True,
+                    timeout=timeout,
+                    env=env or self.git_env(),
+                )
+            except Exception as exc:
+                return {"ok": False, "stdout": "", "stderr": str(exc)[:300]}
+            return {
+                "ok": proc.returncode == 0,
+                "code": proc.returncode,
+                "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace"),
+            }
         return _run(["git"] + args, cwd=path, timeout=timeout, env=env or self.git_env())
 
     # -------------------------------------------------------------- actions
@@ -229,6 +255,24 @@ class GitWorkspace:
         self._git(path, ["add", "-A"])
         res = self._git(path, ["write-tree"])
         return res["stdout"].strip()
+
+    def stage_manifest(self, ticket_id: str, manifest: Dict[str, Any]) -> str:
+        """Build the index from a manifest and return the tree sha.
+
+        The index is written entry by entry from the manifest, so the
+        clean filters of .gitattributes cannot change the content and the
+        mode of every file is the one of the manifest.  The tree that comes
+        out is the tree of the manifest, nothing else.
+        """
+        path = self.workspace_dir(ticket_id)
+        self._git(path, ["read-tree", "--empty"])
+        res = self._git(path, ["update-index", "--index-info"], stdin=tree.index_info(manifest))
+        if not res["ok"]:
+            raise GitError("could not write the index: " + res["stderr"][-300:])
+        written = self._git(path, ["write-tree"])
+        if not written["ok"]:
+            raise GitError("could not write the tree: " + written["stderr"][-300:])
+        return written["stdout"].strip()
 
     def commit_tree(self, ticket_id: str, tree_sha: str, parent_sha: str, message: str) -> Dict[str, Any]:
         """Create the commit object from a verified tree."""

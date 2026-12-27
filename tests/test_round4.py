@@ -16,6 +16,28 @@ import unittest
 from tests.helpers import Base, remote_branches, remote_sha
 
 
+def harness_script(command: str) -> str:
+    """A harness command that also reports what it ran.
+
+    The report says how many tests ran, how many failed and how many
+    were skipped, and it is bound to the tree and to the command.
+    """
+    return (
+        "__code=0\n"
+        + command
+        + " || __code=$?\n"
+        + "__tests=1; __failed=0; __skipped=0\n"
+        + 'if [ "$__code" = "77" ]; then __skipped=1; __tests=0; fi\n'
+        + 'if [ "$__code" != "0" ] && [ "$__code" != "77" ]; then __failed=1; fi\n'
+        + 'printf \'{"tree": "%s", "command": "%s", "index": %s, "tests": %s, '
+        + '"failed": %s, "skipped": %s}\\n\' '
+        + '"${ORCHESTRA_TREE:-}" "${ORCHESTRA_COMMAND:-}" "${ORCHESTRA_INDEX:-0}" '
+        + '"$__tests" "$__failed" "$__skipped" '
+        + '> "${ORCHESTRA_REPORT:-/out/verdict.json}"\n'
+        + "exit $__code\n"
+    )
+
+
 def seed_nested_file(remote: str, root: str) -> None:
     """Put a file in a subdirectory of the remote repository."""
     seed = os.path.join(root, "seed-nested")
@@ -80,7 +102,7 @@ class TestTheSourceUnderTestIsReadOnly(Base):
         verification = dict(settings.get("verification", {}))
         verification["commands"] = [
             # One single command: rewrite the source, then check it.
-            "echo fixed > code.py && grep -q fixed code.py",
+            harness_script("echo fixed > code.py && grep -q fixed code.py"),
         ]
         self.system.set_settings(verification=verification)
         isolation = dict(settings.get("isolation", {}))

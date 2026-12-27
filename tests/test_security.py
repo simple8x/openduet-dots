@@ -24,7 +24,7 @@ import unittest
 from orchestra.core.sandbox import WorkerSandbox, sanitized_env
 from orchestra.core.system import System
 from orchestra.core.tools import ToolExecutor
-from tests.helpers import ScriptedAdapter, make_remote, remote_branches
+from tests.helpers import ScriptedAdapter, harness_script, make_remote, remote_branches
 
 
 class SecurityBase(unittest.TestCase):
@@ -61,7 +61,7 @@ class SecurityBase(unittest.TestCase):
     def harness(self, command):
         settings = self.system.settings()
         verification = dict(settings.get("verification", {}))
-        verification["commands"] = [command]
+        verification["commands"] = [harness_script(command)]
         self.system.set_settings(verification=verification)
 
     def use_model(self, turns):
@@ -206,7 +206,10 @@ class TestVerificationGate(SecurityBase):
         self.assertEqual(evidence["tree_sha"], ticket["tree_sha"])
         self.assertEqual(evidence["candidate_sha"], ticket["candidate_sha"])
         self.assertEqual(evidence["base_sha"], ticket["base_sha"])
-        self.assertEqual(evidence["test_commands"], ["true"])
+        # The evidence names the command that really ran: the harness of
+        # the test also writes the report of the test.
+        self.assertEqual(len(evidence["test_commands"]), 1)
+        self.assertIn("true", evidence["test_commands"][0])
 
 
 class TestApprovalBoundary(SecurityBase):

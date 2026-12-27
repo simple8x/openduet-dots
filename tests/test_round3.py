@@ -18,6 +18,28 @@ import uuid
 from tests.helpers import Base, remote_branches, remote_sha
 
 
+def harness_script(command: str) -> str:
+    """A harness command that also reports what it ran.
+
+    The report says how many tests ran, how many failed and how many
+    were skipped, and it is bound to the tree and to the command.
+    """
+    return (
+        "__code=0\n"
+        + command
+        + " || __code=$?\n"
+        + "__tests=1; __failed=0; __skipped=0\n"
+        + 'if [ "$__code" = "77" ]; then __skipped=1; __tests=0; fi\n'
+        + 'if [ "$__code" != "0" ] && [ "$__code" != "77" ]; then __failed=1; fi\n'
+        + 'printf \'{"tree": "%s", "command": "%s", "index": %s, "tests": %s, '
+        + '"failed": %s, "skipped": %s}\\n\' '
+        + '"${ORCHESTRA_TREE:-}" "${ORCHESTRA_COMMAND:-}" "${ORCHESTRA_INDEX:-0}" '
+        + '"$__tests" "$__failed" "$__skipped" '
+        + '> "${ORCHESTRA_REPORT:-/out/verdict.json}"\n'
+        + "exit $__code\n"
+    )
+
+
 class TestCopyBackDoesNotFollowSymlinks(Base):
     """A symlink must not carry a host secret into the repository."""
 
@@ -102,8 +124,8 @@ class TestSnapshotIsImmutable(Base):
         settings = self.system.settings()
         verification = dict(settings.get("verification", {}))
         verification["commands"] = [
-            "echo fixed > code.py",       # rewrites the source
-            "grep -q fixed code.py",      # would pass on the rewritten source
+            harness_script("echo fixed > code.py"),       # rewrites the source
+            harness_script("grep -q fixed code.py"),      # would pass on the rewritten source
         ]
         self.system.set_settings(verification=verification)
         # The harness must be able to write in its own copy, otherwise the

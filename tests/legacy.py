@@ -32,8 +32,10 @@ def _legacy_stage_verify_dispatch(
     """The old flow: no harness verification, no approval, push by branch
     name."""
     summary = result.get("summary", "")
-    self._copy_back(agent_workspace, git.workspace_dir(ticket["id"]))
-    tree_sha = git.stage_tree(ticket["id"])
+    copied = self._copy_back(git, ticket["id"], agent_workspace)
+    if not copied.get("ok"):
+        return {"ok": False, "error": copied.get("error", "the result was refused")}
+    tree_sha = copied["tree_sha"]
     commit = git.commit_tree(ticket["id"], tree_sha, base_sha, _commit_message(summary))
     candidate_sha = commit.get("sha", "")
     git.point_branch(ticket["id"], branch, candidate_sha)

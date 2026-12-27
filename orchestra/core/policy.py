@@ -107,6 +107,11 @@ DEFAULT_SETTINGS_EXTRA = {
         "timeout_s": 900,
         "required": True,
         "skip_exit_codes": [77],
+        # The harness has to report what it ran: the file name inside the
+        # output directory of the run.  Without that report there is no
+        # evidence and the result is held.
+        "report_file": "verdict.json",
+        "require_report": True,
     },
     "approval": {
         "require_for_push": True,

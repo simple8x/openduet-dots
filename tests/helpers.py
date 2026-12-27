@@ -110,6 +110,29 @@ class ScriptedAdapter:
         return ctx.result.get("summary", "")
 
 
+
+def harness_script(command: str) -> str:
+    """A harness command that also writes the report of the test.
+
+    The report is what makes the acceptance more than an exit code: it
+    says how many tests ran, how many failed and how many were skipped,
+    and it is bound to the tree and to the command that produced it.
+    """
+    return (
+        "__code=0\n"
+        + command
+        + " || __code=$?\n"
+        + "__tests=1; __failed=0; __skipped=0\n"
+        + 'if [ "$__code" = "77" ]; then __skipped=1; __tests=0; fi\n'
+        + 'if [ "$__code" != "0" ] && [ "$__code" != "77" ]; then __failed=1; fi\n'
+        + 'printf \'{"tree": "%s", "command": "%s", "index": %s, "tests": %s, '
+        + '"failed": %s, "skipped": %s}\\n\' '
+        + '"${ORCHESTRA_TREE:-}" "${ORCHESTRA_COMMAND:-}" "${ORCHESTRA_INDEX:-0}" '
+        + '"$__tests" "$__failed" "$__skipped" '
+        + '> "${ORCHESTRA_REPORT:-/out/verdict.json}"\n'
+        + "exit $__code\n"
+    )
+
 class Base(unittest.TestCase):
     """A system in a temporary directory with synchronous workers."""
 
@@ -155,9 +178,13 @@ class Base(unittest.TestCase):
         self.system.broker.model = self.system.model
 
     def harness(self, command: str) -> None:
+        """One harness command that reports what it ran."""
+        self.harness_many([command])
+
+    def harness_many(self, commands: List[str]) -> None:
         settings = self.system.settings()
         verification = dict(settings.get("verification", {}))
-        verification["commands"] = [command]
+        verification["commands"] = [harness_script(command) for command in commands]
         self.system.set_settings(verification=verification)
 
     def create(self, goal: str = "change something", repo: str = "demo", kind: str = "code"):

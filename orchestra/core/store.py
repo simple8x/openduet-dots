@@ -198,6 +198,7 @@ CREATE TABLE IF NOT EXISTS evidence (
     snapshot_digest TEXT NOT NULL DEFAULT '',
     source_unchanged INTEGER NOT NULL DEFAULT 1,
     source_read_only INTEGER NOT NULL DEFAULT 0,
+    report         TEXT NOT NULL DEFAULT '{}',
     created_at     REAL NOT NULL
 );
 
@@ -211,6 +212,27 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at REAL NOT NULL,
     ended_at   REAL
 );
+
+CREATE TABLE IF NOT EXISTS effects (
+    id           TEXT PRIMARY KEY,
+    ticket_id    TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    intent       TEXT NOT NULL DEFAULT '{}',
+    receipt      TEXT NOT NULL DEFAULT '{}',
+    error        TEXT NOT NULL DEFAULT '',
+    owner        TEXT NOT NULL DEFAULT '',
+    lease_expires REAL,
+    fencing      INTEGER NOT NULL DEFAULT 0,
+    attempt      INTEGER NOT NULL DEFAULT 1,
+    approval_id  TEXT NOT NULL DEFAULT '',
+    required     INTEGER NOT NULL DEFAULT 1,
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_effects_ticket ON effects(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_effects_status ON effects(status);
 
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id);
 CREATE INDEX IF NOT EXISTS idx_events_decision ON events(decision);
@@ -243,6 +265,7 @@ EVIDENCE_COLUMNS = {
     "snapshot_digest": "TEXT NOT NULL DEFAULT ''",
     "source_unchanged": "INTEGER NOT NULL DEFAULT 1",
     "source_read_only": "INTEGER NOT NULL DEFAULT 0",
+    "report": "TEXT NOT NULL DEFAULT '{}'",
 }
 
 APPROVAL_COLUMNS = {

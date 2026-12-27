@@ -57,7 +57,7 @@ ngân sách, xử lý sự cố.
     cd orchestra
     python3 -m orchestra.cli init
     python3 -m orchestra.cli demo            # 5 tin nhắn: 3 cái rác bị bỏ qua, 1 việc thật
-    python3 -m unittest discover -s tests    # 83 test
+    python3 -m unittest discover -s tests    # 127 test
 
     # 4 regression test phải ĐỎ trước khi sửa (chứng minh test bắt đúng lỗi)
     ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions
@@ -114,6 +114,19 @@ ngân sách, xử lý sự cố.
     tick | watchdog | mode observe|auto
     task add|list|show        repo add|list        schedule add|list|rm|enable|disable
     approve <id> | deny <id>  space | tickets | audit | replies
+
+## Hợp đồng thực thi
+
+Bốn ranh giới được viết thành hợp đồng trước khi code, mỗi điều khoản có một
+điểm cưỡng chế trong mã và một test nghiệm thu: [docs/EXECUTION-CONTRACT.md](docs/EXECUTION-CONTRACT.md).
+
+    A  Git tree là nguồn sự thật duy nhất   (core/tree.py, core/git.py::stage_manifest)
+    B  Evidence gắn đúng candidate        (core/verification.py)
+    C  Effect ledger là nguồn sự thật      (core/effects.py)
+
+Test nghiệm thu: `tests/test_tree.py` (A), `tests/test_verification.py` (B),
+`tests/test_effects.py` (C), `tests/test_faults.py` (fault injection),
+`tests/test_variants.py` (biến thể độc lập của các lỗi đã báo).
 
 ## Cách ly thực thi
 

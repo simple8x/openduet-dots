@@ -14,7 +14,7 @@ import unittest
 from orchestra.core.sandbox import WorkerSandbox
 from orchestra.core.system import System
 from orchestra.core.tools import ToolExecutor
-from tests.helpers import make_remote, remote_branches, remote_sha
+from tests.helpers import harness_script, make_remote, remote_branches, remote_sha
 
 
 class TestGitWorkflow(unittest.TestCase):
@@ -25,7 +25,7 @@ class TestGitWorkflow(unittest.TestCase):
         settings["daemon"]["async_workers"] = False
         self.system.set_settings(daemon=settings["daemon"])
         verification = dict(settings.get("verification", {}))
-        verification["commands"] = ["true"]  # the harness decides the test
+        verification["commands"] = [harness_script("true")]  # the harness decides the test
         self.system.set_settings(verification=verification)
         self.remote = make_remote(self.tmp)
         self.main_sha = remote_sha(self.remote, "main")

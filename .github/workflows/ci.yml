@@ -7,8 +7,45 @@ on:
   workflow_dispatch:
 
 jobs:
+  environment:
+    name: the kernel sandbox and the unix socket are really there
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tools the sandbox needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends uidmap bubblewrap git
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: AF_UNIX and the namespaces
+        run: |
+          python3 - <<'PY'
+          import os, socket, subprocess, sys, tempfile
+
+          path = os.path.join(tempfile.gettempdir(), "orchestra-probe.sock")
+          server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          server.bind(path)
+          server.listen(1)
+          client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          client.connect(path)
+          client.close()
+          server.close()
+          os.unlink(path)
+          print("AF_UNIX: ok")
+
+          res = subprocess.run(
+              ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "true"]
+          )
+          if res.returncode != 0:
+              print("the kernel does not give the namespaces")
+              sys.exit(1)
+          print("kernel sandbox: ok")
+          PY
+
   tests:
-    name: unit and regression tests
+    name: the whole suite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,10 +57,46 @@ jobs:
         with:
           python-version: "3.11"
       - name: The whole suite
-        run: python3 -m unittest discover -s tests -v
-      - name: The kernel sandbox
         run: |
-          python3 -m unittest tests.test_isolation -v
+          set +e
+          python3 -m unittest discover -s tests -v 2>&1 | tee suite.log
+          set -e
+          python3 - <<'PY'
+          import re
+          text = open("suite.log").read()
+          ran = re.search(r"Ran (\d+) tests", text)
+          skipped = re.search(r"skipped=(\d+)", text)
+          print("ran:", ran.group(1) if ran else "?")
+          print("failures:", len(re.findall(r"^FAIL: ", text, re.M)))
+          print("errors:", len(re.findall(r"^ERROR: ", text, re.M)))
+          print("skipped:", skipped.group(1) if skipped else "0")
+          if re.search(r"^(FAIL|ERROR): ", text, re.M):
+              raise SystemExit(1)
+          PY
+      - name: Every important group runs and none of them is skipped
+        run: |
+          for group in \
+            tests.test_tree \
+            tests.test_verification \
+            tests.test_effects \
+            tests.test_faults \
+            tests.test_variants \
+            tests.test_regressions \
+            tests.test_round3 \
+            tests.test_round4 \
+            tests.test_isolation
+          do
+            echo "== $group"
+            python3 -m unittest "$group" -v 2>&1 | tee "$group.log" | tail -3
+            if grep -qE "^(FAIL|ERROR):" "$group.log"; then
+              echo "BROKEN GROUP: $group"
+              exit 1
+            fi
+            if grep -qE "skipped=[1-9]" "$group.log"; then
+              echo "SKIPPED GROUP: $group"
+              exit 1
+            fi
+          done
 
   regressions-are-red-before-the-fix:
     name: the first four defects fail without the fix
@@ -38,7 +111,6 @@ jobs:
           set +e
           ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions -v 2>&1 | tee legacy.log
           set -e
-          # Every reported defect must show up as a failure.
           for name in \
             test_shell_cannot_read_a_file_outside_the_workspace \
             test_a_skipped_harness_test_blocks_the_push \
@@ -63,11 +135,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends uidmap bubblewrap
-      - name: The previous commit must fail them
+      - name: The commit before the fix must fail them
         run: |
           set +e
-          # The commit that introduced the round three tests, and the one
-          # before it: that is the version that still had the defects.
           ROUND3=$(git log --diff-filter=A --format=%H -1 -- tests/test_round3.py)
           BEFORE="${ROUND3}^"
           echo "the defects live in ${BEFORE}"
@@ -113,9 +183,9 @@ jobs:
           cp tests/test_round4.py ../before/tests/test_round4.py
           (cd ../before && python3 -m unittest tests.test_round4 -v) 2>&1 | tee before.log
           set -e
-          for name in \\
-            test_a_nested_directory_survives_the_copy_in_and_out \\
-            test_a_command_cannot_rewrite_the_source_and_then_pass \\
+          for name in \
+            test_a_nested_directory_survives_the_copy_in_and_out \
+            test_a_command_cannot_rewrite_the_source_and_then_pass \
             test_a_failed_pull_request_leaves_the_task_partial
           do
             grep -q "FAIL: .*$name" before.log || { echo "MISSING REGRESSION: $name"; exit 1; }

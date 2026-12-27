@@ -179,20 +179,52 @@ class Approvals:
             return False
 
         def _w(conn):
-            cur = conn.execute(
-                "UPDATE approvals SET status='consumed', consumed_at=? "
-                "WHERE id=? AND status='approved' AND epoch=? AND candidate_sha=?",
-                (now(), approval_id, int(epoch), candidate_sha),
-            )
-            if cur.rowcount != 1:
+            if not self.consume_in(conn, approval_id, epoch, candidate_sha, policy_revision, actor):
                 raise RuntimeError("the approval was consumed already")
-            self.engine.log(conn, actor, "approval.consumed", {"approval": approval_id})
 
         try:
             self.engine.write(_w)
             return True
         except RuntimeError:
             return False
+
+    def consume_in(
+        self,
+        conn: Any,
+        approval_id: str,
+        epoch: int,
+        candidate_sha: str,
+        policy_revision: int,
+        actor: str = "core",
+    ) -> bool:
+        """Consume the approval inside a transaction of the caller.
+
+        The effect ledger uses this to spend the approval and to write
+        the intent of the effect in one transaction: there is no state
+        where the approval is spent and nothing is on the record.
+        """
+        row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if row is None:
+            return False
+        if row["status"] != "approved":
+            return False
+        if row["expires_at"] is not None and float(row["expires_at"]) < now():
+            return False
+        if int(row["epoch"] or 0) != int(epoch):
+            return False
+        if row["candidate_sha"] and row["candidate_sha"] != candidate_sha:
+            return False
+        if int(row["policy_revision"] or 0) != int(policy_revision):
+            return False
+        cur = conn.execute(
+            "UPDATE approvals SET status='consumed', consumed_at=? "
+            "WHERE id=? AND status='approved' AND epoch=? AND candidate_sha=?",
+            (now(), approval_id, int(epoch), candidate_sha),
+        )
+        if cur.rowcount != 1:
+            return False
+        self.engine.log(conn, actor, "approval.consumed", {"approval": approval_id})
+        return True
 
     def _log_refusal(self, actor: str, approval_id: str, reason: str) -> None:
         self.engine.write(

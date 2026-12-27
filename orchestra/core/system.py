@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from .admission import Admission
 from .approvals import Approvals
 from .broker import Broker
+from .effects import Effects
 from .isolation import SandboxRunner
 from .models import build_adapter
 from .policy import default_rules, default_settings
@@ -58,6 +59,8 @@ class System:
         self.runner = SandboxRunner(self.settings(), os.path.join(self.data_dir, "bundle"))
         self.verifier = Verifier(self.engine, self.settings, self.runner)
         self.state = TaskState(self.engine)
+        # The ledger of the effects: what really happened outside.
+        self.effects = Effects(self.engine, self.approvals)
 
         self.workers = WorkerRuntime(
             self.engine,
@@ -214,12 +217,16 @@ class System:
         # Crash recovery first: a task whose worker died becomes unknown and
         # is never replayed by itself.
         recovered = self.state.recover()
+        # The effects whose owner is gone are unknown, never failed.
+        lost_effects = self.effects.recover()
         summary = self.router.tick()
         for worker in self.system_workers_idle():
             self._run_worker(worker["id"])
         summary["watchdog"] = self.watchdog.sweep()
         if recovered:
             summary["recovered"] = [t["id"] for t in recovered]
+        if lost_effects:
+            summary["unknown_effects"] = [e["id"] for e in lost_effects]
         self.engine.bump_metric("ticks")
         return summary
 

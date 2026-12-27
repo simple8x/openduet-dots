@@ -223,6 +223,15 @@ class SandboxRunner:
         # candidate must not be able to change the candidate.
         binds.append({"src": workspace, "dst": "/work", "mode": workspace_mode, "dir": True})
         binds.append({"src": out_dir, "dst": "/out", "mode": "rw", "dir": True})
+        # The scratch of the run lives outside of the workspace: the
+        # workspace is the tree and nothing else.
+        scratch = os.path.join(run_dir, "scratch")
+        os.makedirs(scratch, exist_ok=True)
+        try:
+            os.chown(scratch, self.outer_uid(), self.outer_uid())
+        except OSError:
+            pass
+        binds.append({"src": scratch, "dst": "/tmp", "mode": "rw", "dir": True})
         binds.append({"src": self.build_bundle(), "dst": "/worker", "mode": "ro", "dir": True})
         for extra in extra_binds or []:
             binds.append(extra)
@@ -240,8 +249,8 @@ class SandboxRunner:
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
-            "HOME": "/work",
-            "TMPDIR": "/work/.tmp",
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
             "PYTHONPATH": "/worker",
             "PYTHONDONTWRITEBYTECODE": "1",
         }

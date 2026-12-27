@@ -38,7 +38,9 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
+from . import effects
 from . import state as st
+from . import tree
 from .sandbox import sanitized_env
 from .store import Engine, dumps, loads, now, uid
 
@@ -200,32 +202,21 @@ class WorkerRuntime:
             )
         )
 
-    def _copy_out(self, src: str, dst: str) -> None:
-        # A clean copy of the repository into the workspace of the agent.
-        # The .git directory is left out on purpose: the agent does not see
-        # the git metadata, the history or the other branches.
-        # A symlink is copied as a symlink and never dereferenced: its
-        # target may live outside the workspace.
-        def _ignore(directory: str, names: List[str]) -> List[str]:
-            skip = []
-            for name in names:
-                path = os.path.join(directory, name)
-                if name == ".git":
-                    skip.append(name)
-                elif os.path.islink(path):
-                    # A symlink is copied as a symlink, never dereferenced.
-                    continue
-                elif os.path.isdir(path):
-                    # A plain directory is always part of the tree.
-                    continue
-                elif not os.path.isfile(path):
-                    # A fifo, a socket or a device is never copied.
-                    skip.append(name)
-            return skip
+    def _copy_out(self, git: Any, ticket_id: str, dst: str, tree_sha: str) -> Dict[str, Any]:
+        """Build the workspace of the agent from the Git tree.
 
+        Not from a copy of the working directory: the tree of the Git
+        object is what the agent gets to see, byte for byte, with the
+        modes of the tree.  The git metadata, the history and the other
+        branches are not part of it.
+        """
         shutil.rmtree(dst, ignore_errors=True)
         os.makedirs(dst, exist_ok=True)
-        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True, ignore=_ignore)
+        try:
+            manifest = tree.materialize(git.workspace_dir(ticket_id), tree_sha, dst)
+        except Exception as exc:
+            return {"ok": False, "error": "the workspace could not be built: " + str(exc)[:200]}
+        return {"ok": True, "manifest": manifest}
 
     def _safe_destination(self, dst: str, rel: str) -> str:
         """The destination of a file, or an empty string when the path
@@ -247,61 +238,36 @@ class WorkerRuntime:
             return ""
         return target
 
-    def _copy_back(self, src: str, dst: str, ticket_id: str = "") -> None:
-        # Sync the workspace of the agent back into the git workspace.
-        # The .git directory of the destination is never touched.
-        # Nothing that is not a plain file inside the workspace crosses
-        # this way: a symlink is never dereferenced (its target can be a
-        # host secret), a special file is never copied and no path is
-        # written through a symlink of the destination.
-        os.makedirs(dst, exist_ok=True)
-        wanted = set()
-        for root, dirs, files in os.walk(src, followlinks=False):
-            keep = []
-            for name in dirs:
-                if name == ".git":
-                    continue
-                path = os.path.join(root, name)
-                if os.path.islink(path):
-                    # A symlinked directory could point anywhere.
-                    self._refuse(ticket_id, path, "a symlinked directory")
-                    continue
-                keep.append(name)
-            dirs[:] = keep
-            rel = os.path.relpath(root, src)
-            target_dir = self._safe_destination(dst, rel) if rel != "." else dst
-            if not target_dir:
-                self._refuse(ticket_id, os.path.join(root, rel), "the destination is a symlink")
-                continue
-            os.makedirs(target_dir, exist_ok=True)
-            for name in files:
-                source = os.path.join(root, name)
-                key = os.path.normpath(os.path.join(rel, name)) if rel != "." else name
-                if os.path.islink(source):
-                    self._refuse(ticket_id, source, "a symlink")
-                    continue
-                if not os.path.isfile(source):
-                    self._refuse(ticket_id, source, "not a regular file")
-                    continue
-                if not self._is_inside(source, src):
-                    self._refuse(ticket_id, source, "outside the workspace")
-                    continue
-                target = self._safe_destination(dst, key)
-                if not target:
-                    self._refuse(ticket_id, source, "the destination is a symlink")
-                    continue
-                wanted.add(key)
-                shutil.copy2(source, target, follow_symlinks=False)
-        for root, dirs, files in os.walk(dst, followlinks=False):
-            dirs[:] = [d for d in dirs if d != ".git"]
-            rel = os.path.relpath(root, dst)
-            for name in files:
-                key = os.path.normpath(os.path.join(rel, name)) if rel != "." else name
-                if key not in wanted:
-                    try:
-                        os.remove(os.path.join(root, name))
-                    except OSError:
-                        pass
+    def _copy_back(self, git: Any, ticket_id: str, agent_workspace: str) -> Dict[str, Any]:
+        """Take the result of the agent back into the repository.
+
+        Two phases.  First the whole result is read and checked: an
+        object that cannot be part of a tree or a symlink that leaves the
+        tree holds the whole result, nothing is staged.  Only when every
+        path is accepted the index is written from the manifest and the
+        working tree follows it.
+        """
+        workspace = git.workspace_dir(ticket_id)
+        try:
+            manifest = tree.scan(workspace, agent_workspace)
+        except tree.SymlinkEscape as exc:
+            self._refuse(ticket_id, exc.path, "the symlink points outside the tree")
+            return {
+                "ok": False,
+                "error": "the result holds a symlink that points outside the tree: " + str(exc.path),
+            }
+        except tree.UnsupportedObject as exc:
+            self._refuse(ticket_id, exc.path, exc.kind)
+            return {
+                "ok": False,
+                "error": "the result holds an object that cannot be part of a tree: " + str(exc.kind),
+            }
+        try:
+            tree_sha = git.stage_manifest(ticket_id, manifest)
+            tree.sync_manifest(workspace, manifest, workspace)
+        except Exception as exc:
+            return {"ok": False, "error": "the result could not be staged: " + str(exc)[:200]}
+        return {"ok": True, "manifest": manifest, "tree_sha": tree_sha}
 
     # --------------------------------------------------------------- run
     def run(self, worker_id: str) -> Dict[str, Any]:
@@ -333,7 +299,14 @@ class WorkerRuntime:
             created = git.create_branch_with_base(ticket["id"], ticket["goal"])
             branch = created["branch"]
             base_sha = created["base_sha"]
-            self._copy_out(git.workspace_dir(ticket["id"]), agent_workspace)
+            built = self._copy_out(
+                git, ticket["id"], agent_workspace, git.tree_sha(ticket["id"])
+            )
+            if not built.get("ok"):
+                self._fail(
+                    ticket, worker_id, built.get("error", "the workspace could not be built")
+                )
+                return {"ok": False, "error": built.get("error")}
             self.engine.write(
                 lambda conn: conn.execute(
                     "UPDATE tickets SET branch_name=?, base_sha=? WHERE id=?",
@@ -341,8 +314,6 @@ class WorkerRuntime:
                 )
             )
         self._chown(agent_workspace)
-        os.makedirs(os.path.join(agent_workspace, ".tmp"), exist_ok=True)
-        self._chown(os.path.join(agent_workspace, ".tmp"))
 
         outcome = self._agent_phase(ticket, agent_workspace, context)
         if not outcome.get("ok"):
@@ -551,10 +522,16 @@ class WorkerRuntime:
     ) -> Dict[str, Any]:
         tasks = self.system_ref.state
         summary = result.get("summary", "")
-        # The agent works on a copy without git metadata.  The core copies
-        # the result back into the git workspace.
-        self._copy_back(agent_workspace, git.workspace_dir(ticket["id"]), ticket["id"])
-        tree_sha = git.stage_tree(ticket["id"])
+        # The agent works on a copy without git metadata.  The core takes
+        # the result back, validates it as a whole and stages it from the
+        # manifest of the result.
+        copied = self._copy_back(git, ticket["id"], agent_workspace)
+        if not copied.get("ok"):
+            self._fail(
+                ticket, worker_id, copied.get("error", "the result could not be validated")
+            )
+            return {"ok": False, "error": copied.get("error")}
+        tree_sha = copied["tree_sha"]
         if not tree_sha:
             self._fail(ticket, worker_id, "the agent produced no change to verify")
             return {"ok": False, "error": "no change"}
@@ -639,7 +616,13 @@ class WorkerRuntime:
 
     # ------------------------------------------------------------ dispatch
     def dispatch(self, ticket_id: str, approval_id: str) -> Dict[str, Any]:
-        """Apply the approved effect.  Every condition is re-read here."""
+        """Apply the approved effect.
+
+        The push and the pull request are two effects of the ledger.  The
+        approval is spent and the intent is written in one transaction
+        before anything happens outside.  The pull request is only
+        started once the push is confirmed and written down.
+        """
         tasks = self.system_ref.state
         ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
         if not ticket:
@@ -647,6 +630,22 @@ class WorkerRuntime:
         approval = self.approvals.get(approval_id)
         if not approval:
             return {"ok": False, "error": "unknown approval"}
+        # The scope of the approval says what was approved: the push,
+        # the pull request or both.
+        scope = loads(approval.get("scope"), {}) or {}
+        action = scope.get("action") or "push_and_pull_request"
+        kind = "push" if action in ("push", "push_and_pull_request") else "pr"
+
+        if kind == "pr":
+            # A pull request may only be opened on a push that is
+            # confirmed in the ledger.
+            view = self.system_ref.effects.view(ticket_id)
+            pushed = any(
+                e["kind"] == "push" and e["status"] == effects.CONFIRMED
+                for e in view["effects"]
+            )
+            if not pushed:
+                return {"ok": False, "error": "the push is not confirmed: the pull request may not be opened"}
 
         refusal = self._check_dispatch(ticket, approval)
         if refusal:
@@ -664,122 +663,206 @@ class WorkerRuntime:
         git = self.repos.workspace(repo, ticket_id)
         branch = ticket.get("branch_name", "")
         candidate_sha = ticket.get("candidate_sha", "")
+        epoch = int(ticket.get("epoch", 0))
+        policy_revision = int(self.system_ref.policy_revision())
+        lease = int(self.system_ref.settings().get("lease_seconds", 900))
+        owner = ticket.get("worker_id") or ""
 
-        if not self.approvals.consume(
-            approval_id,
-            int(ticket.get("epoch", 0)),
-            candidate_sha,
-            int(self.system_ref.policy_revision()),
-        ):
-            self._fail(ticket, None, "the push was refused: the approval was consumed already")
-            return {"ok": False, "error": "the approval was consumed already"}
-
-        # The exact tested sha is pushed, never the name of a branch that
-        # could have moved in the meantime.
-        push = git.push_exact(ticket_id, candidate_sha, branch)
-        remote = git.remote_sha(ticket_id, branch)
-        receipt: Dict[str, Any] = {
-            "pushed_sha": candidate_sha,
-            "remote_sha": remote,
+        intent = {
+            "repo": repo.get("name", ""),
+            "remote": repo.get("url", ""),
+            "provider": repo.get("provider", "git"),
+            "project": repo.get("project", ""),
             "branch": branch,
-            "pr_url": "",
-            "pr_ok": False,
-            "pr_error": "",
-            "verified": remote == candidate_sha,
-            "push": {
+            "base_sha": ticket.get("base_sha", ""),
+            "head_sha": candidate_sha,
+            "tree_sha": ticket.get("tree_sha", ""),
+            "evidence_id": ticket.get("evidence_id", ""),
+            "policy_revision": policy_revision,
+            "epoch": epoch,
+            "action": action,
+        }
+
+        if kind == "push":
+            begun = self.system_ref.effects.begin(
+                ticket_id,
+                "push",
+                intent,
+                owner=owner,
+                approval_id=approval_id,
+                lease_s=lease,
+            )
+            if not begun.get("ok"):
+                self._fail(
+                    ticket, None, "the push was refused: " + str(begun.get("error", ""))
+                )
+                return {"ok": False, "error": begun.get("error")}
+            effect_id = begun["id"]
+            # The owner says it is still working on the effect.
+            self.system_ref.effects.renew(effect_id, owner, lease_s=lease)
+            # The exact tested sha is pushed, never the name of a branch
+            # that could have moved in the meantime.
+            push = git.push_exact(ticket_id, candidate_sha, branch)
+            remote = git.remote_sha(ticket_id, branch)
+            proof = {
                 "sha": candidate_sha,
                 "remote_sha": remote,
-                "verified": remote == candidate_sha,
+                "branch": branch,
                 "error": push.get("error", "") if not push.get("ok") else "",
-            },
-            "pull_request": {"requested": False, "ok": False, "url": "", "error": ""},
-            "at": now(),
-        }
-        if remote != candidate_sha:
-            if push.get("ok"):
-                # The push said it worked but the remote does not show
-                # it: the outcome is not known, a human has to look.
-                receipt["push"]["error"] = (
-                    "the push reported success but the remote does not show the sha"
-                )
-                self._settle(ticket_id, st.UNKNOWN, receipt, receipt["push"]["error"])
-                return {"ok": False, "error": "the outcome of the push is unknown"}
-            # The push failed and the remote does not show our sha: the
-            # effect was not applied.
-            self._settle(ticket_id, st.FAILED, receipt, "the push failed: " + push.get("error", ""))
-            return {"ok": False, "error": push.get("error", "")}
-
-        # The push is applied and verified on the remote.
-        if self.system_ref.settings().get("approval", {}).get("require_for_pull_request", True):
-            title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
-            body = (ticket.get("result", "") or "")[:3000] + "\n\n---\nEvidence: " + ticket.get("evidence_id", "")
-            pr = git.open_pull_request(ticket_id, branch, title, body)
-            receipt["pull_request"] = {
-                "requested": True,
-                "ok": bool(pr.get("ok")),
-                "url": pr.get("url", ""),
-                "error": pr.get("error", ""),
             }
-        else:
-            receipt["pull_request"] = {"requested": False, "ok": True, "url": "", "error": ""}
-        receipt["pr_url"] = receipt["pull_request"]["url"]
-        receipt["pr_ok"] = receipt["pull_request"]["ok"]
-        receipt["pr_error"] = receipt["pull_request"]["error"]
+            push_confirmed = False
+            if remote == candidate_sha:
+                proof["verified"] = True
+                self.system_ref.effects.confirm(effect_id, proof)
+                push_confirmed = True
+            elif push.get("ok"):
+                # The push said it worked but the remote does not show
+                # it: nobody can say what happened on the remote.
+                proof["verified"] = False
+                self.system_ref.effects.mark_unknown(
+                    effect_id,
+                    "the push reported success but the remote does not show the sha",
+                    proof,
+                )
+            else:
+                proof["verified"] = False
+                self.system_ref.effects.not_applied(
+                    effect_id, "the push failed: " + str(push.get("error", "")), proof
+                )
+            # The push is confirmed and written down in the ledger.  The
+            # state of the task is settled once, after every effect of
+            # this approval.
+            if action != "push_and_pull_request":
+                return self._settle_from_ledger(ticket_id)
+            if not push_confirmed:
+                return self._settle_from_ledger(ticket_id)
 
-        if not receipt["pull_request"]["ok"]:
-            # The push is on the remote but the pull request is missing.
-            # The task is not done: half of the effect is applied.
-            error = (
-                "the push succeeded but the pull request failed: "
-                + (receipt["pr_error"] or "the provider did not confirm the pull request")
-            )
-            self._settle(ticket_id, st.PARTIAL, receipt, error)
-            self._report_effect(ticket_id, "Pushed " + candidate_sha[:12] + " but the pull request failed: " + error, receipt, st.PARTIAL)
-            return {"ok": False, "error": error}
-
-        # The state change and the receipt are one transaction: a task is
-        # only done when its verified receipt is on the record.
-        done = tasks.transition(
+        # The pull request is a second effect of the ledger.
+        pr_intent = dict(intent)
+        pr_intent["action"] = "pr"
+        begun = self.system_ref.effects.begin(
             ticket_id,
-            st.DONE,
-            from_states=(st.DISPATCHING,),
+            "pr",
+            pr_intent,
+            owner=owner,
+            approval_id=approval_id,
+            lease_s=lease,
+            consume_approval=False,
+        )
+        if not begun.get("ok"):
+            self.system_ref.effects.record_unknown(
+                ticket_id,
+                "pr",
+                pr_intent,
+                "the pull request could not be recorded: " + str(begun.get("error", "")),
+                owner=owner,
+                approval_id=approval_id,
+            )
+            return self._settle_from_ledger(ticket_id)
+        effect_id = begun["id"]
+        title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
+        body = (ticket.get("result", "") or "")[:3000] + chr(10) + chr(10) + "---" + chr(10) + "Evidence: " + ticket.get("evidence_id", "")
+        pr = git.open_pull_request(ticket_id, branch, title, body)
+        proof = {
+            "url": pr.get("url", ""),
+            "branch": branch,
+            "base_sha": ticket.get("base_sha", ""),
+            "head_sha": candidate_sha,
+            "error": pr.get("error", ""),
+        }
+        if pr.get("ok"):
+            proof["verified"] = True
+            self.system_ref.effects.confirm(effect_id, proof)
+        else:
+            proof["verified"] = False
+            self.system_ref.effects.not_applied(
+                effect_id,
+                "the pull request failed: " + str(pr.get("error", "")),
+                proof,
+            )
+        return self._settle_from_ledger(ticket_id)
+
+    def _settle_from_ledger(self, ticket_id: str) -> Dict[str, Any]:
+        """The state of the task is the state of its effects."""
+        view = self.system_ref.effects.view(ticket_id)
+        status = view["status"]
+        receipt = view["receipt"]
+        # The receipt carries the ledger and, for every effect, what was
+        # really observed.
+        for effect in view["effects"]:
+            proof = effect.get("receipt") or {}
+            if effect["kind"] == "push":
+                receipt["push"] = {
+                    "sha": proof.get("sha", ""),
+                    "remote_sha": proof.get("remote_sha", ""),
+                    "verified": effect["status"] == effects.CONFIRMED,
+                    "status": effect["status"],
+                    "error": effect.get("error", ""),
+                }
+                if effect["status"] == effects.CONFIRMED:
+                    receipt["pushed_sha"] = proof.get("sha", "")
+                    receipt["remote_sha"] = proof.get("remote_sha", "")
+                    receipt["verified"] = True
+            if effect["kind"] == "pr":
+                receipt["pull_request"] = {
+                    "url": proof.get("url", ""),
+                    "ok": effect["status"] == effects.CONFIRMED,
+                    "status": effect["status"],
+                    "error": effect.get("error", ""),
+                }
+                receipt["pr_url"] = proof.get("url", "")
+                receipt["pr_ok"] = effect["status"] == effects.CONFIRMED
+                receipt["pr_error"] = effect.get("error", "")
+        error = ""
+        if status == effects.UNKNOWN:
+            error = "the outcome of an effect is not known: " + "; ".join(
+                e.get("error", "") for e in view["effects"] if e.get("error")
+            )
+        elif status == effects.PARTIAL:
+            error = "only part of the effect was applied: " + "; ".join(
+                e.get("error", "") for e in view["effects"] if e.get("error")
+            )
+        elif status == effects.NOT_APPLIED:
+            error = "the effect was not applied: " + "; ".join(
+                e.get("error", "") for e in view["effects"] if e.get("error")
+            )
+        state = {
+            effects.CONFIRMED: st.DONE,
+            effects.UNKNOWN: st.UNKNOWN,
+            effects.PARTIAL: st.PARTIAL,
+            effects.NOT_APPLIED: st.FAILED,
+        }.get(status, st.FAILED)
+        settled = self.system_ref.state.transition(
+            ticket_id,
+            state,
+            # The task may already be unknown or partial: the ledger is
+            # the truth and it settles the task from wherever it is.
+            from_states=(st.DISPATCHING, st.UNKNOWN, st.PARTIAL, st.FAILED),
             actor="core",
             effect_receipt=dumps(receipt),
+            error=error[:800],
         )
-        if not done:
-            self.engine.write(
-                lambda conn: self.engine.log(
-                    conn, "core", "dispatch.state_conflict",
-                    {"ticket": ticket_id, "branch": branch, "sha": candidate_sha},
+        if settled:
+            worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
+            if worker:
+                self.report_result(
+                    worker["id"],
+                    self._summary_for(status, receipt),
+                    [{"path": receipt.get("pushed_sha", ""), "kind": "commit"}],
+                    receipt,
+                    report_status=state,
                 )
-            )
-            return {"ok": False, "error": "the task changed state while the push was applied"}
-        worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
-        if worker:
-            self.report_result(
-                worker["id"],
-                "Pushed " + candidate_sha[:12] + " to " + branch + ". " + receipt["pr_url"],
-                [{"path": candidate_sha, "kind": "commit"}, {"path": receipt["pr_url"], "kind": "pull_request"}],
-                receipt,
-            )
-        return {"ok": True, "status": st.DONE, "receipt": receipt}
+        return {"ok": settled, "status": status, "receipt": receipt, "state": state}
 
-    def _report_effect(self, ticket_id: str, summary: str, receipt: Dict[str, Any], status: str) -> None:
-        """Tell the human about an effect that was applied but did not
-        finish: the push is on the remote, the pull request is not."""
-        worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
-        if not worker:
-            return
-        artifacts = []
-        if receipt.get("pushed_sha"):
-            artifacts.append({"path": receipt["pushed_sha"], "kind": "commit"})
-        self.report_result(
-            worker["id"],
-            summary,
-            artifacts,
-            receipt,
-            report_status=status,
-        )
+    def _summary_for(self, status: str, receipt: Dict[str, Any]) -> str:
+        sha = receipt.get("pushed_sha", "")
+        if status == effects.CONFIRMED:
+            return "Pushed " + sha[:12] + ". " + (receipt.get("pr_url") or "")
+        if status == effects.UNKNOWN:
+            return "The outcome of the effect is not known. A human has to look at it."
+        if status == effects.PARTIAL:
+            return "Only part of the effect was applied: " + sha[:12] + " is on the remote."
+        return "The effect was not applied."
 
     def _check_dispatch(self, ticket: Dict[str, Any], approval: Dict[str, Any]) -> str:
         """Every reason to refuse the push, checked at the boundary."""
@@ -960,6 +1043,69 @@ class WorkerRuntime:
 
         self.engine.write(_w)
 
+    def reconcile_effects(self, ticket_id: str) -> Dict[str, Any]:
+        """Settle the unknown effects of a task with what the remote shows.
+
+        Nothing is pushed again and nothing is approved again: the
+        remote is read and the ledger is updated.
+        """
+        ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        if not ticket:
+            return {"ok": False, "error": "unknown ticket"}
+        repo = self.repos.get(ticket["repo_id"]) if self.repos else None
+        git = self.repos.workspace(repo, ticket_id) if repo else None
+        self.system_ref.effects.reconcile(ticket_id, git)
+        return self._settle_from_ledger(ticket_id)
+
+    def resume_effects(self, ticket_id: str) -> Dict[str, Any]:
+        """Ask for the approval of the part that did not happen.
+
+        A task that is partial or unknown is never replayed as a whole.
+        Only the missing effect is asked for again, and the approval is
+        bound to exactly that scope: the same candidate, the same
+        evidence, the same branch.
+        """
+        view = self.system_ref.effects.view(ticket_id)
+        if not view["effects"]:
+            return {"ok": False, "error": "the task has no effect to reconcile"}
+        missing = [e for e in view["effects"] if e["status"] != effects.CONFIRMED]
+        if not missing:
+            return {"ok": False, "error": "every effect of the task is confirmed"}
+        target = missing[-1]
+        intent = target.get("intent") or {}
+        ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        if not ticket:
+            return {"ok": False, "error": "unknown ticket"}
+        if intent.get("head_sha") != ticket.get("candidate_sha"):
+            return {"ok": False, "error": "the candidate of the effect is not the candidate of the task"}
+        if intent.get("evidence_id") != ticket.get("evidence_id"):
+            return {"ok": False, "error": "the evidence of the effect is not the evidence of the task"}
+        bindings = {
+            "repo": intent.get("repo", ""),
+            "branch": intent.get("branch", ""),
+            "base_sha": intent.get("base_sha", ""),
+            "candidate_sha": intent.get("head_sha", ""),
+            "evidence_id": intent.get("evidence_id", ""),
+            "action": "push" if target["kind"] == "push" else "pr",
+            "policy_revision": int(intent.get("policy_revision", 0)),
+            "epoch": int(intent.get("epoch", 0)),
+        }
+        approval_id = self.approvals.request(
+            ticket_id,
+            "retry the " + target["kind"] + " of " + bindings["branch"],
+            "Only the missing effect is retried, with the same candidate.",
+            "medium",
+            bindings=bindings,
+            actor="core",
+        )
+        self.system_ref.state.transition(
+            ticket_id,
+            st.AWAITING_APPROVAL,
+            from_states=(st.PARTIAL, st.UNKNOWN, st.FAILED),
+            actor="core",
+        )
+        return {"ok": True, "approval_id": approval_id, "kind": target["kind"]}
+
     # -------------------------------------------------------------- resume
     def resume(self, worker_id: str) -> Dict[str, Any]:
         """A retry.  Only a task that failed for a known reason may run
@@ -969,8 +1115,9 @@ class WorkerRuntime:
         )
         if not ticket:
             return {"ok": False, "error": "unknown worker"}
-        if ticket.get("status") == st.UNKNOWN:
-            return {"ok": False, "error": "the outcome is unknown: a human has to look at it"}
+        if ticket.get("status") in (st.UNKNOWN, st.PARTIAL):
+            # Only the missing effect is reconciled, never the whole task.
+            return self.resume_effects(ticket["id"])
         if ticket.get("status") not in (st.FAILED, st.QUEUED):
             return {"ok": False, "error": "the task is not retryable in state " + str(ticket.get("status"))}
         self.engine.write(
@@ -1021,12 +1168,28 @@ class WorkerRuntime:
         if current not in (
             st.QUEUED, st.CLAIMED, st.RUNNING, st.VERIFYING, st.AWAITING_APPROVAL
         ):
-            self.engine.write(
-                lambda conn: self.engine.log(
-                    conn, "human", "cancel.refused",
-                    {"ticket": ticket_id, "status": current, "reason": reason},
+            if current == st.DISPATCHING:
+                # The effect is on its way.  The cancel is a request, it
+                # does not pretend that the task stopped.
+                self.engine.write(
+                    lambda conn: conn.execute(
+                        "UPDATE tickets SET cancel_requested=1, updated_at=? WHERE id=?",
+                        (now(), ticket_id),
+                    )
                 )
-            )
+                self.engine.write(
+                    lambda conn: self.engine.log(
+                        conn, "human", "cancel.requested",
+                        {"ticket": ticket_id, "status": current, "reason": reason},
+                    )
+                )
+            else:
+                self.engine.write(
+                    lambda conn: self.engine.log(
+                        conn, "human", "cancel.refused",
+                        {"ticket": ticket_id, "status": current, "reason": reason},
+                    )
+                )
             return False
         self.kill_run(ticket_id)
         ok = self.system_ref.state.cancel(ticket_id, reason)

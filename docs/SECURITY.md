@@ -32,6 +32,14 @@ quan và danh sách phần còn thiếu.
 | 20 | Copy bỏ sót thư mục thường → cây repo mất thư mục con, file gốc bị xoá khi copy-back | `_copy_out` giữ mọi thư mục thường; phía đích chặn ghi xuyên qua symlink; file result của worker đọc bằng `O_NOFOLLOW` | ::test_a_nested_directory_survives_the_copy_in_and_out |
 | 21 | Trong một lệnh harness, source đang test sửa được rồi tự kiểm → evidence PASS cho tree đã bị sửa | source mount read-only thật; output riêng `/out`; digest của cây so lại sau mỗi lệnh (nghiệm thu không chỉ exit 0) | ::test_a_command_cannot_rewrite_the_source_and_then_pass |
 | 22 | PR lỗi nhưng ticket vẫn DONE, receipt `verified=true`, `pr_url` rỗng | tách receipt `push` và `pull_request`; PR lỗi → trạng thái `partial`; push không xác minh được → `unknown` | ::test_a_failed_pull_request_leaves_the_task_partial |
+| 23 | `git archive` làm bằng chứng của cây: attributes có thể loại/biến đổi file | manifest đọc thẳng từ Git object tree (path, mode, hash blob); cây được test và cây được commit là cùng một object | ::test_an_archive_is_not_the_tree |
+| 24 | `git add` đi qua clean filter: nội dung trong index khác nội dung trên đĩa | index dựng bằng `update-index --index-info` từ manifest, không dùng `git add` | ::test_the_materialised_directory_is_the_tree |
+| 25 | Copy-in rồi copy-back không sửa gì phải cho lại đúng tree SHA | copy-in dựng từ tree; copy-back dựng index từ manifest; bất biến: `stage(manifest(materialize(T))) == T` | ::test_a_task_without_a_change_keeps_the_tree_of_the_base |
+| 26 | Đối tượng không hỗ trợ (submodule, special file, symlink ra ngoài) bị âm thầm xoá | HOLD toàn bộ kết quả, không stage một nửa; validate hết rồi mới ghi index | ::test_a_submodule_is_refused, ::test_a_special_file_is_refused, ::test_a_symlink_out_of_the_tree_is_refused |
+| 27 | Exit 0 của lệnh tuỳ ý được coi là bằng chứng | harness phải khai báo số test, số fail, số skip; không có báo cáo thì HOLD; 0 test, skip, báo cáo của cây khác → HOLD | ::test_exit_zero_without_a_report_holds, ::test_zero_tests_is_not_a_pass |
+| 28 | Timeout / mất response / crash bị coi là FAIL có thể retry | effect ledger bốn trạng thái: confirmed / not_applied / unknown / partial; timeout và crash là `unknown`, không tự replay | ::test_the_effect_is_unknown_and_not_failed, ::test_the_effect_stays_dispatched_and_becomes_unknown |
+| 29 | Approval bị tiêu rồi nhưng chưa có intent nào trên sổ | consume approval và ghi intent trong MỘT transaction (core/effects.py::begin) | ::test_the_approval_and_the_intent_appear_together |
+| 30 | Recovery đánh dấu tiến trình còn sống là crash | effect có owner + lease + fencing token; recovery chỉ chạm effect lease hết hạn mà owner không còn heartbeat | ::test_an_effect_of_a_live_owner_is_left_alone, ::test_a_late_attempt_may_not_settle_a_settled_effect |
 
 ## 2. Mô hình cách ly hiện tại
 

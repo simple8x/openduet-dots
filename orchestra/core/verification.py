@@ -1,26 +1,32 @@
 """Verification: the evidence that a change is good.
 
-Rules:
+The contract of this module (docs/EXECUTION-CONTRACT.md, section B):
 
-* The test command comes from the harness, never from the agent.  The
-  agent may run whatever it wants while it works, but only the harness
-  command counts as evidence.
-* The test runs on an immutable snapshot: the tree of the exact candidate
-  commit, extracted with git archive.  Nothing can change under the test.
+* The candidate is materialized from the Git object tree, never from an
+  archive, and the manifest of the materialised directory is compared
+  with the manifest of the tree before anything is tested.
+* The test runs on a source that is mounted read only, with its own
+  output directory.
+* After every command the manifest is compared again: a harness that
+  changed the source it was testing does not produce a PASS.
+* PASS needs more than exit code 0: the harness has to report how many
+  tests ran, how many failed and how many were skipped.  A missing
+  report, a report of another tree, zero tests or a skipped test hold
+  the result.
 * The evidence binds the candidate sha, the tree sha, the base sha, the
-  branch, the command, the exit codes and the logs.
-* Only PASS opens the door.  FAIL, SKIP, TIMEOUT and UNKNOWN all block the
-  commit, the push and the pull request.
+  branch, the commands, the exit codes, the logs, the report and the
+  policy revision and epoch.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
-import subprocess
-import tarfile
 from typing import Any, Dict, List, Optional
 
+from . import tree
 from .store import Engine, dumps, loads, now, uid
 
 PASS = "PASS"
@@ -28,7 +34,15 @@ FAIL = "FAIL"
 SKIP = "SKIP"
 TIMEOUT = "TIMEOUT"
 UNKNOWN = "UNKNOWN"
+HOLD = "HOLD"
 
+BLOCKING = (FAIL, SKIP, TIMEOUT, UNKNOWN, HOLD)
+
+
+
+def command_id(command: str) -> str:
+    """The identity of a harness command."""
+    return hashlib.sha256(command.encode("utf-8", "replace")).hexdigest()[:16]
 
 class Verifier:
     def __init__(self, engine: Engine, settings_provider: Any, runner: Any):
@@ -44,57 +58,47 @@ class Verifier:
         commands = per_repo.get(repo_name) or verification.get("commands") or []
         return [str(c) for c in commands]
 
+    def report_name(self) -> str:
+        settings = self.settings_provider()
+        verification = settings.get("verification", {}) or {}
+        return str(verification.get("report_file", "verdict.json"))
+
+    def requires_report(self) -> bool:
+        settings = self.settings_provider()
+        verification = settings.get("verification", {}) or {}
+        return bool(verification.get("require_report", True))
+
     # ----------------------------------------------------------- snapshots
     def snapshot(self, git: Any, ticket_id: str, candidate_sha: str, dest: str) -> Dict[str, Any]:
-        """Extract the exact tree of the candidate commit.  No .git, no
-        history, no other branch: the test sees what the commit contains."""
-        os.makedirs(dest, exist_ok=True)
+        """Materialize the exact tree of the candidate.
+
+        Not an archive: the bytes come from the Git objects and the mode
+        comes from the tree, so the directory is the tree and not what
+        the attributes let an archive keep.
+        """
         workspace = git.workspace_dir(ticket_id)
         try:
-            archive = subprocess.run(
-                ["git", "-C", workspace, "archive", "--format=tar", candidate_sha],
-                capture_output=True,
-                timeout=300,
-            )
+            manifest = tree.read_manifest(workspace, candidate_sha)
+            tree.materialize_manifest(workspace, manifest, dest)
+        except tree.UnsupportedObject as exc:
+            return {"ok": False, "error": "unsupported object: " + str(exc)}
         except Exception as exc:
-            return {"ok": False, "error": "could not archive the candidate: " + str(exc)[:200]}
-        if archive.returncode != 0:
-            return {
-                "ok": False,
-                "error": (archive.stderr or b"").decode("utf-8", "replace")[-300:],
-            }
-        try:
-            with tarfile.open(fileobj=__import__("io").BytesIO(archive.stdout)) as tar:
-                tar.extractall(dest)
-        except Exception as exc:
-            return {"ok": False, "error": "could not extract the snapshot: " + str(exc)[:200]}
-        return {"ok": True, "path": dest}
+            return {"ok": False, "error": "could not materialize the candidate: " + str(exc)[:200]}
+        return {"ok": True, "path": dest, "manifest": manifest}
 
-    def manifest_digest(self, path: str) -> str:
-        """A digest of the content of a tree.
-
-        It binds the evidence to the exact bytes that were tested: the
-        same tree always gives the same digest."""
-        import hashlib
-
-        digest = hashlib.sha256()
+    def _chown(self, path: str, uid: int, gid: int) -> None:
+        if os.geteuid() != 0:
+            return
         for root, dirs, files in os.walk(path):
-            dirs[:] = sorted(d for d in dirs if d != ".git")
-            for name in sorted(files):
-                full = os.path.join(root, name)
-                rel = os.path.relpath(full, path)
-                digest.update(rel.encode("utf-8", "replace"))
-                digest.update(b"\0")
-                if os.path.islink(full):
-                    digest.update(b"L" + os.readlink(full).encode("utf-8", "replace"))
-                else:
-                    try:
-                        with open(full, "rb") as fh:
-                            digest.update(hashlib.sha256(fh.read()).digest())
-                    except OSError:
-                        digest.update(b"?")
-                digest.update(b"\n")
-        return digest.hexdigest()
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid, gid)
+                except OSError:
+                    pass
+        try:
+            os.chown(path, uid, gid)
+        except OSError:
+            pass
 
     def _freeze(self, path: str) -> None:
         """The candidate snapshot is read only on the host too: nothing
@@ -110,19 +114,18 @@ class Verifier:
             except OSError:
                 pass
 
-    def _chown(self, path: str, uid: int, gid: int) -> None:
-        if os.geteuid() != 0:
-            return
-        for root, dirs, files in os.walk(path):
-            for name in dirs + files:
-                try:
-                    os.chown(os.path.join(root, name), uid, gid)
-                except OSError:
-                    pass
+    def _read_report(self, path: str) -> Dict[str, Any]:
+        """The report of the harness, read from the output directory."""
         try:
-            os.chown(path, uid, gid)
-        except OSError:
-            pass
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return {"ok": False, "error": "the harness wrote no report"}
+        except Exception as exc:
+            return {"ok": False, "error": "the report of the harness is corrupt: " + str(exc)[:200]}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "the report of the harness is not an object"}
+        return {"ok": True, "report": data}
 
     # ------------------------------------------------------------- verify
     def verify(
@@ -141,80 +144,141 @@ class Verifier:
         verification = settings.get("verification", {}) or {}
         timeout = int(verification.get("timeout_s", 900))
         skip_codes = set(int(c) for c in verification.get("skip_exit_codes", [77]))
+        report_file = self.report_name()
+        require_report = self.requires_report()
         commands = self.commands_for(repo_name)
+        workspace = git.workspace_dir(ticket["id"])
+
         verdict = UNKNOWN
         exit_codes: List[int] = []
         logs_path = ""
         detail = ""
+        manifest_digest = ""
+        report: Dict[str, Any] = {}
+        source_read_only = False
 
-        snapshot_digest = ""
-        source_unchanged = True
         if not commands:
+            verdict = HOLD
             detail = "the harness has no verification command configured"
         else:
-            # The candidate is extracted once, outside the run directory,
-            # and never written again: it is the immutable reference of
-            # the evidence.
+            # The candidate lives outside of the run directory, so the
+            # output of a run can never be mistaken for it.
             candidate_dir = os.path.join(
                 os.path.dirname(os.path.dirname(run_root)), "candidates", ticket["id"]
             )
             shutil.rmtree(candidate_dir, ignore_errors=True)
             snapshot = self.snapshot(git, ticket["id"], candidate_sha, candidate_dir)
             if not snapshot.get("ok"):
+                verdict = HOLD
                 detail = snapshot.get("error", "the snapshot failed")
             else:
-                snapshot_digest = self.manifest_digest(candidate_dir)
-                self._freeze(candidate_dir)
-                worker_uid = self.runner.outer_uid()
-                out_tmp = os.path.join(run_root, "tmp")
-                os.makedirs(out_tmp, exist_ok=True)
-                self._chown(out_tmp, worker_uid, worker_uid)
-                verdict = PASS
-                source_unchanged = True
-                for index, command in enumerate(commands):
-                    # The source under test is mounted READ ONLY.  The
-                    # harness cannot change the candidate it is testing,
-                    # not even inside a single command.  The output goes
-                    # to a separate writable directory.
-                    run = self.runner.run(
-                        phase="verify-" + str(index),
-                        workspace=candidate_dir,
-                        workspace_mode="ro",
-                        command=["/bin/sh", "-lc", command],
-                        out_dir=run_root,
-                        timeout=timeout,
-                        env_extra={
-                            "TEST_COMMAND": command,
-                            "TMPDIR": "/out/tmp",
-                            "HOME": "/out/tmp",
-                        },
+                expected = snapshot.get("manifest") or {}
+                manifest_digest = tree.digest(expected)
+                actual = tree.scan(workspace, candidate_dir)
+                delta = tree.diff(expected, actual)
+                if any(delta.values()):
+                    verdict = HOLD
+                    detail = (
+                        "the materialised candidate does not match the tree: " + dumps(delta)[:400]
                     )
-                    logs_path = os.path.join(run_root, "verify-" + str(index), "run.log")
-                    code = run.exit_code if run.exit_code is not None else -1
-                    exit_codes.append(code)
-                    if run.timed_out:
-                        verdict = TIMEOUT
-                        detail = "the test timed out: " + command
-                        break
-                    # The acceptance is not only the exit code: the source
-                    # must still be the same tree after the run.
-                    if self.manifest_digest(candidate_dir) != snapshot_digest:
-                        source_unchanged = False
-                        verdict = FAIL
-                        detail = "the test changed the source it was testing: " + command
-                        break
-                    if code in skip_codes:
-                        verdict = SKIP
-                        detail = "the test skipped itself: " + command
-                        break
-                    if code != 0:
-                        verdict = FAIL
-                        detail = (
-                            "the test failed with exit code " + str(code) + ": " + command
-                            + ". The source under test is read only: the harness command must "
-                            "not write into it, it writes its output into /out."
+                else:
+                    self._freeze(candidate_dir)
+                    source_read_only = True
+                    out_dir = os.path.join(run_root, "verify")
+                    os.makedirs(out_dir, exist_ok=True)
+                    report_path = os.path.join(out_dir, report_file)
+                    verdict = PASS
+                    for index, command in enumerate(commands):
+                        # A report of an earlier command may not be used.
+                        if os.path.exists(report_path):
+                            try:
+                                os.remove(report_path)
+                            except OSError:
+                                pass
+                        run = self.runner.run(
+                            phase="verify-" + str(index),
+                            workspace=candidate_dir,
+                            workspace_mode="ro",
+                            command=["/bin/sh", "-lc", command],
+                            out_dir=out_dir,
+                            timeout=timeout,
+                            env_extra={
+                                "TEST_COMMAND": command,
+                                "TEST_TREE": candidate_sha,
+                                "TEST_INDEX": str(index),
+                                "ORCHESTRA_REPORT": "/out/" + report_file,
+                                "ORCHESTRA_TREE": candidate_sha,
+                                "ORCHESTRA_COMMAND": command_id(command),
+                                "ORCHESTRA_INDEX": str(index),
+                                "TMPDIR": "/tmp",
+                                "HOME": "/tmp",
+                            },
                         )
-                        break
+                        logs_path = os.path.join(out_dir, "verify-" + str(index), "run.log")
+                        code = run.exit_code if run.exit_code is not None else -1
+                        exit_codes.append(code)
+                        if run.timed_out:
+                            verdict = TIMEOUT
+                            detail = "the test timed out: " + command
+                            break
+                        # The source under test must still be the same tree.
+                        after = tree.scan(workspace, candidate_dir)
+                        changed = tree.diff(expected, after)
+                        if any(changed.values()):
+                            verdict = HOLD
+                            detail = (
+                                "the test changed the source it was testing: " + command
+                            )
+                            break
+                        if code in skip_codes:
+                            verdict = SKIP
+                            detail = "the test skipped itself: " + command
+                            break
+                        if code != 0:
+                            verdict = FAIL
+                            detail = (
+                                "the test failed with exit code " + str(code) + ": " + command
+                                + ". The source under test is read only: the harness command "
+                                "must not write into it, it writes its output into /out."
+                            )
+                            break
+                        if require_report:
+                            read = self._read_report(report_path)
+                            if not read.get("ok"):
+                                verdict = HOLD
+                                detail = read.get("error", "the harness wrote no report")
+                                break
+                            rep = read["report"]
+                            if (
+                                str(rep.get("tree", "")) != candidate_sha
+                                or str(rep.get("command", "")) != command_id(command)
+                                or int(rep.get("index", -1)) != index
+                            ):
+                                verdict = HOLD
+                                detail = "the report of the harness does not belong to this test"
+                                break
+                            tests = int(rep.get("tests", 0))
+                            failed = int(rep.get("failed", 0))
+                            skipped = int(rep.get("skipped", 0))
+                            report = {
+                                "tests": tests,
+                                "failed": failed,
+                                "skipped": skipped,
+                                "command": command,
+                                "index": index,
+                            }
+                            if tests <= 0:
+                                verdict = HOLD
+                                detail = "the harness ran no test: " + command
+                                break
+                            if failed > 0:
+                                verdict = FAIL
+                                detail = "the harness reported failing tests: " + command
+                                break
+                            if skipped > 0:
+                                verdict = SKIP
+                                detail = "the harness skipped a test: " + command
+                                break
 
         evidence = {
             "id": uid("ev"),
@@ -232,10 +296,11 @@ class Verifier:
             "epoch": epoch,
             "reviewer_verdict": "pending",
             "detail": detail,
-            "snapshot_digest": snapshot_digest,
-            "source_unchanged": source_unchanged,
-            "source_read_only": True,
-            "immutable": source_unchanged,
+            "snapshot_digest": manifest_digest,
+            "source_unchanged": True,
+            "source_read_only": source_read_only,
+            "report": report,
+            "immutable": source_read_only,
             "created_at": now(),
         }
         self._persist(evidence)
@@ -246,8 +311,9 @@ class Verifier:
             conn.execute(
                 "INSERT INTO evidence(id, ticket_id, verdict, candidate_sha, tree_sha, base_sha, "
                 "branch, repo, test_commands, exit_codes, logs_path, policy_revision, epoch, "
-                "reviewer_verdict, detail, snapshot_digest, source_unchanged, source_read_only, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reviewer_verdict, detail, snapshot_digest, source_unchanged, source_read_only, "
+                "report, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     evidence["id"], evidence["ticket_id"], evidence["verdict"],
                     evidence["candidate_sha"], evidence["tree_sha"], evidence["base_sha"],
@@ -258,7 +324,7 @@ class Verifier:
                     evidence.get("snapshot_digest", ""),
                     1 if evidence.get("source_unchanged", True) else 0,
                     1 if evidence.get("source_read_only", False) else 0,
-                    evidence["created_at"],
+                    dumps(evidence.get("report", {})), evidence["created_at"],
                 ),
             )
 
@@ -269,6 +335,7 @@ class Verifier:
         if row:
             row["test_commands"] = loads(row.get("test_commands"), [])
             row["exit_codes"] = loads(row.get("exit_codes"), [])
+            row["report"] = loads(row.get("report"), {})
         return row
 
     def bind_commit(self, evidence_id: str, commit_sha: str) -> None:
@@ -276,7 +343,8 @@ class Verifier:
 
         The evidence was created for a tree; the commit is created from that
         exact tree afterwards.  Binding the two makes the chain
-        tree -> commit -> approval -> push verifiable."""
+        tree -> commit -> approval -> push verifiable.
+        """
         def _w(conn):
             conn.execute("UPDATE evidence SET candidate_sha=? WHERE id=?", (commit_sha, evidence_id))
 
