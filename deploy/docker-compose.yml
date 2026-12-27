@@ -8,18 +8,19 @@
 # workers, the research cache and the sent messages.  Back it up.
 #
 # The sandbox is a real kernel sandbox: the service opens user, mount,
-# network and pid namespaces for every run.  Two things are needed for
-# that and the kernel asks for both:
+# network and pid namespaces for every run.  What that needs was measured
+# in the ci job "the deployed image can really open the sandbox":
 #
-#   - a user namespace needs no capability of its own, but
-#   - the mount namespace of the container has locked mounts, so the
-#     propagation of the root of the container may only be changed by a
-#     process that holds CAP_SYS_ADMIN.
+#   - the mounts of a container are locked, so the propagation of the
+#     root of the container may only be changed in a privileged
+#     container;
+#   - a host that restricts user namespaces for unprivileged processes
+#     (Ubuntu 24.04 does, Debian 12 does not) only lets root open one.
 #
-# The service therefore keeps exactly that one capability and nothing
-# else.  It never reaches the worker: the worker runs inside its own
-# namespace with every capability dropped, and the image gives it no
-# privilege of its own.
+# So the service runs as root inside a privileged container.  The worker
+# never gets any of it: it runs inside its own namespace with every
+# capability dropped, and it sees nothing but its workspace, the bundle,
+# the socket and one output directory.
 
 services:
   orchestra:
@@ -31,6 +32,11 @@ services:
       - .env
     environment:
       ORCHESTRA_DATA: /data
+    # the kernel only lets root open a user namespace on a host that
+    # restricts them
+    user: "0:0"
+    # the mounts of the container are locked otherwise
+    privileged: true
     volumes:
       - ./data:/data
       - ./keys:/keys:ro
@@ -38,12 +44,6 @@ services:
       - "127.0.0.1:8787:8787"
     security_opt:
       - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      # the kernel refuses to change the propagation of the root of the
-      # container without this one capability
-      - SYS_ADMIN
     read_only: false
     tmpfs:
       - /tmp:size=256m

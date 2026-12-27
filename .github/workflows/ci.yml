@@ -249,29 +249,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the deployment image
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
-      - name: Which posture lets the image open the namespaces
+      - name: The image as it is deployed must open the namespaces
         run: |
-          set +e
-          for user in root orchestra; do
-            for posture in \
-              "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true" \
-              "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true --security-opt systempaths=unconfined" \
-              "--privileged"
-            do
-              echo "=== user: $user | posture: $posture"
-              docker run --rm --user "$user" $posture orchestra:ci python3 -c "
+          # The posture is the one of deploy/docker-compose.yml: the
+          # service runs as root in a privileged container, because the
+          # kernel only lets root open a user namespace on a host that
+          # restricts them and because the mounts of a container are
+          # locked otherwise.
+          docker run --rm -i --user root --privileged \
+            --security-opt no-new-privileges:true orchestra:ci python3 - <<'PY'
           import shutil, subprocess, sys
-          if not shutil.which('unshare'):
-              print('unshare: MISSING'); sys.exit(1)
-          res = subprocess.run(['unshare','--user','--map-root-user','--mount','--net','--pid','--fork','true'])
-          print('namespaces:', 'ok' if res.returncode == 0 else 'NOT AVAILABLE')
+
+          print("unshare:", "present" if shutil.which("unshare") else "MISSING")
+          if not shutil.which("unshare"):
+              sys.exit(1)
+
+          res = subprocess.run(
+              ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "true"]
+          )
+          print("namespaces:", "ok" if res.returncode == 0 else "NOT AVAILABLE")
           sys.exit(0 if res.returncode == 0 else 1)
-          "
-              if [ $? -eq 0 ]; then
-                echo "POSTURE WORKS: user=$user | $posture"
-              else
-                echo "posture does not work"
-              fi
-            done
-          done
-          exit 0
+          PY
