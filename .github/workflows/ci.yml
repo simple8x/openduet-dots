@@ -252,13 +252,14 @@ jobs:
       - name: Which posture lets the image open the namespaces
         run: |
           set +e
-          for posture in \
-            "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true" \
-            "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true --security-opt systempaths=unconfined" \
-            "--privileged"
-          do
-            echo "=== posture: $posture"
-            docker run --rm $posture orchestra:ci python3 -c "
+          for user in root orchestra; do
+            for posture in \
+              "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true" \
+              "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true --security-opt systempaths=unconfined" \
+              "--privileged"
+            do
+              echo "=== user: $user | posture: $posture"
+              docker run --rm --user "$user" $posture orchestra:ci python3 -c "
           import shutil, subprocess, sys
           if not shutil.which('unshare'):
               print('unshare: MISSING'); sys.exit(1)
@@ -266,10 +267,11 @@ jobs:
           print('namespaces:', 'ok' if res.returncode == 0 else 'NOT AVAILABLE')
           sys.exit(0 if res.returncode == 0 else 1)
           "
-            if [ $? -eq 0 ]; then
-              echo "POSTURE WORKS: $posture"
-            else
-              echo "posture does not work"
-            fi
+              if [ $? -eq 0 ]; then
+                echo "POSTURE WORKS: user=$user | $posture"
+              else
+                echo "posture does not work"
+              fi
+            done
           done
           exit 0
