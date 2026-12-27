@@ -148,6 +148,7 @@ class Verifier:
         detail = ""
 
         snapshot_digest = ""
+        source_unchanged = True
         if not commands:
             detail = "the harness has no verification command configured"
         else:
@@ -165,39 +166,28 @@ class Verifier:
                 snapshot_digest = self.manifest_digest(candidate_dir)
                 self._freeze(candidate_dir)
                 worker_uid = self.runner.outer_uid()
+                out_tmp = os.path.join(run_root, "tmp")
+                os.makedirs(out_tmp, exist_ok=True)
+                self._chown(out_tmp, worker_uid, worker_uid)
                 verdict = PASS
+                source_unchanged = True
                 for index, command in enumerate(commands):
-                    # Every command gets a fresh copy of the very same
-                    # tree.  A command can never see what another command
-                    # changed, so a command cannot make the next one pass.
-                    scratch_dir = os.path.join(run_root, "verify-" + str(index), "src")
-                    shutil.rmtree(scratch_dir, ignore_errors=True)
-                    fresh = self.snapshot(git, ticket["id"], candidate_sha, scratch_dir)
-                    if not fresh.get("ok"):
-                        verdict = UNKNOWN
-                        detail = "the candidate could not be extracted again: " + str(
-                            fresh.get("error", "")
-                        )[:200]
-                        break
-                    if self.manifest_digest(scratch_dir) != snapshot_digest:
-                        verdict = UNKNOWN
-                        detail = "the snapshot does not match the candidate tree"
-                        break
-                    self._chown(scratch_dir, worker_uid, worker_uid)
-                    os.makedirs(os.path.join(scratch_dir, ".tmp"), exist_ok=True)
-                    self._chown(os.path.join(scratch_dir, ".tmp"), worker_uid, worker_uid)
+                    # The source under test is mounted READ ONLY.  The
+                    # harness cannot change the candidate it is testing,
+                    # not even inside a single command.  The output goes
+                    # to a separate writable directory.
                     run = self.runner.run(
                         phase="verify-" + str(index),
-                        workspace=scratch_dir,
+                        workspace=candidate_dir,
+                        workspace_mode="ro",
                         command=["/bin/sh", "-lc", command],
                         out_dir=run_root,
                         timeout=timeout,
-                        env_extra={"TEST_COMMAND": command},
-                        extra_binds=[
-                            # The candidate itself, read only: the harness
-                            # cannot change what is under test.
-                            {"src": candidate_dir, "dst": "/candidate", "mode": "ro", "dir": True},
-                        ],
+                        env_extra={
+                            "TEST_COMMAND": command,
+                            "TMPDIR": "/out/tmp",
+                            "HOME": "/out/tmp",
+                        },
                     )
                     logs_path = os.path.join(run_root, "verify-" + str(index), "run.log")
                     code = run.exit_code if run.exit_code is not None else -1
@@ -206,13 +196,24 @@ class Verifier:
                         verdict = TIMEOUT
                         detail = "the test timed out: " + command
                         break
+                    # The acceptance is not only the exit code: the source
+                    # must still be the same tree after the run.
+                    if self.manifest_digest(candidate_dir) != snapshot_digest:
+                        source_unchanged = False
+                        verdict = FAIL
+                        detail = "the test changed the source it was testing: " + command
+                        break
                     if code in skip_codes:
                         verdict = SKIP
                         detail = "the test skipped itself: " + command
                         break
                     if code != 0:
                         verdict = FAIL
-                        detail = "the test failed with exit code " + str(code) + ": " + command
+                        detail = (
+                            "the test failed with exit code " + str(code) + ": " + command
+                            + ". The source under test is read only: the harness command must "
+                            "not write into it, it writes its output into /out."
+                        )
                         break
 
         evidence = {
@@ -232,7 +233,9 @@ class Verifier:
             "reviewer_verdict": "pending",
             "detail": detail,
             "snapshot_digest": snapshot_digest,
-            "immutable": True,
+            "source_unchanged": source_unchanged,
+            "source_read_only": True,
+            "immutable": source_unchanged,
             "created_at": now(),
         }
         self._persist(evidence)
@@ -243,8 +246,8 @@ class Verifier:
             conn.execute(
                 "INSERT INTO evidence(id, ticket_id, verdict, candidate_sha, tree_sha, base_sha, "
                 "branch, repo, test_commands, exit_codes, logs_path, policy_revision, epoch, "
-                "reviewer_verdict, detail, snapshot_digest, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reviewer_verdict, detail, snapshot_digest, source_unchanged, source_read_only, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     evidence["id"], evidence["ticket_id"], evidence["verdict"],
                     evidence["candidate_sha"], evidence["tree_sha"], evidence["base_sha"],
@@ -252,7 +255,10 @@ class Verifier:
                     dumps(evidence["exit_codes"]), evidence["logs_path"],
                     evidence["policy_revision"], evidence["epoch"],
                     evidence["reviewer_verdict"], evidence.get("detail", ""),
-                    evidence.get("snapshot_digest", ""), evidence["created_at"],
+                    evidence.get("snapshot_digest", ""),
+                    1 if evidence.get("source_unchanged", True) else 0,
+                    1 if evidence.get("source_read_only", False) else 0,
+                    evidence["created_at"],
                 ),
             )
 

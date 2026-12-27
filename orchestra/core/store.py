@@ -196,6 +196,8 @@ CREATE TABLE IF NOT EXISTS evidence (
     reviewer_verdict TEXT NOT NULL DEFAULT 'pending',
     detail         TEXT NOT NULL DEFAULT '',
     snapshot_digest TEXT NOT NULL DEFAULT '',
+    source_unchanged INTEGER NOT NULL DEFAULT 1,
+    source_read_only INTEGER NOT NULL DEFAULT 0,
     created_at     REAL NOT NULL
 );
 
@@ -239,6 +241,8 @@ TICKET_COLUMNS = {
 EVIDENCE_COLUMNS = {
     "detail": "TEXT NOT NULL DEFAULT ''",
     "snapshot_digest": "TEXT NOT NULL DEFAULT ''",
+    "source_unchanged": "INTEGER NOT NULL DEFAULT 1",
+    "source_read_only": "INTEGER NOT NULL DEFAULT 0",
 }
 
 APPROVAL_COLUMNS = {

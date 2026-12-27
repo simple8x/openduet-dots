@@ -187,6 +187,7 @@ class SandboxRunner:
         timeout: int = 900,
         extra_binds: Optional[List[Dict[str, Any]]] = None,
         cwd: str = "",
+        workspace_mode: str = "rw",
     ) -> RunResult:
         """Run one command in the sandbox.  The whole process tree is killed
         when the timeout expires."""
@@ -218,7 +219,9 @@ class SandboxRunner:
             if not os.path.exists(src):
                 continue
             binds.append({"src": src, "dst": dst, "mode": mode, "dir": os.path.isdir(src)})
-        binds.append({"src": workspace, "dst": "/work", "mode": "rw", "dir": True})
+        # The workspace can be mounted read only: the harness that tests a
+        # candidate must not be able to change the candidate.
+        binds.append({"src": workspace, "dst": "/work", "mode": workspace_mode, "dir": True})
         binds.append({"src": out_dir, "dst": "/out", "mode": "rw", "dir": True})
         binds.append({"src": self.build_bundle(), "dst": "/worker", "mode": "ro", "dir": True})
         for extra in extra_binds or []:
@@ -258,6 +261,12 @@ class SandboxRunner:
             env["PYTHONPATH"] = self.build_bundle()
             env["HOME"] = workspace
             env["TMPDIR"] = workspace
+            if workspace_mode == "ro":
+                # Without namespaces a read only mount cannot be enforced.
+                # The run refuses instead of pretending.
+                raise IsolationError(
+                    "a read only workspace needs the kernel sandbox"
+                )
 
         plan = {
             "root": root_dir,

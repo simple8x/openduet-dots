@@ -57,11 +57,12 @@ ngân sách, xử lý sự cố.
     cd orchestra
     python3 -m orchestra.cli init
     python3 -m orchestra.cli demo            # 5 tin nhắn: 3 cái rác bị bỏ qua, 1 việc thật
-    python3 -m unittest discover -s tests    # 80 test
+    python3 -m unittest discover -s tests    # 83 test
 
     # 4 regression test phải ĐỎ trước khi sửa (chứng minh test bắt đúng lỗi)
     ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions
     python3 -m unittest tests.test_round3      # 6 lỗi của vòng review 3
+    python3 -m unittest tests.test_round4      # 3 lỗi của vòng review 4
 
 ## Giao việc thật
 
@@ -128,9 +129,10 @@ Bốn invariant ở ranh giới thực thi, chi tiết ở
   `ORCHESTRA_ALLOW_UNSANDBOXED=1`. Stop/timeout giết **toàn bộ process tree**.
   Artifact đi từ sandbox về repo **không bao giờ dereference symlink**.
 * **VERIFICATION** — lệnh test do **harness** chỉ định (`verification.commands`),
-  chạy trên **snapshot bất biến** (`git archive` của tree SHA; mỗi lệnh nhận một bản
-  trích mới, candidate được mount read-only), không phải trên lệnh tùy ý của agent.
-  Verdict PASS mới được commit; FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn.
+  chạy trên **snapshot bất biến** (`git archive` của tree SHA) được mount **read-only**;
+  output riêng ở `/out`. Không phải trên lệnh tùy ý của agent. Verdict PASS mới được
+  commit; FAIL/SKIP/TIMEOUT/UNKNOWN đều chặn. **Nghiệm thu không chỉ exit 0**: digest của
+  cây được so lại sau mỗi lệnh, cây bị sửa thì FAIL.
   Evidence bind candidate SHA, tree, base, branch, lệnh, exit code, log, policy rev,
   epoch, snapshot digest. Worker phải **exit 0** mới được tin.
 * **STATE** — claim và transition là compare-and-set. Worker fail, hết lượt, cancel,

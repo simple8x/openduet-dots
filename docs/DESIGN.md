@@ -240,6 +240,11 @@ exit code khác 0 vẫn được nhận, và cancel đúng lúc push. Chi tiết
 docs/EXECUTION-BOUNDARY.md mục 6b, tests/test_round3.py (đỏ trên commit trước,
 xanh trên commit này).
 
+Vòng 4 (2026-12-27) đóng ba lỗi còn sót: copy bỏ sót thư mục thường (mất cây
+repo), harness sửa được source đang test ngay trong một lệnh, và PR lỗi nhưng
+ticket vẫn DONE. Chi tiết: docs/EXECUTION-BOUNDARY.md mục 6c,
+tests/test_round4.py (đỏ trên commit trước, xanh trên commit này).
+
 ## 18. Khi nào kiến trúc này KHÔNG phù hợp
 
 - Một người làm một việc: một phiên đủ, rẻ hơn nhiều.

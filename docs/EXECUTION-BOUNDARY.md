@@ -251,6 +251,20 @@ branch-moved/base-moved đều chặn), `tests/test_git.py`
 
 ---
 
+## 6c. Vòng 4: ba lỗi còn sót
+
+| # | Lỗi | Sửa | Test |
+|---|---|---|---|
+| 1 | copy bỏ sót **thư mục** thường (`isfile` trên thư mục là false) → cây repo mất thư mục con, và copy-back xoá file gốc | `_copy_out` giữ **mọi thư mục thường**, chỉ bỏ `.git`, symlink (giữ nguyên dạng symlink) và special file; phía đích, mọi thành phần đường dẫn là symlink thì **từ chối** (`_safe_destination`), không ghi file xuyên qua symlink | `test_a_nested_directory_survives_the_copy_in_and_out` |
+| 2 | trong *một* lệnh harness, source đang test vẫn sửa được rồi tự kiểm → evidence PASS cho tree đã bị sửa | source được mount **read-only thật** (`/work` bind `ro` trong kernel sandbox); output riêng ở `/out` (`TMPDIR`/`HOME` → `/out/tmp`); **nghiệm thu không chỉ exit 0**: sau mỗi lệnh, digest của cây được so lại với digest lúc trích → cây bị sửa thì verdict FAIL | `test_a_command_cannot_rewrite_the_source_and_then_pass` |
+| 3 | PR lỗi nhưng ticket vẫn DONE, receipt `verified=true`, `pr_url` rỗng | tách **hai effect**: `receipt.push` và `receipt.pull_request`; push xong nhưng PR lỗi → trạng thái **`partial`** (không phải DONE) với receipt đầy đủ; push "thành công" mà remote không hiện SHA → **`unknown`** (không tự replay) | `test_a_failed_pull_request_leaves_the_task_partial` |
+
+Thêm: **file result của worker được đọc không theo symlink** (`O_NOFOLLOW` + phải là
+file thường trong thư mục run), vì worker ghi được vào thư mục output.
+
+Trạng thái mới `partial`: effect một phần đã áp dụng (đã push) nhưng effect thứ
+hai chưa (chưa có PR). Người dùng phải xử lý, không tự động chạy lại.
+
 ## 5. Chuỗi đầy đủ của một task code
 
     core                 worker (sandbox)              harness            remote

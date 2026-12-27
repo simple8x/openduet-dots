@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,10 @@ class WorkerRuntime:
                 if name == ".git":
                     skip.append(name)
                 elif os.path.islink(path):
+                    # A symlink is copied as a symlink, never dereferenced.
+                    continue
+                elif os.path.isdir(path):
+                    # A plain directory is always part of the tree.
                     continue
                 elif not os.path.isfile(path):
                     # A fifo, a socket or a device is never copied.
@@ -222,12 +227,33 @@ class WorkerRuntime:
         os.makedirs(dst, exist_ok=True)
         shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True, ignore=_ignore)
 
+    def _safe_destination(self, dst: str, rel: str) -> str:
+        """The destination of a file, or an empty string when the path
+        would leave the workspace.
+
+        A component of the path may be a symlink that points outside the
+        repository (a tracked symlink, for example).  Writing through it
+        would put a file somewhere else on the host, so such a path is
+        refused on both sides of the copy.
+        """
+        parts = [part for part in rel.split(os.sep) if part not in ("", ".")]
+        current = dst
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return ""
+        target = os.path.join(dst, *parts) if parts else dst
+        if os.path.islink(target):
+            return ""
+        return target
+
     def _copy_back(self, src: str, dst: str, ticket_id: str = "") -> None:
         # Sync the workspace of the agent back into the git workspace.
         # The .git directory of the destination is never touched.
         # Nothing that is not a plain file inside the workspace crosses
         # this way: a symlink is never dereferenced (its target can be a
-        # host secret) and a special file is never copied.
+        # host secret), a special file is never copied and no path is
+        # written through a symlink of the destination.
         os.makedirs(dst, exist_ok=True)
         wanted = set()
         for root, dirs, files in os.walk(src, followlinks=False):
@@ -243,7 +269,10 @@ class WorkerRuntime:
                 keep.append(name)
             dirs[:] = keep
             rel = os.path.relpath(root, src)
-            target_dir = os.path.join(dst, rel) if rel != "." else dst
+            target_dir = self._safe_destination(dst, rel) if rel != "." else dst
+            if not target_dir:
+                self._refuse(ticket_id, os.path.join(root, rel), "the destination is a symlink")
+                continue
             os.makedirs(target_dir, exist_ok=True)
             for name in files:
                 source = os.path.join(root, name)
@@ -257,9 +286,13 @@ class WorkerRuntime:
                 if not self._is_inside(source, src):
                     self._refuse(ticket_id, source, "outside the workspace")
                     continue
+                target = self._safe_destination(dst, key)
+                if not target:
+                    self._refuse(ticket_id, source, "the destination is a symlink")
+                    continue
                 wanted.add(key)
-                shutil.copy2(source, os.path.join(target_dir, name), follow_symlinks=False)
-        for root, dirs, files in os.walk(dst):
+                shutil.copy2(source, target, follow_symlinks=False)
+        for root, dirs, files in os.walk(dst, followlinks=False):
             dirs[:] = [d for d in dirs if d != ".git"]
             rel = os.path.relpath(root, dst)
             for name in files:
@@ -422,15 +455,10 @@ class WorkerRuntime:
 
         # The result file lives in the run directory, not in the sandbox:
         # the sandbox wrote it to /out, which is the run directory.
-        if not os.path.exists(result_path):
-            return {"ok": False, "error": "the worker produced no result"}
-        try:
-            with open(result_path, "r", encoding="utf-8") as fh:
-                result = json.load(fh)
-        except Exception as exc:
-            return {"ok": False, "error": "the worker result is corrupt: " + str(exc)[:200]}
-        if not isinstance(result, dict):
-            return {"ok": False, "error": "the worker result is not an object"}
+        read = self._read_result(result_path, run_dir)
+        if not read.get("ok"):
+            return {"ok": False, "error": read.get("error", "the worker produced no result")}
+        result = read["result"]
         if result.get("status") != "done":
             reason = result.get("summary") or "the agent did not finish"
             if result.get("failed_commands"):
@@ -439,6 +467,48 @@ class WorkerRuntime:
                 ) + ")"
             return {"ok": False, "error": reason}
         return {"ok": True, "result": result}
+
+    def _read_result(self, path: str, root: str) -> Dict[str, Any]:
+        """Read the result of the worker without following a symlink.
+
+        The worker can write in the output directory of the run, so the
+        file it leaves there can be a link to something else on the host.
+        The result is only accepted when it is a plain file inside the
+        run directory.
+        """
+        try:
+            real = os.path.realpath(path)
+            base = os.path.realpath(root)
+        except OSError:
+            return {"ok": False, "error": "the result path could not be resolved"}
+        if real != base and not real.startswith(base + os.sep):
+            return {"ok": False, "error": "the result file is outside the run directory"}
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            handle = os.open(path, flags)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error": "the result file could not be opened: " + str(exc)[:120],
+            }
+        try:
+            info = os.fstat(handle)
+            if not stat.S_ISREG(info.st_mode):
+                return {"ok": False, "error": "the result file is not a regular file"}
+            with os.fdopen(handle, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            return {"ok": False, "error": "the worker result is corrupt: " + str(exc)[:200]}
+        finally:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "the worker result is not an object"}
+        return {"ok": True, "result": data}
 
     def _record_run(self, ticket_id: str, phase: str, run: Any) -> None:
         def _w(conn):
@@ -607,35 +677,65 @@ class WorkerRuntime:
         # The exact tested sha is pushed, never the name of a branch that
         # could have moved in the meantime.
         push = git.push_exact(ticket_id, candidate_sha, branch)
-        if not push.get("ok"):
-            self._fail(ticket, None, "the push failed: " + push.get("error", ""))
-            return {"ok": False, "error": push.get("error", "")}
-
         remote = git.remote_sha(ticket_id, branch)
-        receipt = {
+        receipt: Dict[str, Any] = {
             "pushed_sha": candidate_sha,
             "remote_sha": remote,
             "branch": branch,
             "pr_url": "",
+            "pr_ok": False,
+            "pr_error": "",
             "verified": remote == candidate_sha,
+            "push": {
+                "sha": candidate_sha,
+                "remote_sha": remote,
+                "verified": remote == candidate_sha,
+                "error": push.get("error", "") if not push.get("ok") else "",
+            },
+            "pull_request": {"requested": False, "ok": False, "url": "", "error": ""},
             "at": now(),
         }
         if remote != candidate_sha:
-            # The effect happened but it cannot be verified: the receipt
-            # says so and the task is not done.
-            self._write_receipt(ticket_id, receipt)
-            self._fail(
-                ticket, None,
-                "the push could not be verified on the remote: expected " + candidate_sha + ", found " + remote,
-            )
-            return {"ok": False, "error": "the remote does not show the pushed sha"}
+            if push.get("ok"):
+                # The push said it worked but the remote does not show
+                # it: the outcome is not known, a human has to look.
+                receipt["push"]["error"] = (
+                    "the push reported success but the remote does not show the sha"
+                )
+                self._settle(ticket_id, st.UNKNOWN, receipt, receipt["push"]["error"])
+                return {"ok": False, "error": "the outcome of the push is unknown"}
+            # The push failed and the remote does not show our sha: the
+            # effect was not applied.
+            self._settle(ticket_id, st.FAILED, receipt, "the push failed: " + push.get("error", ""))
+            return {"ok": False, "error": push.get("error", "")}
 
-        pr: Dict[str, Any] = {}
+        # The push is applied and verified on the remote.
         if self.system_ref.settings().get("approval", {}).get("require_for_pull_request", True):
             title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
             body = (ticket.get("result", "") or "")[:3000] + "\n\n---\nEvidence: " + ticket.get("evidence_id", "")
             pr = git.open_pull_request(ticket_id, branch, title, body)
-        receipt["pr_url"] = pr.get("url", "")
+            receipt["pull_request"] = {
+                "requested": True,
+                "ok": bool(pr.get("ok")),
+                "url": pr.get("url", ""),
+                "error": pr.get("error", ""),
+            }
+        else:
+            receipt["pull_request"] = {"requested": False, "ok": True, "url": "", "error": ""}
+        receipt["pr_url"] = receipt["pull_request"]["url"]
+        receipt["pr_ok"] = receipt["pull_request"]["ok"]
+        receipt["pr_error"] = receipt["pull_request"]["error"]
+
+        if not receipt["pull_request"]["ok"]:
+            # The push is on the remote but the pull request is missing.
+            # The task is not done: half of the effect is applied.
+            error = (
+                "the push succeeded but the pull request failed: "
+                + (receipt["pr_error"] or "the provider did not confirm the pull request")
+            )
+            self._settle(ticket_id, st.PARTIAL, receipt, error)
+            self._report_effect(ticket_id, "Pushed " + candidate_sha[:12] + " but the pull request failed: " + error, receipt, st.PARTIAL)
+            return {"ok": False, "error": error}
 
         # The state change and the receipt are one transaction: a task is
         # only done when its verified receipt is on the record.
@@ -658,11 +758,28 @@ class WorkerRuntime:
         if worker:
             self.report_result(
                 worker["id"],
-                "Pushed " + candidate_sha[:12] + " to " + branch + ". " + (pr.get("url") or ""),
-                [{"path": candidate_sha, "kind": "commit"}, {"path": pr.get("url", ""), "kind": "pull_request"}],
+                "Pushed " + candidate_sha[:12] + " to " + branch + ". " + receipt["pr_url"],
+                [{"path": candidate_sha, "kind": "commit"}, {"path": receipt["pr_url"], "kind": "pull_request"}],
                 receipt,
             )
         return {"ok": True, "status": st.DONE, "receipt": receipt}
+
+    def _report_effect(self, ticket_id: str, summary: str, receipt: Dict[str, Any], status: str) -> None:
+        """Tell the human about an effect that was applied but did not
+        finish: the push is on the remote, the pull request is not."""
+        worker = self.engine.row("SELECT * FROM workers WHERE ticket_id=?", (ticket_id,))
+        if not worker:
+            return
+        artifacts = []
+        if receipt.get("pushed_sha"):
+            artifacts.append({"path": receipt["pushed_sha"], "kind": "commit"})
+        self.report_result(
+            worker["id"],
+            summary,
+            artifacts,
+            receipt,
+            report_status=status,
+        )
 
     def _check_dispatch(self, ticket: Dict[str, Any], approval: Dict[str, Any]) -> str:
         """Every reason to refuse the push, checked at the boundary."""
@@ -730,6 +847,7 @@ class WorkerRuntime:
         artifacts: Optional[List[Dict[str, Any]]] = None,
         extra: Optional[Dict[str, Any]] = None,
         state: Optional[str] = None,
+        report_status: str = "done",
     ) -> Dict[str, Any]:
         extra = extra or {}
         ticket_id = None
@@ -741,8 +859,8 @@ class WorkerRuntime:
 
         def _w(conn):
             conn.execute(
-                "UPDATE workers SET status='done', last_progress=?, heartbeat_at=? WHERE id=?",
-                (now(), now(), worker_id),
+                "UPDATE workers SET status=?, last_progress=?, heartbeat_at=? WHERE id=?",
+                (report_status, now(), now(), worker_id),
             )
             if state:
                 conn.execute(
@@ -770,7 +888,7 @@ class WorkerRuntime:
                 {
                     "ticket_id": ticket_id,
                     "worker_id": worker_id,
-                    "status": "done",
+                    "status": report_status,
                     "summary": summary,
                     "artifacts": artifacts or [],
                     "pr_url": extra.get("pr_url", ""),
@@ -789,6 +907,28 @@ class WorkerRuntime:
                 (dumps(receipt), now(), ticket_id),
             )
         )
+
+    def _settle(self, ticket_id: str, status: str, receipt: Dict[str, Any], error: str = "") -> bool:
+        """Write the receipt and the new state in one transaction.
+
+        Every effect that was applied is on the record, whatever the
+        outcome of the task is.
+        """
+        fields: Dict[str, Any] = {"effect_receipt": dumps(receipt)}
+        if error:
+            fields["error"] = error[:800]
+        settled = self.system_ref.state.transition(
+            ticket_id, status, from_states=(st.DISPATCHING,), actor="core", **fields
+        )
+        if not settled:
+            self._write_receipt(ticket_id, receipt)
+            self.engine.write(
+                lambda conn: self.engine.log(
+                    conn, "core", "dispatch.state_conflict",
+                    {"ticket": ticket_id, "status": status},
+                )
+            )
+        return settled
 
     def _fail(self, ticket: Dict[str, Any], worker_id: Optional[str], error: str) -> None:
         ticket_id = ticket["id"]

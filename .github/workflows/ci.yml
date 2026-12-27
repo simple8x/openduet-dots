@@ -89,6 +89,41 @@ jobs:
       - name: The fix must make them pass
         run: python3 -m unittest tests.test_round3 -v
 
+  round-4-regressions:
+    name: the round four defects fail before the fix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the tools the sandbox needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends uidmap bubblewrap
+      - name: The commit before the fix must fail them
+        run: |
+          set +e
+          ROUND4=$(git log --diff-filter=A --format=%H -1 -- tests/test_round4.py)
+          BEFORE="${ROUND4}^"
+          echo "the defects live in ${BEFORE}"
+          git worktree add --detach ../before "${BEFORE}"
+          cp tests/test_round4.py ../before/tests/test_round4.py
+          (cd ../before && python3 -m unittest tests.test_round4 -v) 2>&1 | tee before.log
+          set -e
+          for name in \\
+            test_a_nested_directory_survives_the_copy_in_and_out \\
+            test_a_command_cannot_rewrite_the_source_and_then_pass \\
+            test_a_failed_pull_request_leaves_the_task_partial
+          do
+            grep -q "FAIL: .*$name" before.log || { echo "MISSING REGRESSION: $name"; exit 1; }
+          done
+          echo "all three round four regressions reproduce before the fix"
+      - name: The fix must make them pass
+        run: python3 -m unittest tests.test_round4 -v
+
   in-docker:
     name: the same suite inside a container
     runs-on: ubuntu-latest

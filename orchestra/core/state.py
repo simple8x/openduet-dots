@@ -12,6 +12,7 @@ States:
     failed            it failed for a known reason
     cancelled         a human stopped it
     unknown           the outcome is not known: never replayed automatically
+    partial           one effect was applied and the other one failed
 
 Two rules that matter:
 
@@ -37,8 +38,9 @@ DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"
 UNKNOWN = "unknown"
+PARTIAL = "partial"
 
-TERMINAL = (DONE, FAILED, CANCELLED, UNKNOWN)
+TERMINAL = (DONE, FAILED, CANCELLED, UNKNOWN, PARTIAL)
 
 ALLOWED: Dict[str, Tuple[str, ...]] = {
     QUEUED: (CLAIMED, CANCELLED, FAILED),
@@ -46,11 +48,14 @@ ALLOWED: Dict[str, Tuple[str, ...]] = {
     RUNNING: (VERIFYING, AWAITING_APPROVAL, FAILED, CANCELLED, UNKNOWN),
     VERIFYING: (AWAITING_APPROVAL, FAILED, CANCELLED, UNKNOWN),
     AWAITING_APPROVAL: (DISPATCHING, FAILED, CANCELLED, UNKNOWN),
-    DISPATCHING: (DONE, FAILED, UNKNOWN),
+    DISPATCHING: (DONE, FAILED, UNKNOWN, PARTIAL),
     DONE: (),
     FAILED: (QUEUED,),
     CANCELLED: (),
     UNKNOWN: (QUEUED,),
+    # The push is on the remote but the pull request is missing: the
+    # effect is half applied, so the task is neither done nor failed.
+    PARTIAL: (QUEUED,),
 }
 
 
