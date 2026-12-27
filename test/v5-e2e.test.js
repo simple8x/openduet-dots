@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { PIN, git, tmp, makeRepo, worktreeOf, until, boot } = require('../testlib/e2e');
+const GF = require('../testlib/ghfake');
 const OPT = { timeout: 60000 };
 
 test('v5 e2e: xác thực, chống CSRF, OPENDUET_TRUST_LOCAL không còn tác dụng, body quá lớn bị chặn', OPT, async () => {
@@ -190,9 +191,11 @@ test('v5 e2e: Dừng tất cả dừng việc đang chạy và chặn việc m�
 });
 
 test('v5 e2e: PR là outbound: không bao giờ tự làm, chỉ chạy khi bạn chọn; tiến trình con không nhận OPENDUET_*', OPT, async () => {
-  const s = await boot(); const repo = makeRepo(); const remote = tmp('od5-remote-');
-  git(remote, 'init', '-q', '--bare'); git(repo, 'remote', 'add', 'origin', remote);
-  fs.writeFileSync(path.join(s.dir, 'fakebin', 'gh'), '#!/bin/sh\necho "$@" > "$HOME/gh.args"\necho https://github.com/x/y/pull/9\n', { mode: 0o755 });
+  // v5.4.5: PR cần repo GitHub đích suy từ URL remote đã duyệt: remote dạng GitHub chuyển hướng sang bare cục bộ (insteadOf);
+  // gh giả (testlib/ghfake) trả JSON cho pr view/list như gh thật, ghi lại lời gọi vào fakebin/calls.
+  const s = await boot(); const repo = makeRepo();
+  git(repo, 'remote', 'add', 'origin', GF.ghBare(repo, git));
+  const ghDir = GF.writeFakeGh(path.join(s.dir, 'fakebin'), path.join(path.dirname(s.dir), 'home', 'ghfake')); const ghCalls = path.join(ghDir, 'calls');
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt && ! env | grep OPENDUET_' });
   await s.req('POST', '/api/memory/rules', { class: 'shared', mode: 'allow' });
   let t = await s.wait((await s.say('/work Việc PR')).json.taskId, ['needs_you', 'done']);
@@ -203,12 +206,12 @@ test('v5 e2e: PR là outbound: không bao giờ tự làm, chỉ chạy khi bạ
   git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main'); // v5.4.3: PR chỉ khi commit gốc trên remote đã xác minh (= commit gốc đã test)
   t = await s.wait((await s.say('/work Việc PR 2')).json.taskId, ['needs_you']);
   assert.ok(t.question.options.some((o) => o.id === 'pr'));
-  assert.ok(!fs.existsSync(path.join(path.dirname(s.dir), 'home', 'gh.args')), 'chưa gọi gh trước khi bạn chọn');
+  assert.ok(!fs.existsSync(ghCalls), 'chưa gọi gh trước khi bạn chọn');
   const r = await s.answer(t, 'pr');
   assert.equal(r.status, 200, r.text);
   t = await s.wait(t.id, ['done']);
   assert.match(t.result, /pull\/9/);
-  assert.match(fs.readFileSync(path.join(path.dirname(s.dir), 'home', 'gh.args'), 'utf8'), /--base main/);
+  assert.match(fs.readFileSync(ghCalls, 'utf8'), /pr create --repo rv\/\S+ .*--base main/);
 });
 
 let bwrap = false;

@@ -326,9 +326,9 @@ test('audit strict: legacy unisolated approve/retry/resume never start a writer'
 test('audit B4 e2e: kill server after local fake PR side effect, restart and new idempotency key cannot replay approval', { ...OPT, skip: IS_ROOT && 'run as nonroot' }, async () => {
   // v5.4.3: PR cần bằng chứng đủ (test trên nguồn chỉ đọc -> cần sandbox) và commit gốc trên remote đã xác minh.
   const s = await boot();
-  const repo = makeRepo(), remote = tmp();
-  G(remote, 'init', '-q', '--bare');
-  G(repo, 'remote', 'add', 'origin', remote);
+  // v5.4.5: PR cần repo GitHub đích suy từ URL remote đã duyệt: remote dạng GitHub chuyển hướng sang bare cục bộ (insteadOf).
+  const repo = makeRepo(); const ghUrl = require('../testlib/ghfake').ghBare(repo, G); const remote = require('../testlib/ghfake').pathOf(ghUrl);
+  G(repo, 'remote', 'add', 'origin', ghUrl);
   G(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   const marker = path.join(tmp(), 'pr-pid');
   fs.writeFileSync(path.join(s.bin, 'gh'), `#!/bin/sh

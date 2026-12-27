@@ -16,6 +16,12 @@ const T = require('./tasks');
 const TS = require('./taskspec');
 
 const TERMINAL = (t) => t.state === 'done' || (t.state === 'stopped' && Boolean(t.outcome));
+// v5.4.5: việc con có tác động chưa có kết quả cuối (đang chạy, không rõ, hoặc đã yêu cầu huỷ mà chưa biết kết quả).
+const EFFECT_PENDING = (t) => t.cancel === 'CANCEL_REQUESTED' || Boolean(t.effectInFlight) || Boolean(t.effect && ['DISPATCHED', 'UNKNOWN'].includes(t.effect.state));
+// Việc con đã có tác động thật (merge/PR đã xác nhận, hoặc đã push một phần).
+const EFFECT_HAPPENED = (t) => Boolean(t.effect && ['CONFIRMED', 'PARTIAL'].includes(t.effect.state)) || t.outcome === 'partial';
+// Mục tiêu đã đóng nhưng kết quả chưa cuối (còn việc con chờ kết quả tác động): vẫn phải tính lại khi việc con xong.
+const NEEDS_FINAL = (p) => p.closed && (p.state === 'working' || p.cancel === 'CANCEL_REQUESTED' || p.outcome === 'unknown');
 
 class Goals {
   constructor({ getTasks, getTask, worker, onChange, journal, git = null }) {
@@ -62,6 +68,8 @@ class Goals {
     this.ticking = true;
     try {
       for (const parent of this.getTasks().filter((t) => t.kind === 'goal' && !t.closed && (!TERMINAL(t) || this.childrenOf(t).some((c) => !TERMINAL(c))))) this.step(parent);
+      // v5.4.5 (RV-5): mục tiêu đã dừng không khởi chạy gì nữa, nhưng vẫn tổng hợp lại khi việc con có kết quả tác động cuối.
+      for (const parent of this.getTasks().filter((t) => t.kind === 'goal' && NEEDS_FINAL(t))) this.aggregate(parent, this.childrenOf(parent));
     } finally { this.ticking = false; }
   }
 
@@ -96,13 +104,20 @@ class Goals {
     for (const c of this.childrenOf(parent)) {
       // v5.4.4: tác động (merge/PR) đang chạy hay chưa rõ kết quả: chỉ YÊU CẦU huỷ (CANCEL_REQUESTED). Kết quả cuối theo sổ
       // hiệu ứng: chưa xảy ra -> CANCELLED; đã xảy ra -> giữ kết quả thật; không rõ -> UNKNOWN chờ đối soát.
-      if (c.effectInFlight || (c.effect && ['DISPATCHED', 'UNKNOWN'].includes(c.effect.state))) {
+      if (EFFECT_PENDING(c)) {
         c.cancel = 'CANCEL_REQUESTED';
         T.addUpdate(c, 'Mục tiêu đã dừng: đã yêu cầu huỷ; tác động đang chạy, chờ kết quả thật trước khi báo.');
         this.onChange(c);
         continue;
       }
       if (TERMINAL(c)) continue;
+      // v5.4.5: đã push (PARTIAL), đang chờ duyệt tạo PR: dừng không làm tiếp, nhưng giữ sự thật là đã có tác động.
+      if (c.effect?.state === 'PARTIAL') {
+        Object.assign(c, { state: 'done', outcome: 'partial', cancel: 'CANCEL_TOO_LATE', question: null, finishedAt: c.finishedAt || T.nowIso(), result: 'Đã push nhánh lên remote trước khi mục tiêu dừng; không tạo PR.' });
+        T.addUpdate(c, c.result);
+        this.onChange(c);
+        continue;
+      }
       if (c.autoPending) c.autoPending = false; // tự merge chưa dispatch: huỷ được ngay
       if (c.state === 'working') this.worker.stop(c);
       Object.assign(c, { state: c.state === 'working' ? c.state : 'done', outcome: 'cancelled', cancel: 'CANCELLED', question: null, finishedAt: c.finishedAt || T.nowIso() });
@@ -136,29 +151,49 @@ class Goals {
     this.aggregate(parent, kids);
   }
 
+  // v5.4.5 (RV-4/RV-5): tổng hợp theo trạng thái TÁC ĐỘNG thật của việc con, không chỉ theo cờ đã đóng:
+  // - còn việc con chờ kết quả tác động (CANCEL_REQUESTED, DISPATCHED, UNKNOWN): cha KHÔNG CANCELLED; cha CANCEL_REQUESTED
+  //   (khi đã dừng), kết cục unknown nếu có con không rõ, còn không thì đang chờ;
+  // - mục tiêu đã dừng mà có con đã có tác động (CONFIRMED / PARTIAL): cha không báo "đã huỷ" che tác động đó;
+  // - mục tiêu đã dừng vẫn được tính lại khi con xong (tick gọi lại), không kẹt "working".
   aggregate(parent, kids) {
-    const before = `${parent.state}/${parent.outcome}`;
+    const before = `${parent.state}/${parent.outcome}/${parent.cancel || ''}`;
     const waiting = kids.filter((k) => k.state === 'needs_you');
-    if (kids.length && kids.every(TERMINAL)) {
+    const pending = kids.filter(EFFECT_PENDING);
+    const unknownKids = kids.filter((k) => k.outcome === 'unknown' || k.effect?.state === 'UNKNOWN');
+    if (parent.closed && pending.length) {
+      parent.cancel = 'CANCEL_REQUESTED';
+      parent.outcome = unknownKids.length ? 'unknown' : null;
+      parent.state = unknownKids.length ? 'stopped' : 'working';
+      parent.blocked = { code: 'goal_cancel_pending', reason: `Mục tiêu đã dừng; ${pending.length} việc con có tác động chưa rõ kết quả cuối (${unknownKids.length ? 'cần đối soát' : 'đang chạy'}). Chưa báo đã huỷ.` };
+      parent.finishedAt = null;
+      parent.result = parent.blocked.reason;
+      parent.waitingOn = waiting.map((k) => k.id);
+    } else if (kids.length && kids.every(TERMINAL)) {
       const outs = kids.map((k) => k.outcome || 'unknown');
-      const outcome = outs.every((o) => o === 'done') ? 'done' : outs.includes('unknown') ? 'unknown' : outs.includes('failed') ? 'failed' : outs.includes('blocked') ? 'blocked' : 'cancelled';
-      parent.outcome = parent.closed && outcome !== 'done' ? 'cancelled' : outcome;
-      parent.state = parent.outcome === 'done' ? 'done' : 'stopped';
-      parent.blocked = parent.outcome === 'done' ? null : { code: `goal_${outcome}`, reason: `Mục tiêu chưa xong: ${outs.filter((o) => o !== 'done').length}/${kids.length} việc con không xong (${[...new Set(outs.filter((o) => o !== 'done'))].join(', ')}).` };
+      const happened = kids.filter(EFFECT_HAPPENED);
+      let outcome = outs.every((o) => o === 'done') ? 'done' : outs.includes('unknown') ? 'unknown' : outs.includes('failed') ? 'failed' : outs.includes('blocked') ? 'blocked' : outs.includes('partial') ? 'partial' : 'cancelled';
+      if (parent.closed && !['done', 'unknown'].includes(outcome)) outcome = happened.length ? 'partial' : 'cancelled';
+      parent.outcome = outcome;
+      if (parent.closed) parent.cancel = happened.length ? 'CANCEL_TOO_LATE' : (outcome === 'done' ? 'CANCEL_TOO_LATE' : 'CANCELLED');
+      parent.state = outcome === 'done' ? 'done' : 'stopped';
+      const effects = happened.map((k) => `"${k.title || k.objective || k.id}" (${k.effect?.action === 'pr' ? (k.effect.state === 'PARTIAL' || k.outcome === 'partial' ? 'đã push, chưa có PR' : 'đã tạo PR') : k.effect?.action === 'merge' ? 'đã merge' : 'đã thực hiện'})`);
+      const stoppedNote = parent.closed && happened.length ? ` Mục tiêu đã dừng, nhưng ${happened.length} việc con đã có tác động trước khi dừng: ${effects.join(', ')}.` : '';
+      parent.blocked = outcome === 'done' ? null : { code: `goal_${outcome}`, reason: `Mục tiêu chưa xong: ${outs.filter((o) => o !== 'done').length}/${kids.length} việc con không xong (${[...new Set(outs.filter((o) => o !== 'done'))].join(', ')}).${stoppedNote}` };
       parent.finishedAt = parent.finishedAt || T.nowIso();
-      parent.result = outcome === 'done' ? `Xong ${kids.length}/${kids.length} việc con.` : parent.blocked.reason;
+      parent.result = outcome === 'done' ? `Xong ${kids.length}/${kids.length} việc con.${stoppedNote}` : parent.blocked.reason;
     } else {
       parent.state = 'working';
       parent.outcome = null;
       parent.blocked = null; parent.finishedAt = null;
       parent.waitingOn = waiting.map((k) => k.id);
     }
-    if (`${parent.state}/${parent.outcome}` !== before) {
-      T.addUpdate(parent, parent.state === 'working' ? (waiting.length ? `${waiting.length} việc con chờ bạn; việc độc lập khác vẫn chạy.` : 'Đang làm các việc con.') : parent.result);
-      this.journal?.append({ type: 'goal', taskId: parent.id, decision: parent.outcome || 'working' });
+    if (`${parent.state}/${parent.outcome}/${parent.cancel || ''}` !== before) {
+      T.addUpdate(parent, parent.state === 'working' && !parent.closed ? (waiting.length ? `${waiting.length} việc con chờ bạn; việc độc lập khác vẫn chạy.` : 'Đang làm các việc con.') : parent.result);
+      this.journal?.append({ type: 'goal', taskId: parent.id, decision: parent.outcome || (parent.cancel === 'CANCEL_REQUESTED' ? 'cancel_requested' : 'working') });
       this.onChange(parent);
     }
   }
 }
 
-module.exports = { Goals, TERMINAL };
+module.exports = { Goals, TERMINAL, EFFECT_PENDING, EFFECT_HAPPENED };

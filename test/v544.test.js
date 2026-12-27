@@ -17,25 +17,13 @@ const G = require('../core/git');
 const E = require('../orchestrator');
 const { tmp, makeRepo, git } = require('../testlib/e2e');
 
-// gh giả, điều khiển bằng file (env của tiến trình con bị lọc): mode = ok | fail | wait. "pr list" trả URL khi đã tạo.
-function fakeGh() {
-  const dir = tmp('od544-gh-');
-  const ctl = path.join(dir, 'ctl');
-  fs.writeFileSync(ctl, 'ok');
-  const sh = `#!/bin/sh
-D=${JSON.stringify(dir)}
-echo "$@" >> "$D/calls"
-M=$(cat "$D/ctl")
-if [ "$1" = pr ] && [ "$2" = list ]; then if [ -f "$D/created" ]; then cat "$D/created"; fi; exit 0; fi
-if [ "$M" = wait ]; then touch "$D/waiting"; n=0; while [ ! -f "$D/go" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; fi
-if [ "$M" = fail ]; then echo "gh: lỗi mạng giả" >&2; exit 1; fi
-echo https://github.com/x/y/pull/9 > "$D/created"; echo https://github.com/x/y/pull/9`;
-  fs.writeFileSync(path.join(dir, 'gh'), sh, { mode: 0o755 });
-  if (!process.env.PATH.split(':').includes(dir)) process.env.PATH = `${dir}:${process.env.PATH}`;
-  return { dir, mode: (m) => fs.writeFileSync(ctl, m), calls: () => (fs.existsSync(path.join(dir, 'calls')) ? fs.readFileSync(path.join(dir, 'calls'), 'utf8') : ''), go: () => fs.writeFileSync(path.join(dir, 'go'), '1'), waiting: () => fs.existsSync(path.join(dir, 'waiting')) };
-}
-const bare = (base) => { const d = tmp('od544-remote-'); git(d, 'init', '-q', '--bare'); git(base, 'push', '-q', d, 'main:refs/heads/main'); return d; };
-const remoteRef = (remote, ref) => { try { return git(remote, 'rev-parse', '--verify', '-q', ref); } catch { return null; } };
+// v5.4.5: gh giả và remote dùng chung testlib/ghfake.js. gh giả trả JSON cho pr view/list như gh thật; remote là URL dạng
+// GitHub chuyển hướng sang bare cục bộ (url.insteadOf), vì PR giờ cần repo GitHub đích suy từ URL remote đã duyệt (trước đây
+// remote là đường dẫn cục bộ: các test PR "không push" pass vì lý do khác, nay đo đúng đường push thật).
+const GF = require('../testlib/ghfake');
+const fakeGh = () => GF.fakeGh('od544-gh-');
+const bare = (base) => GF.ghBare(base, git);
+const remoteRef = (remote, ref) => { try { return git(GF.pathOf(remote), 'rev-parse', '--verify', '-q', ref); } catch { return null; } };
 
 // Một việc /work đã test + review trên git thật, đang chờ bạn quyết Merge/PR.
 function world({ engineWrap = (e) => e, rules = [{ class: 'shared', mode: 'allow' }], autoRule = false } = {}) {
@@ -87,7 +75,7 @@ test('v5.4.4 P1 (biên dispatch): remote đổi giữa lúc duyệt và lúc pus
   const A = bare(w.repo); const B = bare(w.repo);
   git(w.repo, 'remote', 'add', 'origin', A);
   const binding = E.effectBinding ? E.effectBinding(w.run) : null;
-  assert.ok(binding && binding.remote && binding.remote.display === A && binding.remote.pushHash, 'binding gắn URL push của remote lúc duyệt (mã băm + dạng che)');
+  assert.ok(binding && binding.remote && binding.remote.display === GF.pathOf(A) && binding.remote.pushHash && binding.remote.repo === GF.slugOf(A), 'binding gắn URL push thật của remote lúc duyệt (mã băm + dạng che; URL sau insteadOf) và repo GitHub đích');
   git(w.repo, 'remote', 'set-url', 'origin', B);
   await assert.rejects(() => w.orch.openPr(w.run, binding), (e) => e.code === 'stale_target' && e.applied === false);
   assert.equal(remoteRef(B, `refs/heads/${w.run.branchName}`), null);
@@ -145,7 +133,7 @@ test('v5.4.4 P3 (partial effect): push thật thành công, gh lỗi -> không p
   assert.equal(w.task.effect?.phase, 'pushed', 'ghi nhận bước push đã xảy ra');
   assert.ok(!w.task.question || !w.task.question.options.some((o) => o.id === 'pr'), 'không hỏi PR lại');
   // Đối soát: gh (giả) cho biết PR đã tồn tại -> CONFIRMED (không tạo PR lần 2).
-  fs.writeFileSync(path.join(gh.dir, 'created'), 'https://github.com/x/y/pull/9\n');
+  gh.seed({ repo: GF.slugOf(A), base: 'main', head: w.run.branchName });
   const creates = (gh.calls().match(/pr create/g) || []).length;
   const rec = await w.worker.reconcile(w.task);
   assert.equal(rec.state, 'CONFIRMED', JSON.stringify(rec));

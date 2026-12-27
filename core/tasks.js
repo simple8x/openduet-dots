@@ -7,7 +7,7 @@ const { scrubSecrets } = require('../redact');
 // v5.4: queued = việc con chờ việc nó phụ thuộc. Kết cục (outcome) tách khỏi trạng thái: done | failed | cancelled | blocked | unknown.
 const STATES = ['proposed', 'queued', 'working', 'needs_you', 'stopped', 'done'];
 const KINDS = ['work', 'fix', 'ask', 'research', 'goal'];
-const OUTCOMES = ['done', 'failed', 'cancelled', 'blocked', 'unknown'];
+const OUTCOMES = ['done', 'failed', 'cancelled', 'blocked', 'unknown', 'partial']; // v5.4.5 partial: đã có một phần tác động (vd đã push, chưa có PR)
 // v5.4: ci = việc tự sửa lỗi CI khi bạn đã cấp quyền cho repo (ciAutofix). Như schedule: chỉ làm việc đảo ngược được.
 const ORIGINS = ['user', 'schedule', 'checkin', 'ci'];
 
@@ -171,12 +171,13 @@ function setQuestion(task, q) {
 // Bản gửi ra trình duyệt: bỏ đối tượng run nội bộ, lọc bí mật trong mọi chuỗi do agent sinh ra.
 // v5.4.4 (GAP-S1): MỘT trạng thái vòng đời, suy ra từ các trường sẵn có (không lưu riêng, nên không lệch nhau). Chuyển trạng thái
 // do harness đo (bằng chứng, sổ hiệu ứng), không do lời agent. Thứ tự kiểm = độ ưu tiên (trạng thái khoá đứng trước).
-const LIFECYCLE = ['QUEUED', 'WORKING', 'PAUSED', 'NEEDS_INPUT', 'VERIFIED', 'AWAITING_APPROVAL', 'DISPATCHED', 'CONFIRMED', 'UNKNOWN', 'CANCEL_REQUESTED', 'CANCELLED', 'FAILED', 'BLOCKED', 'DONE'];
+const LIFECYCLE = ['QUEUED', 'WORKING', 'PAUSED', 'NEEDS_INPUT', 'VERIFIED', 'AWAITING_APPROVAL', 'DISPATCHED', 'CONFIRMED', 'PARTIAL', 'UNKNOWN', 'CANCEL_REQUESTED', 'CANCELLED', 'FAILED', 'BLOCKED', 'DONE'];
 function lifecycleOf(t, { paused = false } = {}) {
   const e = t.effect;
   if (t.cancel === 'CANCEL_REQUESTED') return 'CANCEL_REQUESTED';
   if (e?.state === 'DISPATCHED') return 'DISPATCHED';
   if (e?.state === 'UNKNOWN' || t.outcome === 'unknown') return 'UNKNOWN';
+  if (e?.state === 'PARTIAL' || t.outcome === 'partial') return 'PARTIAL'; // v5.4.5: đã push, chưa có PR: không bao giờ là chưa tác dụng
   if (e?.state === 'CONFIRMED' && t.state === 'done') return 'CONFIRMED';
   if (t.cancel === 'CANCELLED' || t.outcome === 'cancelled') return 'CANCELLED';
   if (t.state === 'done') return t.outcome === 'failed' ? 'FAILED' : 'DONE';

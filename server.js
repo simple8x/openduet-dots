@@ -550,7 +550,7 @@ async function handleWrite(method, pathname, body) {
     if (op === 'stop') { if (!worker.stop(task)) throw httpError(409, 'Việc này không đang chạy.'); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'resume') { worker.resume(task, String(body.note || '').trim()); return ok(); }
     // v5.4.4: đối soát tác động UNKNOWN: chỉ đo (repo gốc, remote đã duyệt, gh pr list chỉ đọc), không chạy lại tác động.
-    if (op === 'reconcile') { const r = await worker.reconcile(task); journal.append({ type: 'reconcile', taskId: task.id, by: 'user', decision: String(r.state || 'none').toLowerCase() }); return ok({ state: r.state, changed: r.changed }); }
+    if (op === 'reconcile') { const r = await worker.reconcile(task); journal.append({ type: 'reconcile', taskId: task.id, by: 'user', decision: String(r.state || 'none').toLowerCase() }); if (r.code === 'effect_in_flight') return ok({ error: 'Tác động đang chạy; chờ kết quả rồi mới đối soát.', code: 'effect_in_flight', state: r.state }, 409); return ok({ state: r.state, changed: r.changed }); }
     if (op === 'accept' || op === 'dismiss') {
       if (task.state !== 'proposed') throw httpError(409, 'Đây không phải gợi ý đang chờ.');
       journal.append({ type: op, taskId: task.id, by: 'user' });

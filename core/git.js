@@ -43,6 +43,12 @@ function isAncestor(cwd, a, b) {
   if (!realDir(cwd) || !/^[0-9a-f]{7,64}$/.test(String(a)) || !/^[0-9a-f]{7,64}$/.test(String(b))) return false;
   try { git(cwd, ['merge-base', '--is-ancestor', a, b]); return true; } catch { return false; }
 }
+// v5.4.5 (RV-3): đo ba trạng thái cho ĐỐI SOÁT: true (exit 0), false (exit 1, chắc chắn không phải tổ tiên), null (mọi lỗi
+// khác: không đo được). isAncestor ở trên vẫn fail closed cho kiểm TRƯỚC tác động; đối soát thì lỗi đọc không được thành "không".
+function ancestry(cwd, a, b) {
+  if (!realDir(cwd) || !/^[0-9a-f]{7,64}$/.test(String(a)) || !/^[0-9a-f]{7,64}$/.test(String(b))) return null;
+  try { git(cwd, ['merge-base', '--is-ancestor', a, b]); return true; } catch (err) { return err && err.status === 1 ? false : null; }
+}
 function remoteUrl(cwd) { return realDir(cwd) ? tryGit(cwd, ['remote', 'get-url', 'origin']) || null : null; }
 
 // v5.4.4: remote theo tên: URL fetch và URL push (đích thật của push), để gắn vào lần duyệt PR.
@@ -50,7 +56,8 @@ function remoteOf(cwd, name = 'origin') {
   if (!realDir(cwd)) return null;
   const url = tryGit(cwd, ['remote', 'get-url', name]);
   if (!url) return null;
-  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url };
+  // v5.4.5: + URL ghi trong cấu hình (gh suy repo đích từ đây): đổi nó sau khi hỏi thì duyệt cũ hết hiệu lực.
+  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url, raw: tryGit(cwd, ['config', '--get', `remote.${name}.url`]) || url };
 }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, remoteOf, isAncestor };
+module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, remoteOf, isAncestor, ancestry };

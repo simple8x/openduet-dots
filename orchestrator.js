@@ -501,18 +501,68 @@ const effErr = (msg, code, applied, extra = {}) => Object.assign(new Error(msg),
 function remoteOf(cwd, name = 'origin') {
   const url = tryGit(cwd, ['remote', 'get-url', name]) || null;
   if (!url) return null;
-  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url };
+  // url/pushUrl: URL thật git dùng (đã áp insteadOf). raw: URL ghi trong cấu hình (để suy repo GitHub đích của PR).
+  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url, raw: tryGit(cwd, ['config', '--get', `remote.${name}.url`]) || url };
 }
 // URL remote có thể chứa thông tin đăng nhập: binding chỉ lưu mã băm (so sánh) và dạng hiển thị đã che.
 const urlHash = (u) => crypto.createHash('sha256').update(String(u)).digest('hex');
 const redactUrl = (u) => String(u).replace(/\/\/[^/@\s]*@/, '//***@');
+// v5.4.5 (định danh PR): repo đích của gh suy từ URL remote ĐÃ DUYỆT, không để gh tự chọn theo cấu hình git lúc chạy.
+// Dạng: https://host/owner/name(.git), ssh://[user@]host[:port]/owner/name(.git), [user@]host:owner/name(.git).
+// github.com -> "owner/name"; host khác (GHE) -> "host/owner/name". Không suy được (đường dẫn cục bộ, file://) -> null.
+const SEG = '[A-Za-z0-9_.-]+';
+function repoSlug(url) {
+  const u = String(url || '').trim();
+  let m = u.match(new RegExp(`^(?:https?|ssh|git)://(?:[^@/\\s]+@)?([A-Za-z0-9.-]+)(?::\\d+)?/(${SEG})/(${SEG}?)(?:\\.git)?/?$`));
+  if (!m && !u.includes('://')) m = u.match(new RegExp(`^(?:[^@/\\s:]+@)?([A-Za-z0-9.-]+):(${SEG})/(${SEG}?)(?:\\.git)?/?$`));
+  if (!m || !m[3] || m[2].startsWith('.') || m[3].startsWith('.')) return null;
+  const host = m[1].toLowerCase();
+  return host === 'github.com' ? `${m[2]}/${m[3]}` : `${host}/${m[2]}/${m[3]}`;
+}
+// URL PR gh trả về phải thuộc đúng repo đích: https://<host>/<owner>/<name>/pull/<n>.
+function prUrlSlug(url) {
+  const m = String(url || '').match(new RegExp(`^https://([A-Za-z0-9.-]+)/(${SEG})/(${SEG})/pull/(\\d+)$`));
+  if (!m) return null;
+  const host = m[1].toLowerCase();
+  return { repo: host === 'github.com' ? `${m[2]}/${m[3]}` : `${host}/${m[2]}/${m[3]}`, number: Number(m[4]) };
+}
+const sameRepo = (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase());
 function remoteId(cwd) {
   const r = remoteOf(cwd);
-  return r ? { name: r.name, urlHash: urlHash(r.url), pushHash: urlHash(r.pushUrl), display: redactUrl(r.pushUrl) } : null;
+  return r ? { name: r.name, urlHash: urlHash(r.url), pushHash: urlHash(r.pushUrl), rawHash: urlHash(r.raw), repo: repoSlug(r.raw), display: redactUrl(r.pushUrl) } : null;
 }
 function effectBinding(run) {
   let real = null; try { real = fs.realpathSync(run.repoCwd); } catch { real = null; }
   return { repo: real, remote: run.repoCwd ? remoteId(run.repoCwd) : null, baseBranch: run.baseBranch || null, baseSha: run.baseSha || null, head: run.reviewedCommit || null, tree: run.reviewedTree || null, evidenceId: run.evidence?.id || null };
+}
+// Remote hiện tại còn đúng remote đã duyệt (URL thật fetch/push và URL cấu hình): trả remote hiện tại hoặc null.
+function approvedRemote(cwd, bound) {
+  const cur = cwd ? remoteOf(cwd) : null;
+  if (!cur || !bound) return null;
+  if (urlHash(cur.url) !== bound.urlHash || urlHash(cur.pushUrl) !== bound.pushHash) return null;
+  if (bound.rawHash && urlHash(cur.raw) !== bound.rawHash) return null;
+  if (bound.repo && !sameRepo(repoSlug(cur.raw), bound.repo)) return null;
+  return cur;
+}
+// RV-6: URL push không nằm trên dòng lệnh (có thể chứa token, /proc/<pid>/cmdline ai cũng đọc được): ghim URL đã duyệt vào
+// remote tạm "odpush" qua biến môi trường của git (GIT_CONFIG_COUNT), rồi push/ls-remote theo tên đó.
+const PIN_REMOTE = 'odpush';
+const pinnedEnv = (url) => ({ GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: `remote.${PIN_REMOTE}.url`, GIT_CONFIG_VALUE_0: url, GIT_CONFIG_KEY_1: `remote.${PIN_REMOTE}.pushurl`, GIT_CONFIG_VALUE_1: url });
+const PR_FIELDS = 'number,url,state,baseRefName,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner';
+// Một PR (JSON của gh) có đúng định danh đã duyệt không: repo, nhánh đích, nhánh head (cùng repo), commit head.
+function prIdentity(pr, { repo, base, head, sha }) {
+  const why = [];
+  if (!pr || typeof pr !== 'object') return { ok: false, why: ['không đọc được PR'] };
+  const u = prUrlSlug(pr.url);
+  if (!u || !sameRepo(u.repo, repo)) why.push('repo');
+  if (u && Number(pr.number) !== u.number) why.push('number');
+  if (pr.baseRefName !== base) why.push('base');
+  if (pr.headRefName !== head) why.push('head');
+  if (pr.headRefOid !== sha) why.push('headSha');
+  if (pr.isCrossRepository !== false) why.push('crossRepo');
+  const owner = pr.headRepositoryOwner?.login; const name = pr.headRepository?.name;
+  if (owner && name && !sameRepo(repo.split('/').slice(-2).join('/'), `${owner}/${name}`)) why.push('headRepo');
+  return { ok: why.length === 0, why, receipt: { repo, number: Number(pr.number), url: pr.url, base: pr.baseRefName, head: pr.headRefName, headSha: pr.headRefOid, state: pr.state || null } };
 }
 const sameBinding = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
 function assertBinding(run, binding, { remote = false } = {}) {
@@ -1203,77 +1253,111 @@ class Orchestrator {
     this.onRunUpdate(run);
   }
 
-  // v5.4.4: PR là tác động 2 bước (push rồi gh). Gắn URL remote ĐÃ DUYỆT (push/ls-remote theo URL, không theo tên "origin"),
-  // kiểm lại đích ở biên dispatch, báo bước đã xảy ra qua onPhase (sổ hiệu ứng ghi bền) trước bước kế. Lỗi mang cờ applied.
-  async openPr(run, binding = null, { onPhase = () => {} } = {}) {
+  // v5.4.4/v5.4.5: PR là tác động 2 bước (push rồi gh). Đích = remote ĐÃ DUYỆT: URL push ghim qua môi trường (không theo tên
+  // "origin", không nằm trên argv) và repo GitHub suy từ URL đó, truyền tường minh cho gh (--repo), không để gh tự chọn theo
+  // cấu hình git. Kiểm lại đích trước push và ngay trước gh. PR trả về phải đúng định danh (repo, nhánh đích, nhánh head cùng
+  // repo, commit head) mới là CONFIRMED; URL hay exit 0 không đủ. Bước đã xảy ra báo qua onPhase kèm receipt (ghi bền).
+  // pushed: receipt push của lần trước (PARTIAL) để dùng lại: remote đã đúng commit thì không push lại.
+  async openPr(run, binding = null, { onPhase = () => {}, pushed = null } = {}) {
     if (this.busy.has(run.id)) throw effErr('Đang xử lý run này.', 'busy', false);
     this.busy.set(run.id, 1);
+    let didPush = Boolean(pushed);
     try {
       if (!run.baseBranch) throw effErr('Run tách từ detached HEAD nên không có nhánh đích cho PR.', 'stale_base', false);
       try { assertFresh(run); } catch (err) { throw effErr(err.message, 'stale_target', false); }
       assertBinding(run, binding, { remote: true });
       if (!binding.remote?.pushHash) throw effErr('Repo không có remote origin đã duyệt; không tạo PR.', 'pr_base_unverified', false);
+      const repo = binding.remote.repo;
+      if (!repo) throw effErr('Không suy được repo GitHub đích từ URL remote đã duyệt; không push, không tạo PR.', 'pr_base_unverified', false);
       let sha;
       try { sha = verifyPinned(run); } catch (err) { throw Object.assign(err, { applied: false }); }
-      // URL push thật đọc lại từ cấu hình, chỉ dùng khi mã băm đúng URL đã duyệt.
-      const cur0 = remoteOf(run.repoCwd);
-      if (!cur0 || urlHash(cur0.pushUrl) !== binding.remote.pushHash || urlHash(cur0.url) !== binding.remote.urlHash) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
+      const cur0 = approvedRemote(run.repoCwd, binding.remote);
+      if (!cur0) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
       const url = cur0.pushUrl;
-      const exec = async (cmd, args) => {
-        const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
+      const exec = async (cmd, args, env = {}) => {
+        const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', ...env }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
         if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: ${res.output.trim().slice(-600) || `mã ${res.code}`}`);
         return res.stdout;
       };
-      const lsRemote = async (ref) => (await exec('git', ['ls-remote', url, ref])).trim().split(/\s+/)[0] || null;
+      const gh = (args) => exec('gh', args, { GH_REPO: repo });
+      const lsRemote = async (ref) => (await exec('git', ['ls-remote', PIN_REMOTE, ref], pinnedEnv(url))).trim().split(/\s+/)[0] || null;
+      const branchRef = `refs/heads/${run.branchName}`;
       let remoteBase;
       try { remoteBase = await lsRemote(`refs/heads/${run.baseBranch}`); } catch (err) { throw effErr(`Không đọc được remote đã duyệt: ${err.message}`, 'pr_base_unverified', false); }
       if (remoteBase !== run.baseSha) throw effErr(`HOLD: nhánh ${run.baseBranch} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(run.baseSha || '').slice(0, 12)}); không push, không tạo PR.`, 'pr_base_unverified', false);
-      // Kiểm lần cuối ngay trước push: remote origin vẫn là URL đã duyệt (gh dựa vào remote của repo).
-      const cur = remoteOf(run.repoCwd);
-      if (!cur || cur.pushUrl !== url || urlHash(cur.url) !== binding.remote.urlHash) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
-      onPhase('push');
-      try { await exec('git', ['push', url, `${sha}:refs/heads/${run.branchName}`]); } catch (err) {
-        // Push lỗi: đối soát ngay. Ref trên remote đổi nguyên tử, nên ls-remote cho biết push đã xảy ra hay chưa.
-        let now = null; let known = true;
-        try { now = await lsRemote(`refs/heads/${run.branchName}`); } catch { known = false; }
-        if (!known) throw effErr(`Push lỗi và không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' });
-        if (now !== sha) throw effErr(`Push không thành công: ${err.message}`, 'push_failed', false);
+      // Kiểm lần cuối ngay trước push.
+      if (!approvedRemote(run.repoCwd, binding.remote)) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
+      let pushReceipt;
+      let reused = false;
+      if (pushed && pushed.sha === sha) { try { reused = (await lsRemote(branchRef)) === sha; } catch { reused = false; } }
+      if (reused) pushReceipt = { ...pushed, reused: true, carried: true };
+      else {
+        onPhase('push');
+        try { await exec('git', ['push', PIN_REMOTE, `${sha}:${branchRef}`], pinnedEnv(url)); didPush = true; } catch (err) {
+          // Push lỗi: đối soát ngay. Ref trên remote đổi nguyên tử, nên ls-remote cho biết push đã xảy ra hay chưa.
+          let now = null; let known = true;
+          try { now = await lsRemote(branchRef); } catch { known = false; }
+          if (!known) throw effErr(`Push lỗi và không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' });
+          if (now !== sha) throw effErr(`Push không thành công: ${err.message}`, 'push_failed', didPush ? 'partial' : false);
+          didPush = true;
+        }
+        let remoteHead = null;
+        try { remoteHead = await lsRemote(branchRef); } catch (err) { throw effErr(`Đã push nhưng không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
+        if (remoteHead !== sha) throw effErr('Nhánh trên remote không trỏ đúng commit đã review sau khi push.', 'push_unknown', 'unknown', { phase: 'push' });
+        pushReceipt = { remote: binding.remote.display, repo, branch: run.branchName, sha, at: nowIso() };
       }
-      let remoteHead = null;
-      try { remoteHead = await lsRemote(`refs/heads/${run.branchName}`); } catch (err) { throw effErr(`Đã push nhưng không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
-      if (remoteHead !== sha) throw effErr('Nhánh trên remote không trỏ đúng commit đã review sau khi push.', 'push_unknown', 'unknown', { phase: 'push' });
-      run.prPushed = { url, branch: run.branchName, sha };
-      onPhase('pushed');
+      run.prPushed = { url: binding.remote.display, branch: run.branchName, sha };
+      onPhase('pushed', { kind: 'push', data: pushReceipt });
+      // RV-2: kiểm lại đích ngay trước gh (push đã xảy ra: lỗi ở đây là PARTIAL, gh không chạy).
+      if (!approvedRemote(run.repoCwd, binding.remote)) throw effErr('Remote origin đã đổi giữa push và tạo PR; không tạo PR (nhánh đã push lên remote đã duyệt).', 'stale_target', 'partial', { phase: 'pushed', diff: ['remote'] });
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
       let out;
-      try { out = await exec('gh', ['pr', 'create', '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]); } catch (err) {
-        // PR có thể đã được tạo (vd lỗi mạng sau khi gửi): không biết -> UNKNOWN, đối soát bằng "gh pr list", không tạo lại.
+      try { out = await gh(['pr', 'create', '--repo', repo, '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]); } catch (err) {
+        // PR có thể đã được tạo (vd lỗi mạng sau khi gửi): không biết -> UNKNOWN, đối soát bằng "gh pr list --repo", không tạo lại.
         throw effErr(`Đã push; tạo PR lỗi: ${err.message}`, 'pr_unknown', 'unknown', { phase: 'pushed' });
       }
-      run.prUrl = (out.match(/https:\/\/\S+/) || [''])[0];
+      const created = (out.match(/https:\/\/\S+/g) || []).pop() || '';
+      const cu = prUrlSlug(created);
+      if (!cu || !sameRepo(cu.repo, repo)) throw effErr(`gh trả về PR không thuộc repo đã duyệt (${redactUrl(created) || 'không có URL'}).`, 'pr_identity_mismatch', 'unknown', { phase: 'pushed' });
+      let view;
+      try { view = JSON.parse(await gh(['pr', 'view', String(cu.number), '--repo', repo, '--json', PR_FIELDS])); } catch (err) {
+        throw effErr(`Đã tạo PR nhưng không đọc lại được định danh PR: ${err.message}`, 'pr_unknown', 'unknown', { phase: 'pushed' });
+      }
+      const id = prIdentity(view, { repo, base: run.baseBranch, head: run.branchName, sha });
+      if (!id.ok || view.url !== created) throw effErr(`PR không đúng định danh đã duyệt (${[...id.why, ...(view.url !== created ? ['url'] : [])].join(', ')}).`, 'pr_identity_mismatch', 'unknown', { phase: 'pushed' });
+      run.prUrl = id.receipt.url;
       try { cleanupWorktree(run); } catch (err) { logSafe('[PR: dọn worktree]', err); }
-      return run.prUrl;
+      return id.receipt;
     } finally {
       this.busy.delete(run.id);
       this.wakeIdle(run.id);
     }
   }
 
-  // v5.4.4 (đối soát PR): đo trên remote đã duyệt (ls-remote) và GitHub (gh pr list, chỉ đọc). Trả { pushed, prUrl }:
-  // pushed true/false/null (không đọc được); prUrl chuỗi / '' (gh nói không có) / null (không đọc được).
+  // v5.4.4/v5.4.5 (đối soát PR, chỉ đọc): đo trên remote đã duyệt (ls-remote ghim URL) và repo GitHub đã duyệt (gh pr list --repo).
+  // Trả { pushed, pr, mismatch }: pushed true/false/null (không đọc được remote đã duyệt); pr = receipt (đúng định danh) /
+  // '' (gh nói không có PR nào từ nhánh này) / null (không đọc được); mismatch = có PR từ nhánh này nhưng sai định danh.
   async reconcilePr(run, binding) {
-    const cur = run.repoCwd ? remoteOf(run.repoCwd) : null;
-    const url = cur && binding?.remote && urlHash(cur.pushUrl) === binding.remote.pushHash ? cur.pushUrl : null; // chỉ đọc remote ĐÃ DUYỆT
-    const exec = async (cmd, args) => {
-      const res = await spawnCommand({ cmd, args, cwd: fs.existsSync(run.worktreePath || '') ? run.worktreePath : run.repoCwd, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
+    const cur = approvedRemote(run.repoCwd, binding?.remote);
+    const repo = binding?.remote?.repo || (cur ? repoSlug(cur.raw) : null);
+    const exec = async (cmd, args, env = {}) => {
+      const res = await spawnCommand({ cmd, args, cwd: fs.existsSync(run.worktreePath || '') ? run.worktreePath : run.repoCwd, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', ...env }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
       if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: mã ${res.code}`);
       return res.stdout;
     };
     let pushed = null;
-    if (url) { try { pushed = ((await exec('git', ['ls-remote', url, `refs/heads/${run.branchName}`])).trim().split(/\s+/)[0] || null) === binding.head; } catch { pushed = null; } }
-    let prUrl = null;
-    try { const out = await exec('gh', ['pr', 'list', '--head', run.branchName, '--state', 'all', '--json', 'url', '--jq', '.[0].url']); prUrl = (out.match(/https:\/\/\S+/) || [''])[0]; } catch { prUrl = null; }
-    return { pushed, prUrl };
+    if (cur) { try { pushed = ((await exec('git', ['ls-remote', PIN_REMOTE, `refs/heads/${run.branchName}`], pinnedEnv(cur.pushUrl))).trim().split(/\s+/)[0] || null) === binding.head; } catch { pushed = null; } }
+    let pr = null; let mismatch = false;
+    if (repo) {
+      try {
+        const list = JSON.parse(await exec('gh', ['pr', 'list', '--repo', repo, '--head', run.branchName, '--state', 'all', '--json', PR_FIELDS], { GH_REPO: repo }));
+        if (!Array.isArray(list)) throw new Error('gh pr list không trả về danh sách');
+        const fromBranch = list.filter((p) => p && p.headRefName === run.branchName);
+        const good = fromBranch.map((p) => prIdentity(p, { repo, base: run.baseBranch, head: run.branchName, sha: binding.head })).find((x) => x.ok);
+        if (good) pr = good.receipt; else if (fromBranch.length) mismatch = true; else pr = '';
+      } catch { pr = null; }
+    }
+    return { pushed, pr, mismatch };
   }
 
   // Chạy tiếp run lỗi/đã dừng: giữ kế hoạch, nhánh và các bước đã xong.
