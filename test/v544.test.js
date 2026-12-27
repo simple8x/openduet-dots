@@ -75,7 +75,7 @@ test('v5.4.4 P1 (biên dispatch): remote đổi giữa lúc duyệt và lúc pus
   const A = bare(w.repo); const B = bare(w.repo);
   git(w.repo, 'remote', 'add', 'origin', A);
   const binding = E.effectBinding ? E.effectBinding(w.run) : null;
-  assert.ok(binding && binding.remote && binding.remote.display === GF.pathOf(A) && binding.remote.pushHash && binding.remote.repo === GF.slugOf(A), 'binding gắn URL push thật của remote lúc duyệt (mã băm + dạng che; URL sau insteadOf) và repo GitHub đích');
+  assert.ok(binding && binding.remote && binding.remote.display === A && binding.remote.destHash && binding.remote.repo === GF.slugOf(A), 'binding gắn đích push duy nhất của remote lúc duyệt (mã băm + dạng che) và repo GitHub đích');
   git(w.repo, 'remote', 'set-url', 'origin', B);
   await assert.rejects(() => w.orch.openPr(w.run, binding), (e) => e.code === 'stale_target' && e.applied === false);
   assert.equal(remoteRef(B, `refs/heads/${w.run.branchName}`), null);

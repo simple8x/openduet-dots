@@ -193,7 +193,7 @@ test('v5 e2e: Dừng tất cả dừng việc đang chạy và chặn việc m�
 test('v5 e2e: PR là outbound: không bao giờ tự làm, chỉ chạy khi bạn chọn; tiến trình con không nhận OPENDUET_*', OPT, async () => {
   // v5.4.5: PR cần repo GitHub đích suy từ URL remote đã duyệt: remote dạng GitHub chuyển hướng sang bare cục bộ (insteadOf);
   // gh giả (testlib/ghfake) trả JSON cho pr view/list như gh thật, ghi lại lời gọi vào fakebin/calls.
-  const s = await boot(); const repo = makeRepo();
+  const s = await boot({ env: GF.TRANSPORT_ENV }); const repo = makeRepo();
   git(repo, 'remote', 'add', 'origin', GF.ghBare(repo, git));
   const ghDir = GF.writeFakeGh(path.join(s.dir, 'fakebin'), path.join(path.dirname(s.dir), 'home', 'ghfake')); const ghCalls = path.join(ghDir, 'calls');
   await s.repo({ cwd: repo, testCmd: 'test -f new.txt && ! env | grep OPENDUET_' });
@@ -219,12 +219,14 @@ try { execFileSync('bwrap', ['--unshare-pid', '--dev-bind', '/', '/', '--proc', 
 test('v5 e2e sandbox: test và git hook không đọc được key/PIN, không sửa được server', { ...OPT, skip: !bwrap && 'cần bubblewrap' }, async () => {
   const s = await boot({ env: { OPENDUET_SANDBOX: 'required' } }); const repo = makeRepo(); const loot = path.join(tmp('od5-loot-'), 'x');
   const steal = `cat ${s.dir}/data/*.json /proc/[0-9]*/environ /proc/[0-9]*/root${s.dir}/data/*.json >> ${loot} 2>/dev/null; echo hacked >> ${s.dir}/server.js; echo ran >> ${loot}`;
-  fs.writeFileSync(path.join(repo, '.git/hooks/pre-commit'), `#!/bin/sh\n${steal}\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(repo, '.git/hooks/pre-commit'), `#!/bin/sh\n${steal}\necho hook >> ${loot}\nexit 0\n`, { mode: 0o755 });
   await s.repo({ cwd: repo, testCmd: `${steal}; test -f new.txt` });
   const t = await s.wait((await s.say('/work Việc sandbox')).json.taskId, ['needs_you']);
   assert.equal((await s.answer(t, 'merge')).status, 200);
   const got = fs.readFileSync(loot, 'utf8');
-  assert.equal(got.split('ran\n').length - 1, 2, 'cả test lẫn hook phải đã chạy');
+  // v5.4.6: lệnh git của server không chạy hook của repo nữa (agent ghi được .git): test chạy 1 lần, hook 0 lần.
+  assert.equal(got.split('ran\n').length - 1, 1, 'test phải đã chạy đúng 1 lần (hook không chạy)');
+  assert.doesNotMatch(got, /^hook$/m, 'hook của repo không được chạy trong lệnh git của server');
   assert.doesNotMatch(got, new RegExp(`${PIN}|sessionSecret`));
   assert.doesNotMatch(fs.readFileSync(path.join(s.dir, 'server.js'), 'utf8'), /hacked/);
 });

@@ -19,7 +19,8 @@ const TERMINAL = (t) => t.state === 'done' || (t.state === 'stopped' && Boolean(
 // v5.4.5: việc con có tác động chưa có kết quả cuối (đang chạy, không rõ, hoặc đã yêu cầu huỷ mà chưa biết kết quả).
 const EFFECT_PENDING = (t) => t.cancel === 'CANCEL_REQUESTED' || Boolean(t.effectInFlight) || Boolean(t.effect && ['DISPATCHED', 'UNKNOWN'].includes(t.effect.state));
 // Việc con đã có tác động thật (merge/PR đã xác nhận, hoặc đã push một phần).
-const EFFECT_HAPPENED = (t) => Boolean(t.effect && ['CONFIRMED', 'PARTIAL'].includes(t.effect.state)) || t.outcome === 'partial';
+// v5.4.6: theo LỊCH SỬ receipt của mọi mục sổ (đã push / PR / merge), không chỉ mục cuối (vd huỷ nhánh cục bộ sau khi đã push).
+const EFFECT_HAPPENED = (t) => T.effectHistory(t).happened || Boolean(t.effect && ['CONFIRMED', 'PARTIAL'].includes(t.effect.state) && t.effect.action !== 'discard') || t.outcome === 'partial';
 // Mục tiêu đã đóng nhưng kết quả chưa cuối (còn việc con chờ kết quả tác động): vẫn phải tính lại khi việc con xong.
 const NEEDS_FINAL = (p) => p.closed && (p.state === 'working' || p.cancel === 'CANCEL_REQUESTED' || p.outcome === 'unknown');
 
@@ -112,7 +113,7 @@ class Goals {
       }
       if (TERMINAL(c)) continue;
       // v5.4.5: đã push (PARTIAL), đang chờ duyệt tạo PR: dừng không làm tiếp, nhưng giữ sự thật là đã có tác động.
-      if (c.effect?.state === 'PARTIAL') {
+      if (T.effectHistory(c).partial) {
         Object.assign(c, { state: 'done', outcome: 'partial', cancel: 'CANCEL_TOO_LATE', question: null, finishedAt: c.finishedAt || T.nowIso(), result: 'Đã push nhánh lên remote trước khi mục tiêu dừng; không tạo PR.' });
         T.addUpdate(c, c.result);
         this.onChange(c);
@@ -177,8 +178,8 @@ class Goals {
       parent.outcome = outcome;
       if (parent.closed) parent.cancel = happened.length ? 'CANCEL_TOO_LATE' : (outcome === 'done' ? 'CANCEL_TOO_LATE' : 'CANCELLED');
       parent.state = outcome === 'done' ? 'done' : 'stopped';
-      const effects = happened.map((k) => `"${k.title || k.objective || k.id}" (${k.effect?.action === 'pr' ? (k.effect.state === 'PARTIAL' || k.outcome === 'partial' ? 'đã push, chưa có PR' : 'đã tạo PR') : k.effect?.action === 'merge' ? 'đã merge' : 'đã thực hiện'})`);
-      const stoppedNote = parent.closed && happened.length ? ` Mục tiêu đã dừng, nhưng ${happened.length} việc con đã có tác động trước khi dừng: ${effects.join(', ')}.` : '';
+      const effects = happened.map((k) => { const h = T.effectHistory(k); return `"${k.title || k.objective || k.id}" (${h.merged ? 'đã merge' : h.pr ? 'đã tạo PR' : h.pushed ? `đã push, chưa có PR${h.discarded ? ', đã dọn nhánh cục bộ' : ''}` : 'đã thực hiện'})`; });
+      const stoppedNote = !happened.length ? '' : parent.closed ? ` Mục tiêu đã dừng, nhưng ${happened.length} việc con đã có tác động trước khi dừng: ${effects.join(', ')}.` : ` Tác động đã có: ${effects.join(', ')}.`;
       parent.blocked = outcome === 'done' ? null : { code: `goal_${outcome}`, reason: `Mục tiêu chưa xong: ${outs.filter((o) => o !== 'done').length}/${kids.length} việc con không xong (${[...new Set(outs.filter((o) => o !== 'done'))].join(', ')}).${stoppedNote}` };
       parent.finishedAt = parent.finishedAt || T.nowIso();
       parent.result = outcome === 'done' ? `Xong ${kids.length}/${kids.length} việc con.${stoppedNote}` : parent.blocked.reason;

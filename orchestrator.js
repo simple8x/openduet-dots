@@ -10,6 +10,7 @@ const { runBatch } = require('./batch');
 const { scrubSecrets, safeReason, logSafe } = require('./redact');
 const { sealEvidence } = require('./core/tasks');
 const { wrap, childEnv, sandbox: SANDBOX } = require('./sandbox');
+const GB = require('./core/git-broker');
 
 const IS_WIN = process.platform === 'win32';
 const WT_DIR = '.openduet-worktrees';
@@ -118,8 +119,11 @@ function detectAgents() {
 }
 
 // ---------- Git Helpers ----------
+// v5.4.6: mọi lệnh git của server trên repo người dùng tắt hook/fsmonitor (agent ghi được .git của repo -> không để
+// hook/fsmonitor do agent đặt chạy trong lệnh của server, kể cả dọn dẹp sau tác động).
+const NOHOOKS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
 function runGit(cwd, args, env) {
-  const [cmd, argv] = wrap('git', args, cwd);
+  const [cmd, argv] = wrap('git', [...NOHOOKS, ...args], cwd);
   try {
     return execFileSync(cmd, argv, {
       cwd,
@@ -501,24 +505,23 @@ const effErr = (msg, code, applied, extra = {}) => Object.assign(new Error(msg),
 function remoteOf(cwd, name = 'origin') {
   const url = tryGit(cwd, ['remote', 'get-url', name]) || null;
   if (!url) return null;
-  // url/pushUrl: URL thật git dùng (đã áp insteadOf). raw: URL ghi trong cấu hình (để suy repo GitHub đích của PR).
-  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url, raw: tryGit(cwd, ['config', '--get', `remote.${name}.url`]) || url };
+  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url };
 }
-// URL remote có thể chứa thông tin đăng nhập: binding chỉ lưu mã băm (so sánh) và dạng hiển thị đã che.
 const urlHash = (u) => crypto.createHash('sha256').update(String(u)).digest('hex');
 const redactUrl = (u) => String(u).replace(/\/\/[^/@\s]*@/, '//***@');
-// v5.4.5 (định danh PR): repo đích của gh suy từ URL remote ĐÃ DUYỆT, không để gh tự chọn theo cấu hình git lúc chạy.
-// Dạng: https://host/owner/name(.git), ssh://[user@]host[:port]/owner/name(.git), [user@]host:owner/name(.git).
-// github.com -> "owner/name"; host khác (GHE) -> "host/owner/name". Không suy được (đường dẫn cục bộ, file://) -> null.
-const SEG = '[A-Za-z0-9_.-]+';
-function repoSlug(url) {
-  const u = String(url || '').trim();
-  let m = u.match(new RegExp(`^(?:https?|ssh|git)://(?:[^@/\\s]+@)?([A-Za-z0-9.-]+)(?::\\d+)?/(${SEG})/(${SEG}?)(?:\\.git)?/?$`));
-  if (!m && !u.includes('://')) m = u.match(new RegExp(`^(?:[^@/\\s:]+@)?([A-Za-z0-9.-]+):(${SEG})/(${SEG}?)(?:\\.git)?/?$`));
-  if (!m || !m[3] || m[2].startsWith('.') || m[3].startsWith('.')) return null;
-  const host = m[1].toLowerCase();
-  return host === 'github.com' ? `${m[2]}/${m[3]}` : `${host}/${m[2]}/${m[3]}`;
+// v5.4.6 (P0): đích PR = kết quả của broker (core/git-broker.resolveDestination): đọc cấu hình repo như dữ liệu, đúng một
+// URL, từ chối nhiều URL / insteadOf / include / remote helper / giao thức không được cấp. Binding chỉ giữ mã băm + dạng che +
+// repo GitHub; URL thật chỉ được đọc lại lúc dispatch (khớp mã băm) và ghi vào ngữ cảnh sạch của broker.
+function remoteId(cwd) {
+  const d = GB.resolveDestination(cwd);
+  if (d.refused) return d.refused === 'remote_missing' ? null : { name: 'origin', refused: d.refused, why: d.why, boundary: GB.boundary() };
+  return { name: d.name, urlHash: d.urlHash, destHash: d.destHash, repo: d.repo, host: d.host, transport: d.transport, display: d.display, boundary: GB.boundary() };
 }
+function effectBinding(run) {
+  let real = null; try { real = fs.realpathSync(run.repoCwd); } catch { real = null; }
+  return { repo: real, remote: run.repoCwd ? remoteId(run.repoCwd) : null, baseBranch: run.baseBranch || null, baseSha: run.baseSha || null, branch: run.branchName || null, head: run.reviewedCommit || null, tree: run.reviewedTree || null, evidenceId: run.evidence?.id || null };
+}
+const SEG = '[A-Za-z0-9_.-]+';
 // URL PR gh trả về phải thuộc đúng repo đích: https://<host>/<owner>/<name>/pull/<n>.
 function prUrlSlug(url) {
   const m = String(url || '').match(new RegExp(`^https://([A-Za-z0-9.-]+)/(${SEG})/(${SEG})/pull/(\\d+)$`));
@@ -527,27 +530,6 @@ function prUrlSlug(url) {
   return { repo: host === 'github.com' ? `${m[2]}/${m[3]}` : `${host}/${m[2]}/${m[3]}`, number: Number(m[4]) };
 }
 const sameRepo = (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase());
-function remoteId(cwd) {
-  const r = remoteOf(cwd);
-  return r ? { name: r.name, urlHash: urlHash(r.url), pushHash: urlHash(r.pushUrl), rawHash: urlHash(r.raw), repo: repoSlug(r.raw), display: redactUrl(r.pushUrl) } : null;
-}
-function effectBinding(run) {
-  let real = null; try { real = fs.realpathSync(run.repoCwd); } catch { real = null; }
-  return { repo: real, remote: run.repoCwd ? remoteId(run.repoCwd) : null, baseBranch: run.baseBranch || null, baseSha: run.baseSha || null, head: run.reviewedCommit || null, tree: run.reviewedTree || null, evidenceId: run.evidence?.id || null };
-}
-// Remote hiện tại còn đúng remote đã duyệt (URL thật fetch/push và URL cấu hình): trả remote hiện tại hoặc null.
-function approvedRemote(cwd, bound) {
-  const cur = cwd ? remoteOf(cwd) : null;
-  if (!cur || !bound) return null;
-  if (urlHash(cur.url) !== bound.urlHash || urlHash(cur.pushUrl) !== bound.pushHash) return null;
-  if (bound.rawHash && urlHash(cur.raw) !== bound.rawHash) return null;
-  if (bound.repo && !sameRepo(repoSlug(cur.raw), bound.repo)) return null;
-  return cur;
-}
-// RV-6: URL push không nằm trên dòng lệnh (có thể chứa token, /proc/<pid>/cmdline ai cũng đọc được): ghim URL đã duyệt vào
-// remote tạm "odpush" qua biến môi trường của git (GIT_CONFIG_COUNT), rồi push/ls-remote theo tên đó.
-const PIN_REMOTE = 'odpush';
-const pinnedEnv = (url) => ({ GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: `remote.${PIN_REMOTE}.url`, GIT_CONFIG_VALUE_0: url, GIT_CONFIG_KEY_1: `remote.${PIN_REMOTE}.pushurl`, GIT_CONFIG_VALUE_1: url });
 const PR_FIELDS = 'number,url,state,baseRefName,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner';
 // Một PR (JSON của gh) có đúng định danh đã duyệt không: repo, nhánh đích, nhánh head (cùng repo), commit head.
 function prIdentity(pr, { repo, base, head, sha }) {
@@ -577,6 +559,7 @@ function assertBinding(run, binding, { remote = false } = {}) {
 // v5.4.4 (CAS ref nguyên tử, git update-ref <new> <old>): dựng commit merge KHÔNG đụng repo gốc (merge-tree --write-tree,
 // commit-tree), rồi đổi ref nhánh đích CHỈ KHI nó còn đúng commit gốc. Mọi kiểm và lỗi trước update-ref: applied=false.
 // Cần git >= 2.38 (merge-tree --write-tree); git cũ hơn: từ chối (cas_unavailable), không quay về merge không nguyên tử.
+// v5.4.6: lệnh tác động trên repo gốc không chạy hook của repo (reference-transaction, post-checkout...).
 function casMerge(repoCwd, baseBranch, oldSha, sha, message) {
   if (!/^[0-9a-f]{40,64}$/.test(String(oldSha)) || !/^[0-9a-f]{40,64}$/.test(String(sha))) throw effErr('Commit không hợp lệ.', 'pin_mismatch', false);
   const ref = `refs/heads/${baseBranch}`;
@@ -585,18 +568,18 @@ function casMerge(repoCwd, baseBranch, oldSha, sha, message) {
   // Thay đổi đã track chưa commit trong repo gốc: không đè (git merge cũng từ chối khi đụng file đó; ở đây từ chối luôn).
   if (tryGit(repoCwd, ['status', '--porcelain', '--untracked-files=no'])) throw effErr('Repo gốc có thay đổi chưa commit; commit hoặc cất đi rồi merge.', 'repo_dirty', false);
   let tree;
-  try { tree = runGit(repoCwd, ['merge-tree', '--write-tree', '--no-messages', oldSha, sha]).split('\n')[0]; } catch (err) {
+  try { tree = runGit(repoCwd, [...NOHOOKS, 'merge-tree', '--write-tree', '--no-messages', oldSha, sha]).split('\n')[0]; } catch (err) {
     if (err.status === 1) throw effErr(`Xung đột khi merge: ${String(err.stdout || '').split('\n').slice(1).filter(Boolean).slice(0, 5).join(', ') || 'xem nhánh'}. Không đổi gì, nhánh vẫn còn.`, 'merge_conflict', false);
     throw effErr('git không hỗ trợ merge-tree --write-tree (cần git >= 2.38); không merge (không có cập nhật ref nguyên tử).', 'cas_unavailable', false);
   }
-  const m = runGit(repoCwd, ['-c', 'user.name=openduet', '-c', 'user.email=openduet@localhost', 'commit-tree', tree, '-p', oldSha, '-p', sha, '-m', message]);
+  const m = runGit(repoCwd, [...NOHOOKS, '-c', 'user.name=openduet', '-c', 'user.email=openduet@localhost', 'commit-tree', tree, '-p', oldSha, '-p', sha, '-m', message]);
   // Thử trước (không đổi gì): cây làm việc cập nhật được từ commit gốc sang commit merge (file chưa track không bị đè).
-  try { runGit(repoCwd, ['read-tree', '-n', '-m', '-u', oldSha, m]); } catch { throw effErr('Cây làm việc của repo gốc không cập nhật được (file chưa track sẽ bị đè); không đổi gì.', 'repo_dirty', false); }
-  try { runGit(repoCwd, ['update-ref', '-m', `openduet: ${message.slice(0, 120)}`, ref, m, oldSha]); } catch {
+  try { runGit(repoCwd, [...NOHOOKS, 'read-tree', '-n', '-m', '-u', oldSha, m]); } catch { throw effErr('Cây làm việc của repo gốc không cập nhật được (file chưa track sẽ bị đè); không đổi gì.', 'repo_dirty', false); }
+  try { runGit(repoCwd, [...NOHOOKS, 'update-ref', '-m', `openduet: ${message.slice(0, 120)}`, ref, m, oldSha]); } catch {
     throw effErr('Nhánh đích không còn ở commit gốc đã test (CAS từ chối); không đổi gì.', 'cas_failed', false);
   }
   // Ref đã đổi đúng (CAS). Đồng bộ index + cây làm việc; lỗi ở đây không làm mất tính đúng của ref (đã xác nhận).
-  try { runGit(repoCwd, ['read-tree', '-m', '-u', oldSha, m]); } catch (err) { logSafe('[merge: đồng bộ cây làm việc]', err); return { commit: m, worktreeSynced: false }; }
+  try { runGit(repoCwd, [...NOHOOKS, 'read-tree', '-m', '-u', oldSha, m]); } catch (err) { logSafe('[merge: đồng bộ cây làm việc]', err); return { commit: m, worktreeSynced: false }; }
   return { commit: m, worktreeSynced: true };
 }
 
@@ -827,8 +810,38 @@ function throttle(fn, ms) {
 // v5.4.4 (GAP-P1, SLSA "provenance do nền tảng sinh"): bằng chứng test ghi cấu hình thực thi do harness đo (sandbox, hồ sơ)
 // và mã băm cấu hình test (lệnh, lệnh chuẩn bị, hồ sơ). Cấu hình đổi sau khi test -> bằng chứng không dùng được để merge/PR.
 function sandboxFacts() { return { active: SANDBOX.active === true, profile: STRICT ? 'strict' : (SANDBOX.active ? 'engine' : 'none'), failClosed: SANDBOX.failClosed === true, dropUid: Boolean(SANDBOX.dropUid) }; }
+// v5.4.6 (gate evidence): input ngoài cây đã review mà test dùng (thư mục/file bị .gitignore, được nối vào snapshot bằng
+// symlink, vd node_modules) được băm NỘI DUNG vào cấu hình test. Đổi sau khi test -> cấu hình khác -> không merge/PR
+// (stale_evidence). Không đọc được -> giá trị riêng không bao giờ khớp (fail closed).
+function hashEntry(h, abs, rel) {
+  const st = fs.lstatSync(abs);
+  if (st.isSymbolicLink()) { h.update(`L\0${rel}\0${fs.readlinkSync(abs)}\0`); return; }
+  if (st.isDirectory()) {
+    h.update(`D\0${rel}\0${st.mode & 0o777}\0`);
+    for (const n of fs.readdirSync(abs).sort()) hashEntry(h, path.join(abs, n), `${rel}/${n}`);
+    return;
+  }
+  if (st.isFile()) { h.update(`F\0${rel}\0${st.mode & 0o777}\0${st.size}\0`); h.update(fs.readFileSync(abs)); h.update('\0'); return; }
+  h.update(`O\0${rel}\0${st.mode}\0`);
+}
+function dependencyDigest(run) {
+  if (!run.worktreePath || !fs.existsSync(run.worktreePath)) return null;
+  const ignored = (tryGit(run.worktreePath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']) || '').split('\0').filter(Boolean).map((r) => r.replace(/\/+$/, '')).filter((r) => r && !r.split('/').includes('..') && !path.isAbsolute(r)).sort();
+  if (!ignored.length) return 'none';
+  const h = crypto.createHash('sha256');
+  try { for (const rel of ignored) hashEntry(h, path.join(run.worktreePath, rel), rel); } catch (err) { return `unreadable:${crypto.randomBytes(8).toString('hex')}`; }
+  return h.digest('hex');
+}
+// v5.4.6: reviewer chỉ đọc: ngoài snapshot, thư mục git chung của repo (config, refs, object) và worktree (gồm input bị ignore)
+// cũng gắn chỉ đọc trong sandbox của reviewer. data/ (sổ hiệu ứng, ngữ cảnh broker) vốn là tmpfs.
+function reviewerRoBinds(run) {
+  const out = [];
+  try { out.push(GB.commonDir(run.repoCwd)); } catch { /* không phải repo git */ }
+  if (run.worktreePath && fs.existsSync(run.worktreePath)) out.push(run.worktreePath);
+  return out;
+}
 function testConfigDigest(run) {
-  return crypto.createHash('sha256').update(JSON.stringify({ command: run.testCmd || null, setup: run.setupCmd || null, profile: sandboxFacts().profile })).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify({ command: run.testCmd || null, setup: run.setupCmd || null, profile: sandboxFacts().profile, deps: dependencyDigest(run) })).digest('hex');
 }
 
 function scratchDir() {
@@ -1253,111 +1266,114 @@ class Orchestrator {
     this.onRunUpdate(run);
   }
 
-  // v5.4.4/v5.4.5: PR là tác động 2 bước (push rồi gh). Đích = remote ĐÃ DUYỆT: URL push ghim qua môi trường (không theo tên
-  // "origin", không nằm trên argv) và repo GitHub suy từ URL đó, truyền tường minh cho gh (--repo), không để gh tự chọn theo
-  // cấu hình git. Kiểm lại đích trước push và ngay trước gh. PR trả về phải đúng định danh (repo, nhánh đích, nhánh head cùng
-  // repo, commit head) mới là CONFIRMED; URL hay exit 0 không đủ. Bước đã xảy ra báo qua onPhase kèm receipt (ghi bền).
-  // pushed: receipt push của lần trước (PARTIAL) để dùng lại: remote đã đúng commit thì không push lại.
-  async openPr(run, binding = null, { onPhase = () => {}, pushed = null } = {}) {
+  // v5.4.6 (P0): PR chạy hoàn toàn trong NGỮ CẢNH SẠCH của broker (core/git-broker): object đã review được nhập và kiểm lại,
+  // đúng một đích (URL đã duyệt, khớp mã băm lúc dispatch), gh ghim repo/host, không đọc cấu hình/hook/biến môi trường của repo
+  // hay agent. Hai bước có receipt riêng: push (ghi bền trước khi gọi gh) và PR (đúng định danh mới CONFIRMED).
+  // pushed = receipt push của lần trước (PARTIAL): KHÔNG BAO GIỜ push lại; ref trên remote phải còn đúng SHA, không thì HOLD.
+  async openPr(run, binding = null, { onPhase = () => {}, pushed = null, effectId = 'eff', onCtx = () => {} } = {}) {
     if (this.busy.has(run.id)) throw effErr('Đang xử lý run này.', 'busy', false);
     this.busy.set(run.id, 1);
-    let didPush = Boolean(pushed);
+    let ctx = null; let keepCtx = false;
     try {
       if (!run.baseBranch) throw effErr('Run tách từ detached HEAD nên không có nhánh đích cho PR.', 'stale_base', false);
       try { assertFresh(run); } catch (err) { throw effErr(err.message, 'stale_target', false); }
       assertBinding(run, binding, { remote: true });
-      if (!binding.remote?.pushHash) throw effErr('Repo không có remote origin đã duyệt; không tạo PR.', 'pr_base_unverified', false);
-      const repo = binding.remote.repo;
-      if (!repo) throw effErr('Không suy được repo GitHub đích từ URL remote đã duyệt; không push, không tạo PR.', 'pr_base_unverified', false);
+      const rb = binding.remote;
+      if (!rb || rb.refused) throw effErr(rb?.why || 'Repo không có remote origin đã duyệt; không tạo PR.', rb?.refused || 'pr_base_unverified', false);
       let sha;
       try { sha = verifyPinned(run); } catch (err) { throw Object.assign(err, { applied: false }); }
-      const cur0 = approvedRemote(run.repoCwd, binding.remote);
-      if (!cur0) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
-      const url = cur0.pushUrl;
-      const exec = async (cmd, args, env = {}) => {
-        const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', ...env }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
-        if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: ${res.output.trim().slice(-600) || `mã ${res.code}`}`);
-        return res.stdout;
-      };
-      const gh = (args) => exec('gh', args, { GH_REPO: repo });
-      const lsRemote = async (ref) => (await exec('git', ['ls-remote', PIN_REMOTE, ref], pinnedEnv(url))).trim().split(/\s+/)[0] || null;
-      const branchRef = `refs/heads/${run.branchName}`;
+      const now = GB.resolveDestination(run.repoCwd);
+      if (now.refused || now.destHash !== rb.destHash || now.urlHash !== rb.urlHash || !sameRepo(now.repo, rb.repo)) throw effErr(now.refused ? now.why : 'Đích push đã đổi sau khi duyệt; không push.', now.refused || 'stale_target', false, { diff: ['remote'] });
+      const branch = binding.branch || run.branchName; const base = binding.baseBranch; const repo = rb.repo;
+      try { ctx = GB.openCtx(effectId, { repoCwd: run.repoCwd, sha, base: binding.baseSha, tree: binding.tree, dest: now.dest }); } catch (err) { throw effErr(`Không dựng được ngữ cảnh broker: ${err.message}`, err.code || 'broker_ctx_failed', false); }
+      onCtx(ctx.dir);
+      const io = { registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) };
+      const branchRef = `refs/heads/${branch}`;
+      // Ghi bền bước: lỗi ghi trước push = chưa có gì xảy ra; lỗi ghi sau push = dừng trước gh, kết quả không rõ.
+      const phase = (ph, receipt, applied) => { try { onPhase(ph, receipt); } catch (err) { throw effErr(`Không ghi bền được bước ${ph}: ${err.message}`, 'ledger_write_failed', applied, { phase: ph }); } };
       let remoteBase;
-      try { remoteBase = await lsRemote(`refs/heads/${run.baseBranch}`); } catch (err) { throw effErr(`Không đọc được remote đã duyệt: ${err.message}`, 'pr_base_unverified', false); }
-      if (remoteBase !== run.baseSha) throw effErr(`HOLD: nhánh ${run.baseBranch} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(run.baseSha || '').slice(0, 12)}); không push, không tạo PR.`, 'pr_base_unverified', false);
-      // Kiểm lần cuối ngay trước push.
-      if (!approvedRemote(run.repoCwd, binding.remote)) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
+      try { remoteBase = await GB.lsRemote(ctx, `refs/heads/${base}`, io); } catch (err) { throw effErr(`Không đọc được remote đã duyệt: ${err.message}`, 'pr_base_unverified', false); }
+      if (remoteBase !== binding.baseSha) throw effErr(`HOLD: nhánh ${base} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(binding.baseSha || '').slice(0, 12)}); không push, không tạo PR.`, 'pr_base_unverified', false);
       let pushReceipt;
-      let reused = false;
-      if (pushed && pushed.sha === sha) { try { reused = (await lsRemote(branchRef)) === sha; } catch { reused = false; } }
-      if (reused) pushReceipt = { ...pushed, reused: true, carried: true };
-      else {
-        onPhase('push');
-        try { await exec('git', ['push', PIN_REMOTE, `${sha}:${branchRef}`], pinnedEnv(url)); didPush = true; } catch (err) {
-          // Push lỗi: đối soát ngay. Ref trên remote đổi nguyên tử, nên ls-remote cho biết push đã xảy ra hay chưa.
-          let now = null; let known = true;
-          try { now = await lsRemote(branchRef); } catch { known = false; }
-          if (!known) throw effErr(`Push lỗi và không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' });
-          if (now !== sha) throw effErr(`Push không thành công: ${err.message}`, 'push_failed', didPush ? 'partial' : false);
+      if (pushed) {
+        let cur;
+        try { cur = await GB.lsRemote(ctx, branchRef, io); } catch { cur = undefined; }
+        if (pushed.sha !== sha || (pushed.destHash && pushed.destHash !== rb.destHash) || cur !== sha) throw effErr(`HOLD: nhánh đã push trước đó không còn đúng trên remote (${cur === undefined ? 'không đọc được' : String(cur || 'không có').slice(0, 12)}); không push lại. Push lại là một tác động mới cần duyệt riêng.`, 'partial_ref_changed', false);
+        pushReceipt = { ...pushed, reused: true, carried: true };
+      } else {
+        phase('push', null, false);
+        let didPush = false;
+        try { await GB.push(ctx, sha, branchRef, io); didPush = true; } catch (err) {
+          let nowRef = null; let known = true;
+          try { nowRef = await GB.lsRemote(ctx, branchRef, io); } catch { known = false; }
+          if (!known) { keepCtx = true; throw effErr(`Push lỗi và không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
+          if (nowRef !== sha) throw effErr(`Push không thành công: ${err.message}`, 'push_failed', false);
           didPush = true;
         }
         let remoteHead = null;
-        try { remoteHead = await lsRemote(branchRef); } catch (err) { throw effErr(`Đã push nhưng không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
-        if (remoteHead !== sha) throw effErr('Nhánh trên remote không trỏ đúng commit đã review sau khi push.', 'push_unknown', 'unknown', { phase: 'push' });
-        pushReceipt = { remote: binding.remote.display, repo, branch: run.branchName, sha, at: nowIso() };
+        try { remoteHead = await GB.lsRemote(ctx, branchRef, io); } catch (err) { keepCtx = true; throw effErr(`Đã push nhưng không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
+        if (!didPush || remoteHead !== sha) { keepCtx = true; throw effErr('Nhánh trên remote không trỏ đúng commit đã review sau khi push.', 'push_unknown', 'unknown', { phase: 'push' }); }
+        pushReceipt = { remote: rb.display, destHash: rb.destHash, repo, branch, sha, at: nowIso() };
       }
-      run.prPushed = { url: binding.remote.display, branch: run.branchName, sha };
-      onPhase('pushed', { kind: 'push', data: pushReceipt });
-      // RV-2: kiểm lại đích ngay trước gh (push đã xảy ra: lỗi ở đây là PARTIAL, gh không chạy).
-      if (!approvedRemote(run.repoCwd, binding.remote)) throw effErr('Remote origin đã đổi giữa push và tạo PR; không tạo PR (nhánh đã push lên remote đã duyệt).', 'stale_target', 'partial', { phase: 'pushed', diff: ['remote'] });
+      run.prPushed = { url: rb.display, branch, sha };
+      keepCtx = true; // từ đây trở đi kết quả có thể không rõ: giữ ngữ cảnh (đích đã duyệt) cho đối soát
+      phase('pushed', { kind: 'push', data: pushReceipt }, 'unknown');
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
+      const ghOpt = { repo, host: rb.host };
       let out;
-      try { out = await gh(['pr', 'create', '--repo', repo, '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]); } catch (err) {
-        // PR có thể đã được tạo (vd lỗi mạng sau khi gửi): không biết -> UNKNOWN, đối soát bằng "gh pr list --repo", không tạo lại.
+      try { out = await GB.gh(ctx, ['pr', 'create', '--repo', repo, '--head', branch, '--base', base, '--title', run.title, '--body', body], ghOpt, io); } catch (err) {
         throw effErr(`Đã push; tạo PR lỗi: ${err.message}`, 'pr_unknown', 'unknown', { phase: 'pushed' });
       }
       const created = (out.match(/https:\/\/\S+/g) || []).pop() || '';
       const cu = prUrlSlug(created);
       if (!cu || !sameRepo(cu.repo, repo)) throw effErr(`gh trả về PR không thuộc repo đã duyệt (${redactUrl(created) || 'không có URL'}).`, 'pr_identity_mismatch', 'unknown', { phase: 'pushed' });
       let view;
-      try { view = JSON.parse(await gh(['pr', 'view', String(cu.number), '--repo', repo, '--json', PR_FIELDS])); } catch (err) {
+      try { view = JSON.parse(await GB.gh(ctx, ['pr', 'view', String(cu.number), '--repo', repo, '--json', PR_FIELDS], ghOpt, io)); } catch (err) {
         throw effErr(`Đã tạo PR nhưng không đọc lại được định danh PR: ${err.message}`, 'pr_unknown', 'unknown', { phase: 'pushed' });
       }
-      const id = prIdentity(view, { repo, base: run.baseBranch, head: run.branchName, sha });
+      const id = prIdentity(view, { repo, base, head: branch, sha });
       if (!id.ok || view.url !== created) throw effErr(`PR không đúng định danh đã duyệt (${[...id.why, ...(view.url !== created ? ['url'] : [])].join(', ')}).`, 'pr_identity_mismatch', 'unknown', { phase: 'pushed' });
       run.prUrl = id.receipt.url;
+      keepCtx = false;
       try { cleanupWorktree(run); } catch (err) { logSafe('[PR: dọn worktree]', err); }
       return id.receipt;
     } finally {
+      if (ctx && !keepCtx) GB.removeCtx(ctx);
       this.busy.delete(run.id);
       this.wakeIdle(run.id);
     }
   }
 
-  // v5.4.4/v5.4.5 (đối soát PR, chỉ đọc): đo trên remote đã duyệt (ls-remote ghim URL) và repo GitHub đã duyệt (gh pr list --repo).
-  // Trả { pushed, pr, mismatch }: pushed true/false/null (không đọc được remote đã duyệt); pr = receipt (đúng định danh) /
-  // '' (gh nói không có PR nào từ nhánh này) / null (không đọc được); mismatch = có PR từ nhánh này nhưng sai định danh.
-  async reconcilePr(run, binding) {
-    const cur = approvedRemote(run.repoCwd, binding?.remote);
-    const repo = binding?.remote?.repo || (cur ? repoSlug(cur.raw) : null);
-    const exec = async (cmd, args, env = {}) => {
-      const res = await spawnCommand({ cmd, args, cwd: fs.existsSync(run.worktreePath || '') ? run.worktreePath : run.repoCwd, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', ...env }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
-      if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: mã ${res.code}`);
-      return res.stdout;
-    };
-    let pushed = null;
-    if (cur) { try { pushed = ((await exec('git', ['ls-remote', PIN_REMOTE, `refs/heads/${run.branchName}`], pinnedEnv(cur.pushUrl))).trim().split(/\s+/)[0] || null) === binding.head; } catch { pushed = null; } }
-    let pr = null; let mismatch = false;
-    if (repo) {
-      try {
-        const list = JSON.parse(await exec('gh', ['pr', 'list', '--repo', repo, '--head', run.branchName, '--state', 'all', '--json', PR_FIELDS], { GH_REPO: repo }));
-        if (!Array.isArray(list)) throw new Error('gh pr list không trả về danh sách');
-        const fromBranch = list.filter((p) => p && p.headRefName === run.branchName);
-        const good = fromBranch.map((p) => prIdentity(p, { repo, base: run.baseBranch, head: run.branchName, sha: binding.head })).find((x) => x.ok);
-        if (good) pr = good.receipt; else if (fromBranch.length) mismatch = true; else pr = '';
-      } catch { pr = null; }
-    }
-    return { pushed, pr, mismatch };
+  // v5.4.6 (đối soát PR, CHỈ ĐO): trên đích đã duyệt (ngữ cảnh broker còn giữ; hoặc đọc lại cấu hình repo, chỉ dùng khi khớp mã
+  // băm) và repo GitHub đã ghim. Dùng binding lúc duyệt (nhánh, commit, nhánh đích), không dùng payload run có thể đã đổi.
+  // Trả { pushed, pr, mismatch }: pushed true/false/null; pr = receipt / '' (không có PR nào từ nhánh này) / null (không đọc được).
+  async reconcilePr(run, binding, { ctxDir = null, effectId = 'rec' } = {}) {
+    const rb = binding?.remote || {};
+    const branch = binding?.branch || run.branchName; const repo = rb.repo || null;
+    const io = { registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) };
+    let ctx = GB.attachCtx(ctxDir); let temp = null;
+    try {
+      let destOk = false;
+      if (ctx) { try { destOk = GB.urlHash(GB.ctxDest(ctx)) === rb.destHash; } catch { destOk = false; } }
+      if (!destOk) {
+        const now = run.repoCwd ? GB.resolveDestination(run.repoCwd) : { refused: 'remote_missing' };
+        temp = GB.openRemoteCtx(effectId, !now.refused && now.destHash === rb.destHash ? now.dest : null);
+        ctx = temp; destOk = !now.refused && now.destHash === rb.destHash;
+      }
+      let pushed = null;
+      if (destOk) { try { pushed = (await GB.lsRemote(ctx, `refs/heads/${branch}`, io)) === binding.head; } catch { pushed = null; } }
+      let pr = null; let mismatch = false;
+      if (repo) {
+        try {
+          const list = JSON.parse(await GB.gh(ctx, ['pr', 'list', '--repo', repo, '--head', branch, '--state', 'all', '--json', PR_FIELDS], { repo, host: rb.host }, io));
+          if (!Array.isArray(list)) throw new Error('gh pr list không trả về danh sách');
+          const fromBranch = list.filter((p) => p && p.headRefName === branch);
+          const good = fromBranch.map((p) => prIdentity(p, { repo, base: binding.baseBranch, head: branch, sha: binding.head })).find((x) => x.ok);
+          if (good) pr = good.receipt; else if (fromBranch.length) mismatch = true; else pr = '';
+        } catch { pr = null; }
+      }
+      return { pushed, pr, mismatch };
+    } finally { if (temp) GB.removeCtx(temp); }
   }
 
   // Chạy tiếp run lỗi/đã dừng: giữ kế hoạch, nhánh và các bước đã xong.
@@ -1514,7 +1530,7 @@ class Orchestrator {
       try { rsnap = makeTestSnapshot(run); preCommit = rsnap.commit; } catch (err) { rsnap = null; preCommit = null; logSafe('[review snapshot]', err); }
     }
     const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
-    const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer, rsnap ? { cwd: rsnap.cwd, roBinds: SANDBOX.active && !STRICT ? [rsnap.src] : [] } : {});
+    const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer, rsnap ? { cwd: rsnap.cwd, roBinds: SANDBOX.active && !STRICT ? [rsnap.src, ...reviewerRoBinds(run)] : [] } : {});
     let rev;
     try { rev = await this.runStep(run, review, reviewPrompt(run, ev0, isMock)); } catch (err) { dropTestSnapshot(rsnap); throw err; }
     const rsnapOk = rsnap ? snapshotUnchanged(run, rsnap) : false;
@@ -1572,6 +1588,7 @@ class Orchestrator {
       // test. Bằng chứng ghi "tree X đã test" chỉ khi trước == sau; test làm đổi tree thì không tree nào được coi là đã test.
       const treeBefore = snap ? snap.tree : treeOf();
       const baseBefore = run.baseSha || null;
+      const cfgBefore = snap ? testConfigDigest(run) : null; // v5.4.6: input ngoài cây (deps) phải y hệt trước và sau test
       let res;
       try { res = await this.runStep(run, test); } finally {
         if (snap && res && res.code === 0 && run.status !== 'stopped') {
@@ -1582,8 +1599,9 @@ class Orchestrator {
           // Chỉ đọc được cưỡng chế khi sandbox chạy: hồ sơ engine gắn --ro-bind snapshot; hồ sơ strict gắn chỉ đọc mọi thư mục
           // không phải worktree đã xác minh (snapshot nằm trong repo gốc, ngoài worktree).
           const enforced = SANDBOX.active;
-          const ok = enforced && sOk && head === snap.commit && clean && (run.baseSha || null) === baseBefore;
-          run.testEvidence = { command: run.testCmd, exit: 0, mock: false, tree: ok ? snap.tree : null, treeBefore: snap.tree, treeAfter: sOk ? snap.tree : null, commit: snap.commit, base: baseBefore, readOnly: enforced, sandbox: sandboxFacts(), config: testConfigDigest(run), at: nowIso() };
+          const cfgAfter = testConfigDigest(run);
+          const ok = enforced && sOk && head === snap.commit && clean && (run.baseSha || null) === baseBefore && cfgAfter === cfgBefore;
+          run.testEvidence = { command: run.testCmd, exit: 0, mock: false, tree: ok ? snap.tree : null, treeBefore: snap.tree, treeAfter: sOk ? snap.tree : null, commit: snap.commit, base: baseBefore, readOnly: enforced, sandbox: sandboxFacts(), config: cfgAfter === cfgBefore ? cfgAfter : `changed-during-test:${cfgAfter}`, at: nowIso() };
         }
         dropTestSnapshot(snap);
       }
@@ -1645,6 +1663,8 @@ module.exports = {
   pinReviewed, // v5.4.3
   effectBinding, // v5.4.4
   testConfigDigest,
+  reviewerRoBinds, // v5.4.6
+  dependencyDigest, // v5.4.6
   casMerge,
   remoteOf,
   verifyPinned,

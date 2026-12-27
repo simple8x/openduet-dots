@@ -274,7 +274,9 @@ function buildStrict(argv, policy, env, ctx = {}) {
     if (engineGit) rw.push(L.common); else { ro.push(L.common); roFiles.push(path.join(L.top, '.git')); }
   } else if (L && L.kind === 'canonical' && engineGit) {
     rw.push(L.top);
-    if (p.cmd[1] === 'worktree' && ['add', 'remove', 'prune'].includes(p.cmd[2])) {
+    // v5.4.6: lệnh git của engine có tiền tố `-c k=v` (tắt hook/fsmonitor): bỏ qua đúng các cặp -c trước subcommand.
+    let i = 1; while (p.cmd[i] === '-c' && i + 1 < p.cmd.length) i += 2;
+    if (p.cmd[i] === 'worktree' && ['add', 'remove', 'prune'].includes(p.cmd[i + 1])) {
       const target = externalWorkspaceTarget(L.top, P);
       if (target) rw.push(target);
     }

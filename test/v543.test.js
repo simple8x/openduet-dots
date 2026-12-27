@@ -189,7 +189,9 @@ test('v5.4.3 git effect: commit đã pin không có commit gốc trong lịch s�
 test('v5.4.3 git effect: PR khi commit gốc trên remote chưa xác minh (khác commit gốc đã test) thì HOLD, không push gì', async () => {
   const g = grun();
   const remote = tmp('od543r-'); git(remote, 'init', '-q', '--bare');
-  git(g.repo, 'remote', 'add', 'origin', remote);
+  // v5.4.6: broker chỉ nhận giao thức được cấp; đường dẫn trần bị từ chối sớm hơn (transport_denied). Dùng file:// (test bật).
+  if (!process.env.OPENDUET_REMOTE_TRANSPORTS) process.env.OPENDUET_REMOTE_TRANSPORTS = 'https,ssh,file';
+  git(g.repo, 'remote', 'add', 'origin', `file://${remote}`);
   const mainBranch = git(g.repo, 'symbolic-ref', '--short', 'HEAD');
   // Remote có nhánh đích ở commit khác commit gốc đã test.
   const other = tmp('od543c-'); git(other, 'clone', '-q', remote, '.'); fs.writeFileSync(path.join(other, 'x.txt'), 'x\n'); C(other, 'add', '-A'); C(other, 'commit', '-qm', 'remote moved'); git(other, 'push', '-q', 'origin', `HEAD:refs/heads/${mainBranch}`);

@@ -171,13 +171,31 @@ function setQuestion(task, q) {
 // Bản gửi ra trình duyệt: bỏ đối tượng run nội bộ, lọc bí mật trong mọi chuỗi do agent sinh ra.
 // v5.4.4 (GAP-S1): MỘT trạng thái vòng đời, suy ra từ các trường sẵn có (không lưu riêng, nên không lệch nhau). Chuyển trạng thái
 // do harness đo (bằng chứng, sổ hiệu ứng), không do lời agent. Thứ tự kiểm = độ ưu tiên (trạng thái khoá đứng trước).
+// v5.4.6: lịch sử tác động của một việc, từ MỌI mục sổ (không chỉ mục cuối): đã push (receipt), đã có PR, đã merge, đã dọn
+// nhánh cục bộ. Tiếp tục/huỷ/tổng hợp mục tiêu dựa vào đây để không che tác động đã xảy ra.
+function effectHistory(t) {
+  const list = Array.isArray(t?.effects) && t.effects.length ? t.effects : (t?.effect ? [t.effect] : []);
+  const h = { pushed: null, pr: null, merged: null, discarded: false };
+  for (const e of list) {
+    if (!e) continue;
+    if (e.receipts?.push && !e.receipts.push.carried) h.pushed = e.receipts.push;
+    if (e.receipts?.push?.carried && !h.pushed) h.pushed = e.receipts.push;
+    if (e.action === 'pr' && e.state === 'CONFIRMED') h.pr = e.receipts?.pr || { url: e.result?.url || null };
+    if (e.action === 'merge' && e.state === 'CONFIRMED') h.merged = e.result || { commit: null };
+    if (e.action === 'discard' && e.state === 'CONFIRMED') h.discarded = true;
+  }
+  h.partial = Boolean(h.pushed && !h.pr && !h.merged);
+  h.happened = Boolean(h.pushed || h.pr || h.merged);
+  return h;
+}
+
 const LIFECYCLE = ['QUEUED', 'WORKING', 'PAUSED', 'NEEDS_INPUT', 'VERIFIED', 'AWAITING_APPROVAL', 'DISPATCHED', 'CONFIRMED', 'PARTIAL', 'UNKNOWN', 'CANCEL_REQUESTED', 'CANCELLED', 'FAILED', 'BLOCKED', 'DONE'];
 function lifecycleOf(t, { paused = false } = {}) {
   const e = t.effect;
   if (t.cancel === 'CANCEL_REQUESTED') return 'CANCEL_REQUESTED';
   if (e?.state === 'DISPATCHED') return 'DISPATCHED';
   if (e?.state === 'UNKNOWN' || t.outcome === 'unknown') return 'UNKNOWN';
-  if (e?.state === 'PARTIAL' || t.outcome === 'partial') return 'PARTIAL'; // v5.4.5: đã push, chưa có PR: không bao giờ là chưa tác dụng
+  if (e?.state === 'PARTIAL' || t.outcome === 'partial' || (effectHistory(t).partial && e?.state !== 'CONFIRMED')) return 'PARTIAL'; // đã push, chưa có PR (theo lịch sử receipt): không bao giờ là chưa tác dụng
   if (e?.state === 'CONFIRMED' && t.state === 'done') return 'CONFIRMED';
   if (t.cancel === 'CANCELLED' || t.outcome === 'cancelled') return 'CANCELLED';
   if (t.state === 'done') return t.outcome === 'failed' ? 'FAILED' : 'DONE';
@@ -239,4 +257,4 @@ function brief(tasks, { since = null, usage = null } = {}) {
   return lines.join('\n');
 }
 
-module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, sealEvidence, evidenceIntact, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, lifecycleOf, LIFECYCLE, contractOf, contractIntact, brief, oneLine };
+module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, sealEvidence, evidenceIntact, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, lifecycleOf, LIFECYCLE, effectHistory, contractOf, contractIntact, brief, oneLine };

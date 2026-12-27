@@ -226,10 +226,11 @@ class Worker {
       task.question = null;
       task.state = st;
       if (st === 'done') {
-        task.outcome = run.status === 'rejected' ? 'cancelled' : 'done'; // v5.4: kết cục tách khỏi trạng thái
+        const pushedBefore = run.status === 'rejected' ? T.effectHistory(task).pushed : null; // v5.4.6: huỷ nhánh cục bộ không xoá lịch sử push
+        task.outcome = run.status === 'rejected' ? (pushedBefore ? 'partial' : 'cancelled') : 'done'; // v5.4: kết cục tách khỏi trạng thái
         task.finishedAt ||= T.nowIso();
         task.answer = run.answer || task.answer;
-        task.result = run.prUrl ? `PR: ${run.prUrl}` : (run.status === 'merged' ? `Đã merge ${run.branchName} vào ${run.baseBranch || 'nhánh hiện tại'}.` : (run.status === 'rejected' ? 'Đã huỷ.' : (run.summary || '')));
+        task.result = run.prUrl ? `PR: ${run.prUrl}` : (run.status === 'merged' ? `Đã merge ${run.branchName} vào ${run.baseBranch || 'nhánh hiện tại'}.` : (run.status === 'rejected' ? (pushedBefore ? `Đã dọn nhánh cục bộ. Nhánh ${pushedBefore.branch || run.branchName} (${String(pushedBefore.sha || '').slice(0, 12)}) đã được push lên ${pushedBefore.remote || 'remote'} trước đó và vẫn còn; chưa có PR.` : 'Đã huỷ.') : (run.summary || '')));
       }
     }
     task.updatedAt = T.nowIso();
@@ -262,14 +263,15 @@ class Worker {
     let base = T.mergeQuestion(run, { stale });
     // v5.4.5: nhánh đã push lên remote đã duyệt (PARTIAL, giữ receipt push): chỉ tiếp tục phần PR (hoặc huỷ nhánh cục bộ),
     // không merge cục bộ, cần duyệt mới.
-    if (task.effect?.state === 'PARTIAL') base = partialQuestion(run, base, task.effect);
+    const hist = T.effectHistory(task);
+    if (hist.partial) base = partialQuestion(run, base, { receipts: { push: hist.pushed } });
     const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
     if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
     q.evidenceId = run.evidence?.id || null; // v5.4.1: câu hỏi gắn đúng bằng chứng lúc hỏi
     q.binding = this.broker.bindingOf(task); // v5.4.4: đích đầy đủ (repo, remote, nhánh/commit gốc, commit/cây đã review, bằng chứng)
     // v5.4.5: câu hỏi nêu rõ đích của PR (remote push thật + repo GitHub mà gh sẽ tạo PR), đúng giá trị đã bind.
     const rb = q.binding?.remote;
-    q.options = q.options.map((o) => (o.id !== 'pr' ? o : { ...o, detail: rb?.repo ? `Push nhánh lên ${rb.display} và mở PR trên ${rb.repo} (nhánh đích ${run.baseBranch}). Ra ngoài máy.` : 'Không suy được repo GitHub đích từ URL remote origin: PR sẽ bị từ chối, không push.' }));
+    q.options = q.options.map((o) => (o.id !== 'pr' ? o : { ...o, detail: rb?.repo ? `Push nhánh lên ${rb.display} và mở PR trên ${rb.repo} (nhánh đích ${run.baseBranch}). Ra ngoài máy.${rb.boundary === 'sandbox' ? '' : rb.boundary === 'none' ? ' Cảnh báo: sandbox tắt, agent cùng quyền có thể sửa đích/khoá xác thực (ranh giới không cưỡng chế được).' : ' Cảnh báo: khoá xác thực nằm chỗ agent đọc được (HOME server hoặc ngoài data/); ranh giới đích không cưỡng chế được.'}` : 'Không suy được repo GitHub đích từ URL remote origin: PR sẽ bị từ chối, không push.' }));
     this.setQuestion(task, q);
   }
 
@@ -304,10 +306,18 @@ class Worker {
   async effect(task, action, ev, by, gen) {
     const run = task.run;
     const stopped = () => this.isPaused() || (gen !== undefined && gen !== this.epoch());
-    const deny = (code, msg) => { this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'refused', code }); return refuse(code, msg); };
+    // v5.4.6: ý định (APPROVED) đã ghi bền cùng "câu hỏi đã dùng" (đường duyệt tay), hoặc được tạo + ghi bền ngay trước dispatch.
+    let entry = ev?.intent || null;
+    const deny = (code, msg) => {
+      this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'refused', code });
+      if (entry && entry.state === 'APPROVED') {
+        try { this.broker.refuse(task, entry, code, msg, { projected: !ev?.intent }); } catch (err) { return { status: 503, body: { error: err.message, code: 'ledger_write_failed', keepConsumed: true } }; }
+      }
+      return refuse(code, msg);
+    };
     if (this.broker.locked(task)) return deny('effect_unknown', lockErr().message);
     if (task.cancel) return deny('cancel_requested', 'Mục tiêu đã yêu cầu huỷ việc này.');
-    if (task.effect?.state === 'PARTIAL' && action === 'merge') return deny('partial_effect', 'Nhánh đã được push lên remote cho PR; chỉ tiếp tục tạo PR (hoặc huỷ nhánh).');
+    if (action === 'merge' && T.effectHistory(task).partial) return deny('partial_effect', 'Nhánh đã được push lên remote cho PR; chỉ tiếp tục tạo PR (hoặc huỷ nhánh).');
     if (stopped()) return deny('stopped', 'Đang dừng tất cả hoặc lệnh có từ trước khi Dừng tất cả.');
     const untrusted = this.trustRefusal(task);
     if (untrusted && action !== 'discard') return deny('sandbox_required', untrusted);
@@ -341,12 +351,15 @@ class Worker {
       if (run.baseSha && (head !== run.baseSha || (testedBase && testedBase !== run.baseSha))) return deny('stale_base', 'Nhánh đích không còn ở commit gốc đã test; bấm Test và review lại để cập nhật nhánh gốc rồi test lại.');
     }
     if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
-    // v5.4.4: tác động đi qua broker: sổ hiệu ứng ghi bền DISPATCHED trước khi chạm Git; kết quả CONFIRMED / NOT_APPLIED / UNKNOWN.
-    let entry;
+    // v5.4.4/v5.4.6: tác động đi qua broker: ý định APPROVED (ghi bền) -> DISPATCHED (ghi bền trước khi chạm Git) -> kết quả.
+    if (!entry) {
+      try { entry = this.broker.intent(task, action, ev?.binding || this.broker.bindingOf(task), by, { questionId: ev?.questionId || null, epoch: this.epoch() }); } catch (err) { return deny(err.code || 'effect_refused', err.message); }
+      try { this.persistApproval(); } catch (err) { entry.undo(); entry = null; return { status: 503, body: { error: `Không ghi bền được ý định tác động: ${err.message}`, code: 'ledger_write_failed' } }; }
+    }
     if (action === 'pr') task.effectInFlight = true;
-    try { entry = await this.broker.dispatch(task, action, ev?.binding || this.broker.bindingOf(task), by, { questionId: ev?.questionId || null }); } catch (err) {
+    try { entry = await this.broker.dispatch(task, entry); } catch (err) {
       if (action === 'pr') task.effectInFlight = false;
-      return deny(err.code || 'effect_refused', err.message); // chưa chạm Git (ghi sổ lỗi hoặc đang khoá)
+      return deny(err.code || 'effect_refused', err.message); // chưa chạm Git (ghi DISPATCHED lỗi, ý định đổi hoặc đang khoá)
     }
     if (action === 'pr') task.effectInFlight = false;
     const out = this.project(task, entry, { live: true });
@@ -385,8 +398,11 @@ class Worker {
     else if (entry.state === 'UNKNOWN') out = this.afterEffect(task, entry);
     else if (entry.state === 'PARTIAL') out = this.afterPartial(task, entry);
     else if (entry.state === 'NOT_APPLIED') out = live ? this.afterEffect(task, entry) : this.afterNotApplied(task, entry);
-    else return null; // DISPATCHED: chưa có kết quả để chiếu
-    if (task.effect === entry && entry.projected !== true) { entry.projected = true; this.persistApproval(); }
+    else if (entry.state === 'REFUSED') { if (live) return null; out = this.afterNotApplied(task, entry, { refused: true }); }
+    else return null; // APPROVED / DISPATCHED: chưa có kết quả để chiếu
+    // Chiếu là dữ liệu dựng lại được: ghi lỗi không biến tác động đã xác nhận thành chưa xảy ra (sổ vẫn là nguồn sự thật;
+    // projected còn false -> khởi động lại chiếu lại). Không ném.
+    if (task.effect === entry && entry.projected !== true) { entry.projected = true; try { this.persistApproval(); } catch { entry.projected = false; } }
     return out;
   }
 
@@ -401,19 +417,19 @@ class Worker {
       return { status: 409, body: { error: entry.error, code: 'cancelled_partial', started: true, partial: true, cancelled: true, phase: 'pushed' } };
     }
     if (run && run.worktreePath && fs.existsSync(run.worktreePath)) { run.status = 'await_merge'; this.askMerge(task); }
-    else { task.state = 'stopped'; task.outcome = 'partial'; task.blocked = { code: 'partial_effect', reason: 'Đã push nhánh lên remote, chưa có PR, và nhánh cục bộ không còn; tạo PR thủ công nếu cần.' }; }
+    else { task.state = 'stopped'; task.question = null; task.outcome = 'partial'; task.blocked = { code: 'partial_effect', reason: 'Đã push nhánh lên remote, chưa có PR, và nhánh cục bộ không còn; tạo PR thủ công nếu cần.' }; }
     T.addUpdate(task, `Đã push nhánh lên remote đã duyệt, chưa có PR${entry.error ? ` (${T.oneLine(entry.error, 160)})` : ''}. Duyệt lại nếu muốn tạo PR.`);
     this.onChange(task);
     return { status: 409, body: { error: entry.error, code: entry.code || 'partial_effect', started: true, partial: true, phase: 'pushed', question: task.question || undefined } };
   }
 
   // NOT_APPLIED đo được (đối soát / khởi động lại): mở khoá, hỏi lại bằng câu hỏi mới (duyệt mới); mục tiêu đã dừng -> huỷ.
-  afterNotApplied(task, entry) {
+  afterNotApplied(task, entry, { refused = false } = {}) {
     Object.assign(task, { blocked: null, outcome: null, approvalInDoubt: null });
     if (task.cancel === 'CANCEL_REQUESTED') { this.afterEffect(task, entry); return null; }
     if (task.run && task.run.worktreePath && fs.existsSync(task.run.worktreePath)) { task.run.status = 'await_merge'; this.askMerge(task); }
-    else { task.state = 'stopped'; task.blocked = { code: 'not_applied', reason: 'Đối soát: tác động chưa xảy ra và nhánh không còn; giao lại việc nếu cần.' }; }
-    T.addUpdate(task, 'Đối soát: tác động chưa xảy ra; cần duyệt lại nếu vẫn muốn làm.');
+    else { task.state = 'stopped'; task.question = null; if (task.run) task.run.status = 'stopped'; task.blocked = { code: 'not_applied', reason: 'Đối soát: tác động chưa xảy ra và nhánh không còn; giao lại việc nếu cần.' }; }
+    T.addUpdate(task, refused ? 'Lần duyệt trước chưa được thực hiện (dừng trước khi tác động bắt đầu); lần duyệt đó không dùng lại, cần duyệt lại.' : 'Đối soát: tác động chưa xảy ra; cần duyệt lại nếu vẫn muốn làm.');
     this.onChange(task);
     return null;
   }
@@ -509,21 +525,33 @@ class Worker {
     // mới (id mới, bối cảnh mới): muốn làm lại phải duyệt lại.
     q.consumed = true;
     q.consumedChoice = choice;
-    // Synchronous durable write BEFORE effect, not eventual UI/state save.
-    // If this throws, never begin the action. Recovery treats the persisted
-    // consumed marker as an unknown outcome if no terminal state was committed.
-    this.persistApproval();
+    // v5.4.6: MỘT lần ghi bền cho cả "câu hỏi đã dùng" và ý định tác động (APPROVED: effect ID, payload đã duyệt, chính sách,
+    // epoch). Ghi lỗi -> không có gì được ghi, không bắt đầu gì, câu hỏi vẫn mở như trước.
+    let intent = null;
+    if (['merge', 'pr', 'discard'].includes(choice)) {
+      try { intent = this.broker.intent(task, choice, q.binding || this.broker.bindingOf(task), 'user', { questionId: q.id, ctx: q.ctx || null, epoch: this.epoch() }); } catch (err) { q.consumed = false; delete q.consumedChoice; return refuse(err.code || 'effect_refused', err.message); }
+    }
+    try { this.persistApproval(); } catch (err) {
+      q.consumed = false; delete q.consumedChoice; if (intent) intent.undo();
+      return { status: 503, body: { error: `Không ghi bền được lần duyệt: ${err.message}`, code: 'ledger_write_failed' } };
+    }
+    // Mở lại câu hỏi CHỈ khi chắc chắn chưa có gì xảy ra, và chỉ khi ghi bền được; ghi lỗi -> giữ "đã dùng" (fail closed).
     const reopen = (r) => {
-      if (task.question === q) { q.consumed = false; delete q.consumedChoice; this.persistApproval(); }
+      if (r?.body?.keepConsumed) return r;
+      if (task.question === q) {
+        q.consumed = false; delete q.consumedChoice; if (intent && intent.state === 'REFUSED') intent.projected = true;
+        try { this.persistApproval(); } catch (err) { q.consumed = true; q.consumedChoice = choice; if (intent) intent.projected = false; return { status: 503, body: { error: `Không ghi bền được: ${err.message}`, code: 'ledger_write_failed', keepConsumed: true } }; }
+      }
       return r;
     };
     if (['merge', 'pr', 'discard'].includes(choice)) {
       let r;
-      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId, binding: q.binding || null, questionId: q.id }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId, binding: q.binding || null, questionId: q.id, intent }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true, unknown: true } }; }
       if (r.status === 200) return r;
+      if (r.body.keepConsumed) { this.onChange(task); return r; }
       if (r.body.started && (r.body.unknown || r.body.cancelled || r.body.partial)) { this.onChange(task); return r; }
       if (r.body.started) { this.askMerge(task, ['stale_base', 'cas_failed', 'pr_base_unverified'].includes(r.body.code) ? 'target' : ['stale_target', 'pin_mismatch', 'base_not_ancestor'].includes(r.body.code)); this.onChange(task); r.body.question = task.question; return r; }
-      reopen(r);
+      { const ro = reopen(r); if (ro !== r) { this.onChange(task); return ro; } }
       if (r.body.code === 'stale_evidence') { this.askMerge(task); this.onChange(task); r.body.question = task.question; }
       if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
       return r;

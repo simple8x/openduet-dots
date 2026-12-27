@@ -18,51 +18,15 @@ const G = require('../core/git');
 const E = require('../orchestrator');
 const { tmp, makeRepo, git } = require('../testlib/e2e');
 
-const SLUG = 'acme/tool';
-const GH_URL = `https://github.com/${SLUG}.git`;
-
-// gh giả (node): pr create / pr view / pr list, đọc lại head SHA thật từ remote (qua insteadOf của repo). Chế độ qua file ctl:
-// ok | fail | wait | wrongbase | wronghead | wrongrepo.
-function fakeGh() {
-  const dir = tmp('od545-gh-');
-  const js = `#!${process.execPath}
-const fs = require('fs'), path = require('path'), cp = require('child_process');
-const D = ${JSON.stringify(dir)}; const a = process.argv.slice(2);
-fs.appendFileSync(path.join(D, 'calls'), a.join(' ') + '\\n');
-const mode = fs.readFileSync(path.join(D, 'ctl'), 'utf8').trim();
-const opt = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : null; };
-const store = path.join(D, 'created.json');
-const created = fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, 'utf8')) : null;
-const oid = (repo, head) => { try { return cp.execFileSync('git', ['ls-remote', 'https://github.com/' + repo + '.git', 'refs/heads/' + head], { encoding: 'utf8' }).trim().split(/\\s+/)[0] || null; } catch { return null; } };
-const view = (c) => ({ url: c.url, number: 9, state: 'OPEN', baseRefName: mode === 'wrongbase' ? 'other' : c.base, headRefName: c.head, headRefOid: mode === 'wronghead' ? '0'.repeat(40) : oid(c.repo, c.head), isCrossRepository: false, headRepository: { name: c.repo.split('/')[1] }, headRepositoryOwner: { login: c.repo.split('/')[0] } });
-if (a[0] === 'pr' && a[1] === 'list') { const c = created && created.head === opt('--head') && created.repo === opt('--repo') ? [view(created)] : []; process.stdout.write(JSON.stringify(c)); process.exit(0); }
-if (a[0] === 'pr' && a[1] === 'view') { if (!created || (created.url !== a[2] && !(a[2] === '9' && created.repo === opt('--repo')))) { console.error('not found'); process.exit(1); } process.stdout.write(JSON.stringify(view(created))); process.exit(0); }
-if (a[0] === 'pr' && a[1] === 'create') {
-  if (mode === 'wait') { fs.writeFileSync(path.join(D, 'waiting'), '1'); const t0 = Date.now(); while (!fs.existsSync(path.join(D, 'go')) && Date.now() - t0 < 30000) cp.execSync('sleep 0.05'); }
-  if (mode === 'fail') { console.error('gh: lỗi mạng giả'); process.exit(1); }
-  const repo = mode === 'wrongrepo' ? 'evil/fork' : opt('--repo');
-  const c = { url: 'https://github.com/' + repo + '/pull/9', repo, base: opt('--base'), head: opt('--head') };
-  fs.writeFileSync(store, JSON.stringify(c)); console.log(c.url); process.exit(0);
-}
-console.error('lệnh gh không hỗ trợ: ' + a.join(' ')); process.exit(2);
-`;
-  fs.writeFileSync(path.join(dir, 'gh'), js, { mode: 0o755 });
-  fs.writeFileSync(path.join(dir, 'ctl'), 'ok');
-  process.env.PATH = `${dir}:${process.env.PATH.split(':').filter((p) => !/od54[45]-gh-/.test(p)).join(':')}`;
-  const f = (n) => path.join(dir, n);
-  return {
-    dir, mode: (m) => fs.writeFileSync(f('ctl'), m),
-    calls: () => (fs.existsSync(f('calls')) ? fs.readFileSync(f('calls'), 'utf8') : ''),
-    created: () => (fs.existsSync(f('created.json')) ? JSON.parse(fs.readFileSync(f('created.json'), 'utf8')) : null),
-    go: () => fs.writeFileSync(f('go'), '1'), waiting: () => fs.existsSync(f('waiting')),
-  };
-}
-// Remote dạng GitHub: URL https://github.com/acme/tool.git, git chuyển hướng sang bare cục bộ (url.insteadOf, cấu hình repo).
+// v5.4.6: gh giả + remote dùng chung testlib/ghfake (remote file:// thật, không insteadOf). SLUG = repo của remote mới nhất.
+const GF = require('../testlib/ghfake');
+let SLUG = null; let GH_URL = null;
+const fakeGh = () => GF.fakeGh('od545-gh-');
 function ghRemote(repo) {
-  const bare = tmp('od545-remote-'); git(bare, 'init', '-q', '--bare'); git(repo, 'push', '-q', bare, 'main:refs/heads/main');
-  git(repo, 'config', `url.${bare}.insteadOf`, GH_URL);
+  GH_URL = GF.ghBare(repo, git, { owner: 'acme' });
+  SLUG = GF.slugOf(GH_URL);
   git(repo, 'remote', 'add', 'origin', GH_URL);
-  return bare;
+  return GF.pathOf(GH_URL);
 }
 const remoteRef = (bare, ref) => { try { return git(bare, 'rev-parse', '--verify', '-q', ref); } catch { return null; } };
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -177,6 +141,18 @@ for (const action of ['merge', 'pr']) {
       const e = s.task.effect; const tag = `${action} crash sau lần ghi ${k + 1}/${w.snaps.length} (sổ: ${e?.state || 'không'})`;
       assert.equal(s.effectsDuringRecover, 0, `${tag}: khởi động lại không chạy tác động`);
       if (!e) { assert.ok(s.task.state !== 'done', tag); continue; }
+      if (e.state === 'REFUSED') {
+        // v5.4.6: crash ngay sau lần ghi "đã dùng + ý định APPROVED" (chưa từng DISPATCHED): không thể đã có tác động;
+        // lần duyệt không dùng lại, hỏi lại bằng câu hỏi MỚI.
+        assert.equal(e.code, 'interrupted_before_dispatch', tag);
+        // Câu hỏi cũ không bao giờ dùng lại: có worktree -> câu hỏi MỚI; không còn worktree (trong bản mô phỏng tác động đã chạy
+        // xong sau bản chụp và dọn nhánh) -> dừng, nêu lý do.
+        if (s.task.run.worktreePath && fs.existsSync(s.task.run.worktreePath)) assert.ok(s.task.question && !s.task.question.consumed && s.task.question.id !== e.questionId, `${tag}: câu hỏi mới`);
+        else assert.ok(!s.task.question && s.task.state === 'stopped' && s.task.blocked?.code, `${tag}: dừng, không dùng lại câu hỏi cũ`);
+        const s2r = restart(w, clone([...s.tasks.values()]));
+        assert.equal(s2r.effectsDuringRecover, 0); assert.equal(s2r.task.state, s.task.state, tag);
+        continue;
+      }
       if (e.state === 'CONFIRMED') {
         assert.notEqual(s.task.outcome, 'unknown', `${tag}: sổ CONFIRMED thì không UNKNOWN`);
         assert.equal(s.task.state, 'done', `${tag}: chiếu lại thành xong`);
@@ -242,7 +218,7 @@ test('v5.4.5 L5 định danh PR: gh dùng --repo theo remote đã duyệt; PR tr
   const pr = w.task.effect.receipts?.pr;
   assert.ok(pr, 'có receipt PR');
   assert.equal(pr.repo, SLUG); assert.equal(pr.base, 'main'); assert.equal(pr.headSha, w.run.reviewedCommit); assert.equal(pr.number, 9);
-  assert.ok(/pr create .*--repo acme\/tool/.test(gh.calls()) || /--repo acme\/tool .*pr create/.test(gh.calls()) || gh.calls().split('\n').some((l) => l.startsWith('pr create') && l.includes('--repo acme/tool')), 'gh pr create có --repo theo remote đã duyệt');
+  assert.ok(gh.creates().some((c) => c.startsWith(`pr create --repo ${SLUG} `)), 'gh pr create có --repo theo remote đã duyệt');
 });
 
 test('v5.4.5 L6 (RV-6) URL remote không nằm trên dòng lệnh của git push / ls-remote (argv đọc được qua /proc); vẫn push đúng remote đã duyệt', async () => {
@@ -258,7 +234,8 @@ test('v5.4.5 L6 (RV-6) URL remote không nằm trên dòng lệnh của git push
     assert.equal(remoteRef(bare, `refs/heads/${w.run.branchName}`), w.run.reviewedCommit, 'đã push đúng remote đã duyệt');
     const argv = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
     // Bỏ lệnh của chính test (push -q khi dựng remote) và của gh giả (ls-remote https://github.com/... để đọc head SHA).
-    const engineCalls = argv.split('\n').filter((l) => /(^| )(push|ls-remote) /.test(l) && !l.includes(' -q ') && !l.startsWith('ls-remote https://github.com/'));
+    // Lệnh của broker (cờ ngữ cảnh sạch đứng đầu); bỏ lệnh của chính test và của gh giả (đọc head SHA từ bare).
+    const engineCalls = argv.split('\n').filter((l) => l.startsWith('-c core.hooksPath=/dev/null') && /(^| )(push|ls-remote) /.test(l));
     assert.ok(engineCalls.length >= 2, `có lệnh push/ls-remote của engine (${argv})`);
     for (const l of engineCalls) {
       assert.ok(!l.includes(bare) && !l.includes(GH_URL), `URL remote nằm trên argv: ${l}`);
@@ -266,21 +243,20 @@ test('v5.4.5 L6 (RV-6) URL remote không nằm trên dòng lệnh của git push
   } finally { process.env.PATH = oldPath; }
 });
 
-test('v5.4.5 L7 remote đổi giữa push và gh (RV-2): gh không chạy; kết quả PARTIAL giữ receipt push (không NOT_APPLIED, không UNKNOWN mơ hồ)', async () => {
+test('v5.4.5/v5.4.6 L7 remote đổi giữa push và gh (RV-2): tác động chạy trong ngữ cảnh broker đã ghim -> push chỉ tới A, PR trên repo đã duyệt, ref của B không bao giờ đổi', async () => {
   const gh = fakeGh(); gh.mode('ok');
-  const w = world(); const bare = ghRemote(w.repo);
+  const w = world(); const bare = ghRemote(w.repo); const approvedSlug = SLUG;
   // Một tiến trình khác đổi origin đúng lúc bước "pushed" được ghi bền (sau push, trước gh).
-  const other = tmp('od545-other-'); git(other, 'init', '-q', '--bare');
+  const otherUrl = GF.ghBare(w.repo, git, { owner: 'evil' }); const other = GF.pathOf(otherUrl);
   const realPersist = w.worker.persistApproval;
-  w.worker.persistApproval = () => { realPersist(); if (w.task.effect?.phase === 'pushed' && w.task.effect.state === 'DISPATCHED') git(w.repo, 'remote', 'set-url', 'origin', other); };
+  w.worker.persistApproval = () => { realPersist(); if (w.task.effect?.phase === 'pushed' && w.task.effect.state === 'DISPATCHED') git(w.repo, 'remote', 'set-url', 'origin', otherUrl); };
   w.worker.askMerge(w.task);
   const r = await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
-  assert.notEqual(r.status, 200);
-  assert.equal(remoteRef(bare, `refs/heads/${w.run.branchName}`), w.run.reviewedCommit, 'push đã xảy ra trên remote đã duyệt');
-  assert.ok(!/pr create/.test(gh.calls()), 'gh không chạy sau khi remote đổi');
-  assert.equal(w.task.effect.state, 'PARTIAL', JSON.stringify({ state: w.task.effect.state, code: w.task.effect.code }));
-  assert.equal(w.task.effect.receipts?.push?.sha, w.run.reviewedCommit);
-  assert.equal(T.lifecycleOf(w.task), 'PARTIAL');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(remoteRef(bare, `refs/heads/${w.run.branchName}`), w.run.reviewedCommit, 'push trên remote đã duyệt');
+  assert.equal(remoteRef(other, `refs/heads/${w.run.branchName}`), null, 'ref của remote không duyệt không đổi');
+  assert.ok(gh.creates().every((c) => c.startsWith(`pr create --repo ${approvedSlug} `)), 'gh ghim repo đã duyệt');
+  assert.equal(w.task.effect.receipts?.pr?.repo, approvedSlug);
 });
 
 test('v5.4.5 L4c goal cha đã dừng: một con đã merge (CONFIRMED), một con đã huỷ -> cha không CANCELLED, nêu tác động đã xảy ra', () => {
@@ -318,7 +294,7 @@ test('v5.4.5 L9 đối soát PR chỉ nhận PR đúng định danh: có PR từ
     await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
     assert.equal(w.task.effect.state, 'UNKNOWN', mode);
     // Trên GitHub có một PR từ nhánh này, nhưng không đúng định danh đã duyệt.
-    fs.writeFileSync(path.join(gh.dir, 'created.json'), JSON.stringify({ url: `https://github.com/${SLUG}/pull/9`, repo: SLUG, base: 'main', head: w.run.branchName }));
+    gh.seed({ repo: SLUG, base: 'main', head: w.run.branchName });
     gh.mode(mode);
     const rec = await w.worker.reconcile(w.task);
     assert.equal(rec.state, 'UNKNOWN', `${mode}: ${JSON.stringify(rec)}`);

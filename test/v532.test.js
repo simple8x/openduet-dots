@@ -287,7 +287,9 @@ test('audit B4: consumed approval persists synchronously before effect and canno
   assert.equal(external, 1);
   const broken = wworld();
   broken.worker.persistApproval = () => { throw new Error('disk full'); };
-  await assert.rejects(ans(broken), /disk full/);
+  // v5.4.6: ghi bền lần duyệt lỗi -> trả 503 ledger_write_failed (không ném ra ngoài), không ghi gì, không bắt đầu tác động.
+  const br = await ans(broken);
+  assert.equal(br.status, 503); assert.equal(br.body.code, 'ledger_write_failed');
   assert.equal(broken.calls.merge, 0, 'persistence failure must not start action');
 });
 
@@ -325,7 +327,7 @@ test('audit strict: legacy unisolated approve/retry/resume never start a writer'
 
 test('audit B4 e2e: kill server after local fake PR side effect, restart and new idempotency key cannot replay approval', { ...OPT, skip: IS_ROOT && 'run as nonroot' }, async () => {
   // v5.4.3: PR cần bằng chứng đủ (test trên nguồn chỉ đọc -> cần sandbox) và commit gốc trên remote đã xác minh.
-  const s = await boot();
+  const s = await boot({ env: require('../testlib/ghfake').TRANSPORT_ENV });
   // v5.4.5: PR cần repo GitHub đích suy từ URL remote đã duyệt: remote dạng GitHub chuyển hướng sang bare cục bộ (insteadOf).
   const repo = makeRepo(); const ghUrl = require('../testlib/ghfake').ghBare(repo, G); const remote = require('../testlib/ghfake').pathOf(ghUrl);
   G(repo, 'remote', 'add', 'origin', ghUrl);
@@ -349,7 +351,7 @@ esac
     s.hardKill();
     await request;
     await s.kill();
-    const restarted = await boot({ dir: s.dir, env: { OPENDUET_SANDBOX: 'off' } });
+    const restarted = await boot({ dir: s.dir, env: { OPENDUET_SANDBOX: 'off', ...require('../testlib/ghfake').TRANSPORT_ENV } });
     const saved = await restarted.task(t.id);
     assert.ok(['approval_in_doubt', 'effect_unknown'].includes(saved.blocked.code), saved.blocked.code); // v5.4.4
     const again = await restarted.req('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice: 'pr' }, { 'idempotency-key': 'crash-pr-fresh-key' });

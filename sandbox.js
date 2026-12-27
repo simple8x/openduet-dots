@@ -69,10 +69,15 @@ function wrap(cmd, args, cwd, { roBinds = [] } = {}) {
 }
 
 // Biến OPENDUET_* (có PIN) không bao giờ truyền xuống tiến trình con.
+// v5.4.6: thông tin xác thực của broker (token gh/GitHub, askpass, ssh-agent) KHÔNG truyền xuống agent/test/git chạy trong
+// sandbox: chỉ broker (core/git-broker.js, env allowlist riêng) được dùng. Caller vẫn có thể truyền tường minh qua extra.
+const CRED_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_TERMINAL_PROMPT'];
 function childEnv(extra) {
-  const env = { ...process.env, ...extra };
+  const base = { ...process.env };
+  for (const k of CRED_ENV) delete base[k];
+  const env = { ...base, ...extra };
   for (const k of Object.keys(env)) if (k.toUpperCase().startsWith('OPENDUET_')) delete env[k];
   return env;
 }
 
-module.exports = { wrap, childEnv, isProtected, sandbox: { ...status, required: MODE === 'required' } };
+module.exports = { CRED_ENV, wrap, childEnv, isProtected, APP_DIR, DATA_DIR, sandbox: { ...status, required: MODE === 'required' } };

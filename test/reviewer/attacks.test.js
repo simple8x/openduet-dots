@@ -180,9 +180,19 @@ test('ATK-REC-3 reconcile PR when gh list fails and remote changed -> stays UNKN
   gh.listFail(true);
   assert.equal((await w.worker.reconcile(w.task)).state, 'UNKNOWN');
   gh.listFail(false);
+  // v5.4.6: broker giữ đích đã duyệt trong ngữ cảnh riêng (data/broker) cho đối soát. Để giữ đúng ý của phá thử (đích đã duyệt
+  // KHÔNG đo được -> fail closed), bỏ cả ngữ cảnh đó rồi đổi remote: pushed không đo được, gh nói không có PR -> vẫn UNKNOWN.
+  if (w.task.effect.ctxDir) fs.rmSync(w.task.effect.ctxDir, { recursive: true, force: true });
   const B = bare(w.repo); git(w.repo, 'remote', 'set-url', 'origin', B);
   const r2 = await w.worker.reconcile(w.task);
   assert.equal(r2.state, 'UNKNOWN', 'remote changed: pushed unknown, gh says none -> must stay UNKNOWN');
+  // Đặt lại đúng remote đã duyệt (khớp mã băm): đo được đã push, chưa có PR -> PARTIAL giữ receipt; B không bị đụng; không tạo PR.
+  git(w.repo, 'remote', 'set-url', 'origin', A);
+  const r3 = await w.worker.reconcile(w.task);
+  assert.equal(r3.state, 'PARTIAL', JSON.stringify(r3));
+  assert.equal(w.task.effect.receipts?.push?.sha, w.run.reviewedCommit);
+  assert.equal(remoteRef(B, `refs/heads/${w.run.branchName}`), null);
+  assert.equal(gh.creates().length, 1, 'chỉ lần tạo PR lỗi ban đầu');
 });
 
 test('ATK-REC-4 gh created the PR then errored -> UNKNOWN; reconcile finds it -> CONFIRMED; no second create', async (t) => {
@@ -340,8 +350,11 @@ test('ATK-EV-1 ignored node_modules (symlinked into snapshots) changed after evi
   const q = w.task.question;
   fs.writeFileSync(path.join(w.run.worktreePath, 'node_modules', 'dep', 'index.js'), 'module.exports = "swapped after test";');
   const r = await w.worker.answer(w.task, { questionId: q.id, choice: 'merge' });
-  // Documented as residual R5. We record the observed behaviour; this is not counted as a new finding.
-  assert.equal(r.status, 200, 'expected: still allowed (known residual R5)');
+  // v5.4.6 (contract gate evidence): input ngoài cây (deps) đổi sau khi có bằng chứng -> fail closed. Bản gốc của reviewer ghi
+  // nhận hành vi cũ (200, rủi ro R5 đã khai); contract v5.4.6 yêu cầu đóng R5, nên kỳ vọng đổi thành bị từ chối, không merge.
+  assert.notEqual(r.status, 200, 'dependency đổi sau test: không merge');
+  assert.equal(r.body.code, 'stale_evidence', JSON.stringify(r.body));
+  assert.equal(w.counts.merge, 0);
 });
 
 test('ATK-SBX-1 engine profile: reviewer sandbox (snapshot ro-bound) can still write the main repo .git/config (e.g. add an upstream remote)', (t) => {
