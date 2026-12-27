@@ -350,12 +350,10 @@ CI: `.github/workflows/ci.yml`
   ghi `/proc` bị khoá; sandbox chạy không có `/proc`. Một số công cụ cần
   `/proc` sẽ không chạy.
 - **Sandbox không có seccomp cứng**: mới có namespace + drop capability.
-- **Cây ứng viên được mount read-only nhưng lệnh harness chạy trên một bản
-  copy ghi được**: bản copy được trích lại từ tree SHA cho từng lệnh nên nó
-  luôn giống tree, nhưng một lệnh harness vẫn có thể sửa bản copy của nó
-  (ví dụ tạo file cache). Điều này không ảnh hưởng verdict vì lệnh sau
-  luôn nhận bản trích mới; muốn siết thêm thì phải chạy test với cây
-  read-only thật, đánh đổi với các test cần ghi vào thư mục nguồn.
+- **Harness phải tự ghi ra `/out`**: cây ứng viên được mount read-only nên một
+  lệnh test cố ghi vào thư mục nguồn sẽ fail (verdict FAIL). Đây là hành vi
+  fail-closed có chủ ý: lệnh test phải kiểm tra cây, không được sửa nó. Với
+  pytest cần thêm `-p no:cacheprovider` hoặc trỏ cache sang `/out`.
 - **Docker socket**: không được bind vào sandbox, nhưng nếu chạy Orchestra trong
   container có `/var/run/docker.sock`, socket đó nằm trong mount namespace của
   core — cần `ProtectSystem`/cắm volume riêng ở tầng deploy.
