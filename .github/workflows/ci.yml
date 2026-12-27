@@ -175,6 +175,7 @@ jobs:
           echo "the defects live in ${BEFORE}"
           git worktree add --detach ../before "${BEFORE}"
           cp tests/test_round3.py ../before/tests/test_round3.py
+          cp tests/helpers.py ../before/tests/helpers.py
           docker run --rm --privileged --user root -v "$PWD:/src" -v "$PWD/../before:/before" -w /before \
             orchestra:ci python3 -m unittest tests.test_round3 -v 2>&1 | tee before.log
           status=${PIPESTATUS[0]}
@@ -218,6 +219,7 @@ jobs:
           echo "the defects live in ${BEFORE}"
           git worktree add --detach ../before "${BEFORE}"
           cp tests/test_round4.py ../before/tests/test_round4.py
+          cp tests/helpers.py ../before/tests/helpers.py
           docker run --rm --privileged --user root -v "$PWD:/src" -v "$PWD/../before:/before" -w /before \
             orchestra:ci python3 -m unittest tests.test_round4 -v 2>&1 | tee before.log
           status=${PIPESTATUS[0]}
@@ -249,11 +251,11 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The image as it is deployed must open the namespaces
         run: |
-          # The posture is the one of deploy/docker-compose.yml: no
-          # capability at all, no new privileges and a seccomp profile
-          # that lets the sandbox mount inside its own namespace.
-          docker run --rm -i --cap-drop ALL --security-opt no-new-privileges:true \
-            --security-opt seccomp=unconfined orchestra:ci python3 - <<'PY'
+          # The posture is the one of deploy/docker-compose.yml: one
+          # capability for the mount namespace of the container, no new
+          # privileges and nothing else.
+          docker run --rm -i --cap-drop ALL --cap-add SYS_ADMIN \
+            --security-opt no-new-privileges:true orchestra:ci python3 - <<'PY'
           import shutil, subprocess, sys
 
           print("unshare:", "present" if shutil.which("unshare") else "MISSING")
