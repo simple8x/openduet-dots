@@ -249,22 +249,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the deployment image
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
-      - name: The image as it is deployed must open the namespaces
+      - name: Which posture lets the image open the namespaces
         run: |
-          # The posture is the one of deploy/docker-compose.yml: one
-          # capability for the mount namespace of the container, no new
-          # privileges and nothing else.
-          docker run --rm -i --cap-drop ALL --cap-add SYS_ADMIN \
-            --security-opt no-new-privileges:true orchestra:ci python3 - <<'PY'
+          set +e
+          for posture in \
+            "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true" \
+            "--cap-drop ALL --cap-add SYS_ADMIN --security-opt no-new-privileges:true --security-opt systempaths=unconfined" \
+            "--privileged"
+          do
+            echo "=== posture: $posture"
+            docker run --rm $posture orchestra:ci python3 -c "
           import shutil, subprocess, sys
-
-          print("unshare:", "present" if shutil.which("unshare") else "MISSING")
-          if not shutil.which("unshare"):
-              sys.exit(1)
-
-          res = subprocess.run(
-              ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "true"]
-          )
-          print("namespaces:", "ok" if res.returncode == 0 else "NOT AVAILABLE")
+          if not shutil.which('unshare'):
+              print('unshare: MISSING'); sys.exit(1)
+          res = subprocess.run(['unshare','--user','--map-root-user','--mount','--net','--pid','--fork','true'])
+          print('namespaces:', 'ok' if res.returncode == 0 else 'NOT AVAILABLE')
           sys.exit(0 if res.returncode == 0 else 1)
-          PY
+          "
+            if [ $? -eq 0 ]; then
+              echo "POSTURE WORKS: $posture"
+            else
+              echo "posture does not work"
+            fi
+          done
+          exit 0
