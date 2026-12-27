@@ -129,7 +129,7 @@ function runGit(cwd, args, env) {
       env: childEnv(env),
     }).trim();
   } catch (err) {
-    throw new Error(`git ${args[0]}: ${String(err.stderr || err.stdout || err.message).trim() || `mã ${err.status}`}`);
+    throw Object.assign(new Error(`git ${args[0]}: ${String(err.stderr || err.stdout || err.message).trim() || `mã ${err.status}`}`), { status: err.status, stdout: String(err.stdout || '') });
   }
 }
 
@@ -222,11 +222,13 @@ function restoreCheckpoint(run, step) {
 
 function reviewPrompt(run, ev, isMock) {
   const spec = run.spec || {};
+  // v5.4.4 (GAP-A1): chấm theo hợp đồng nghiệm thu ĐÃ CHỐT lúc tạo run (không theo mô tả có thể đổi sau đó).
+  const c = run.contract || { criteria: [], constraints: spec.constraints || [] };
   return [
     'Bạn là Code Reviewer độc lập. Chỉ đọc, không sửa file. Bạn không thấy hội thoại hay ghi chú của người viết code.',
     `Mục tiêu: ${run.goal}`,
-    spec.acceptance?.length ? `Tiêu chí nghiệm thu:\n- ${spec.acceptance.join('\n- ')}` : '',
-    spec.constraints?.length ? `Ràng buộc:\n- ${spec.constraints.join('\n- ')}` : '',
+    c.criteria.length ? `Hợp đồng nghiệm thu (chấm TỪNG tiêu chí, mỗi tiêu chí một dòng "TIÊU CHÍ n: PASS|FAIL|UNKNOWN"):\n${c.criteria.map((x, i) => `${i + 1}. ${x}`).join('\n')}` : '',
+    c.constraints?.length ? `Ràng buộc:\n- ${c.constraints.join('\n- ')}` : '',
     `Bằng chứng test: ${ev && !ev.mock ? `lệnh "${ev.command}" thoát ${ev.exit} trên tree ${ev.tree || '?'}` : (isMock ? 'MÔ PHỎNG (không phải bằng chứng)' : 'KHÔNG CÓ (repo chưa có lệnh test)')}`,
     `Diff stat:\n${run.diffStat || '(trống)'}`,
     `Diff:\n${clip(run.diffPreview, 6000)}`,
@@ -236,7 +238,19 @@ function reviewPrompt(run, ev, isMock) {
 
 // Kết luận reviewer (v5.4.1, audit P1): phải có ĐÚNG MỘT dòng "VERDICT: X" (X thuộc tập cho phép) và đó phải là dòng không
 // rỗng CUỐI CÙNG. ACCEPT ở giữa rồi viết tiếp, nhiều dòng VERDICT, hay không có: UNKNOWN.
-function parseVerdict(text) {
+// v5.4.4 (GAP-A1): có hợp đồng n tiêu chí thì ACCEPT chỉ khi đủ n dòng "TIÊU CHÍ i: PASS" (mỗi i đúng một dòng). Thiếu,
+// trùng, UNKNOWN hay FAIL ở bất kỳ tiêu chí nào: không ACCEPT (FAIL -> REJECT nếu reviewer cũng REJECT, còn lại UNKNOWN).
+function parseVerdict(text, nCriteria = 0) {
+  const base = parseVerdictLine(text);
+  if (!nCriteria || base.verdict !== 'ACCEPT') return base;
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim());
+  const marks = new Map(); let dup = false;
+  for (const l of lines) { const m = /^TIÊU CHÍ\s+(\d+)\s*:\s*(PASS|FAIL|UNKNOWN)$/i.exec(l); if (!m) continue; const i = Number(m[1]); if (marks.has(i)) dup = true; marks.set(i, m[2].toUpperCase()); }
+  if (dup) return { verdict: 'UNKNOWN', reasons: ['reviewer chấm một tiêu chí nhiều lần'] };
+  for (let i = 1; i <= nCriteria; i++) if (marks.get(i) !== 'PASS') return { verdict: 'UNKNOWN', reasons: [`tiêu chí ${i} không được chấm PASS (${marks.get(i) || 'thiếu'})`] };
+  return base;
+}
+function parseVerdictLine(text) {
   const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const re = /^VERDICT:\s*(ACCEPT|REJECT|UNKNOWN)$/i;
   const hits = lines.filter((l) => re.test(l));
@@ -478,37 +492,85 @@ function assertFresh(run) {
 
 // Ném lỗi ở mọi bước thất bại; worktree chỉ bị xoá sau khi merge chắc chắn đã xong.
 // v4.9: nội dung nhánh phải đúng là nội dung đã test/review (reviewedTree); khác thì từ chối (code stale_target).
-function mergeRun(run) {
+// v5.4.4: lỗi tác động mang cờ applied: false = chắc chắn chưa có tác dụng gì (kiểm trước tác động, CAS từ chối);
+// true = đã có tác dụng và đã xác nhận; 'unknown' = có thể đã có tác dụng, không xác nhận được (không bao giờ tự làm lại).
+const effErr = (msg, code, applied, extra = {}) => Object.assign(new Error(msg), { code, applied, ...extra });
+
+// v5.4.4 (bind duyệt): đích của một tác động, đo tại thời điểm hỏi duyệt và đo lại tại biên dispatch. Gồm danh tính repo,
+// remote (URL fetch + URL push, không chỉ tên "origin"), nhánh đích + commit gốc đã test, commit/cây đã review, bằng chứng.
+function remoteOf(cwd, name = 'origin') {
+  const url = tryGit(cwd, ['remote', 'get-url', name]) || null;
+  if (!url) return null;
+  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url };
+}
+// URL remote có thể chứa thông tin đăng nhập: binding chỉ lưu mã băm (so sánh) và dạng hiển thị đã che.
+const urlHash = (u) => crypto.createHash('sha256').update(String(u)).digest('hex');
+const redactUrl = (u) => String(u).replace(/\/\/[^/@\s]*@/, '//***@');
+function remoteId(cwd) {
+  const r = remoteOf(cwd);
+  return r ? { name: r.name, urlHash: urlHash(r.url), pushHash: urlHash(r.pushUrl), display: redactUrl(r.pushUrl) } : null;
+}
+function effectBinding(run) {
+  let real = null; try { real = fs.realpathSync(run.repoCwd); } catch { real = null; }
+  return { repo: real, remote: run.repoCwd ? remoteId(run.repoCwd) : null, baseBranch: run.baseBranch || null, baseSha: run.baseSha || null, head: run.reviewedCommit || null, tree: run.reviewedTree || null, evidenceId: run.evidence?.id || null };
+}
+const sameBinding = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+function assertBinding(run, binding, { remote = false } = {}) {
+  if (!binding) throw effErr('Thiếu đích đã duyệt cho tác động này.', 'stale_target', false);
+  const now = effectBinding(run);
+  const keys = ['repo', 'baseBranch', 'baseSha', 'head', 'tree', 'evidenceId', ...(remote ? ['remote'] : [])];
+  const diff = keys.filter((k) => !sameBinding(now[k], binding[k]));
+  if (diff.length) throw effErr(`Đích đã đổi sau khi duyệt (${diff.join(', ')}); cần duyệt lại.`, 'stale_target', false, { diff });
+  return now;
+}
+
+// v5.4.4 (CAS ref nguyên tử, git update-ref <new> <old>): dựng commit merge KHÔNG đụng repo gốc (merge-tree --write-tree,
+// commit-tree), rồi đổi ref nhánh đích CHỈ KHI nó còn đúng commit gốc. Mọi kiểm và lỗi trước update-ref: applied=false.
+// Cần git >= 2.38 (merge-tree --write-tree); git cũ hơn: từ chối (cas_unavailable), không quay về merge không nguyên tử.
+function casMerge(repoCwd, baseBranch, oldSha, sha, message) {
+  if (!/^[0-9a-f]{40,64}$/.test(String(oldSha)) || !/^[0-9a-f]{40,64}$/.test(String(sha))) throw effErr('Commit không hợp lệ.', 'pin_mismatch', false);
+  const ref = `refs/heads/${baseBranch}`;
+  if (tryGit(repoCwd, ['symbolic-ref', '-q', 'HEAD']) !== ref) throw effErr(`Repo gốc không ở nhánh ${baseBranch}.`, 'stale_base', false);
+  if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) throw effErr('Repo đang có một merge dở dang.', 'repo_busy', false);
+  // Thay đổi đã track chưa commit trong repo gốc: không đè (git merge cũng từ chối khi đụng file đó; ở đây từ chối luôn).
+  if (tryGit(repoCwd, ['status', '--porcelain', '--untracked-files=no'])) throw effErr('Repo gốc có thay đổi chưa commit; commit hoặc cất đi rồi merge.', 'repo_dirty', false);
+  let tree;
+  try { tree = runGit(repoCwd, ['merge-tree', '--write-tree', '--no-messages', oldSha, sha]).split('\n')[0]; } catch (err) {
+    if (err.status === 1) throw effErr(`Xung đột khi merge: ${String(err.stdout || '').split('\n').slice(1).filter(Boolean).slice(0, 5).join(', ') || 'xem nhánh'}. Không đổi gì, nhánh vẫn còn.`, 'merge_conflict', false);
+    throw effErr('git không hỗ trợ merge-tree --write-tree (cần git >= 2.38); không merge (không có cập nhật ref nguyên tử).', 'cas_unavailable', false);
+  }
+  const m = runGit(repoCwd, ['-c', 'user.name=openduet', '-c', 'user.email=openduet@localhost', 'commit-tree', tree, '-p', oldSha, '-p', sha, '-m', message]);
+  // Thử trước (không đổi gì): cây làm việc cập nhật được từ commit gốc sang commit merge (file chưa track không bị đè).
+  try { runGit(repoCwd, ['read-tree', '-n', '-m', '-u', oldSha, m]); } catch { throw effErr('Cây làm việc của repo gốc không cập nhật được (file chưa track sẽ bị đè); không đổi gì.', 'repo_dirty', false); }
+  try { runGit(repoCwd, ['update-ref', '-m', `openduet: ${message.slice(0, 120)}`, ref, m, oldSha]); } catch {
+    throw effErr('Nhánh đích không còn ở commit gốc đã test (CAS từ chối); không đổi gì.', 'cas_failed', false);
+  }
+  // Ref đã đổi đúng (CAS). Đồng bộ index + cây làm việc; lỗi ở đây không làm mất tính đúng của ref (đã xác nhận).
+  try { runGit(repoCwd, ['read-tree', '-m', '-u', oldSha, m]); } catch (err) { logSafe('[merge: đồng bộ cây làm việc]', err); return { commit: m, worktreeSynced: false }; }
+  return { commit: m, worktreeSynced: true };
+}
+
+function mergeRun(run, binding = null) {
   const { repoCwd, worktreePath, branchName, title } = run;
-  if (!worktreePath || !fs.existsSync(worktreePath)) throw new Error('Worktree của run không còn tồn tại.');
-  const current = tryGit(repoCwd, ['symbolic-ref', '--short', 'HEAD']);
-  if (run.baseBranch && current !== run.baseBranch) {
-    throw new Error(`Repo đang ở nhánh "${current || 'detached HEAD'}", run này tách từ "${run.baseBranch}". Hãy checkout lại rồi merge.`);
-  }
-  if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) {
-    throw new Error('Repo đang có một merge dở dang, hãy xử lý xong trước.');
-  }
-  assertFresh(run);
-  // v5.4.2/v5.4.3 (bất biến ở tầng engine, ngay trước lệnh merge): đầu nhánh đích == commit gốc đã test của run; nhánh của run
-  // trỏ đúng commit đã review (pin), cây đúng, commit gốc là tổ tiên. Merge chính SHA đã pin, không dùng tên nhánh; KHÔNG
-  // commit thêm gì lúc merge (thay đổi sau review = không merge).
-  if (run.baseSha) {
-    const head = runGit(repoCwd, ['rev-parse', '--verify', 'HEAD']);
-    if (head !== run.baseSha) throw Object.assign(new Error('Nhánh đích không còn ở commit gốc đã test. Bấm Test và review lại.'), { code: 'stale_base' });
-  }
-  const sha = verifyPinned(run);
-  try {
-    runGit(repoCwd, ['merge', '--no-ff', sha, '-m', `Merge ${branchName} @ ${sha.slice(0, 12)}: ${title}`]);
-  } catch (err) {
-    const conflicts = tryGit(repoCwd, ['diff', '--name-only', '--diff-filter=U']);
-    if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) runGit(repoCwd, ['merge', '--abort']);
-    throw new Error(conflicts ? `Xung đột ở: ${conflicts.split('\n').join(', ')}. Đã huỷ merge, nhánh vẫn còn.` : err.message);
-  }
-  // v5.4.3: kiểm lại SAU tác động: commit merge phải có cha 1 = commit gốc đã test, cha 2 = commit đã pin. Lệch (ai đó đổi nhánh
-  // đích giữa lúc kiểm và lúc merge) thì KHÔNG báo xong: kết quả không rõ, không tự làm lại, không dọn nhánh.
-  const p1 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'HEAD^1']); const p2 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', 'HEAD^2']);
-  if (p1 !== run.baseSha || p2 !== sha) throw Object.assign(new Error('Không xác nhận được merge đúng commit đã duyệt trên commit gốc đã test; kết quả không rõ, cần bạn kiểm tra.'), { code: 'merge_unknown' });
-  cleanupWorktree(run);
+  if (!worktreePath || !fs.existsSync(worktreePath)) throw effErr('Worktree của run không còn tồn tại.', 'stale_target', false);
+  if (!run.baseBranch || !run.baseSha) throw effErr('Run không có nhánh đích và commit gốc đã test.', 'stale_base', false);
+  try { assertFresh(run); } catch (err) { throw effErr(err.message, 'stale_target', false); }
+  // v5.4.4: đích đo lại tại biên dispatch phải đúng đích đã duyệt (repo, nhánh đích, commit gốc, commit/cây đã review, bằng chứng).
+  if (binding) assertBinding(run, binding);
+  // Kiểm sớm (thông báo rõ); CAS ở update-ref là chốt nguyên tử thật.
+  if (tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${run.baseBranch}^{commit}`]) !== run.baseSha) throw effErr('Nhánh đích không còn ở commit gốc đã test. Bấm Test và review lại.', 'stale_base', false);
+  // v5.4.2/v5.4.3: nhánh của run trỏ đúng commit đã review (pin), cây đúng, commit gốc là tổ tiên. Merge chính SHA đã pin.
+  let sha;
+  try { sha = verifyPinned(run); } catch (err) { throw Object.assign(err, { applied: false }); }
+  const cas = casMerge(repoCwd, run.baseBranch, run.baseSha, sha, `Merge ${branchName} @ ${sha.slice(0, 12)}: ${title}`);
+  const m = cas.commit;
+  if (!cas.worktreeSynced) run.mergeWarning = 'Đã merge (ref đúng), nhưng cây làm việc của repo gốc chưa cập nhật; chạy git checkout -- . hoặc git reset --keep HEAD ở repo gốc.';
+  // Đã đổi ref bằng CAS (chỉ khi còn đúng commit gốc): commit merge có cha 1 = commit gốc, cha 2 = commit đã pin. Kiểm lại.
+  const p1 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', `${m}^1`]); const p2 = tryGit(repoCwd, ['rev-parse', '--verify', '--quiet', `${m}^2`]);
+  if (p1 !== run.baseSha || p2 !== sha) throw effErr('Không xác nhận được commit merge; kết quả không rõ.', 'merge_unknown', 'unknown');
+  run.mergeCommit = m;
+  try { cleanupWorktree(run); } catch (err) { logSafe('[merge: dọn worktree]', err); }
+  return m;
 }
 
 function tryWorktreeTree(run) {
@@ -712,6 +774,13 @@ function throttle(fn, ms) {
 }
 
 // Thư mục trống cho agent tìm web, để nó không đứng trong repo của người dùng.
+// v5.4.4 (GAP-P1, SLSA "provenance do nền tảng sinh"): bằng chứng test ghi cấu hình thực thi do harness đo (sandbox, hồ sơ)
+// và mã băm cấu hình test (lệnh, lệnh chuẩn bị, hồ sơ). Cấu hình đổi sau khi test -> bằng chứng không dùng được để merge/PR.
+function sandboxFacts() { return { active: SANDBOX.active === true, profile: STRICT ? 'strict' : (SANDBOX.active ? 'engine' : 'none'), failClosed: SANDBOX.failClosed === true, dropUid: Boolean(SANDBOX.dropUid) }; }
+function testConfigDigest(run) {
+  return crypto.createHash('sha256').update(JSON.stringify({ command: run.testCmd || null, setup: run.setupCmd || null, profile: sandboxFacts().profile })).digest('hex');
+}
+
 function scratchDir() {
   const dir = path.join(os.tmpdir(), 'openduet-scratch');
   fs.mkdirSync(dir, { recursive: true });
@@ -946,7 +1015,7 @@ class Orchestrator {
     } else {
       const def = AGENT_DEFS.find((d) => d.id === step.agentId);
       result = await spawnCommand({
-        cmd: def.cmd, args: agentArgs(def, canWrite, step.web), env: def.env, cwd, input: promptText, onChunk, registerStop,
+        cmd: def.cmd, args: agentArgs(def, canWrite, step.web), env: def.env, cwd, input: promptText, onChunk, registerStop, roBinds: step.roBinds || [],
       });
     }
 
@@ -1134,32 +1203,77 @@ class Orchestrator {
     this.onRunUpdate(run);
   }
 
-  async openPr(run) {
-    if (this.busy.has(run.id)) throw new Error('Đang xử lý run này.');
+  // v5.4.4: PR là tác động 2 bước (push rồi gh). Gắn URL remote ĐÃ DUYỆT (push/ls-remote theo URL, không theo tên "origin"),
+  // kiểm lại đích ở biên dispatch, báo bước đã xảy ra qua onPhase (sổ hiệu ứng ghi bền) trước bước kế. Lỗi mang cờ applied.
+  async openPr(run, binding = null, { onPhase = () => {} } = {}) {
+    if (this.busy.has(run.id)) throw effErr('Đang xử lý run này.', 'busy', false);
     this.busy.set(run.id, 1);
     try {
-      if (!run.baseBranch) throw new Error('Run tách từ detached HEAD nên không có nhánh đích cho PR.');
-      assertFresh(run); // v4.9: không đẩy ra remote nội dung chưa được test/review
-      const sha = verifyPinned(run); // v5.4.3: push chính SHA đã review, không commit thêm gì
+      if (!run.baseBranch) throw effErr('Run tách từ detached HEAD nên không có nhánh đích cho PR.', 'stale_base', false);
+      try { assertFresh(run); } catch (err) { throw effErr(err.message, 'stale_target', false); }
+      assertBinding(run, binding, { remote: true });
+      if (!binding.remote?.pushHash) throw effErr('Repo không có remote origin đã duyệt; không tạo PR.', 'pr_base_unverified', false);
+      let sha;
+      try { sha = verifyPinned(run); } catch (err) { throw Object.assign(err, { applied: false }); }
+      // URL push thật đọc lại từ cấu hình, chỉ dùng khi mã băm đúng URL đã duyệt.
+      const cur0 = remoteOf(run.repoCwd);
+      if (!cur0 || urlHash(cur0.pushUrl) !== binding.remote.pushHash || urlHash(cur0.url) !== binding.remote.urlHash) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
+      const url = cur0.pushUrl;
       const exec = async (cmd, args) => {
         const res = await spawnCommand({ cmd, args, cwd: run.worktreePath, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
         if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: ${res.output.trim().slice(-600) || `mã ${res.code}`}`);
         return res.stdout;
       };
-      // v5.4.3: commit gốc của PR trên remote phải đúng commit gốc đã test; chưa xác minh được thì HOLD, không push gì.
-      const remoteBase = (await exec('git', ['ls-remote', 'origin', `refs/heads/${run.baseBranch}`])).trim().split(/\s+/)[0] || null;
-      if (!run.baseSha || remoteBase !== run.baseSha) throw Object.assign(new Error(`HOLD: nhánh ${run.baseBranch} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(run.baseSha || '?').slice(0, 12)}); không tạo PR.`), { code: 'pr_base_unverified' });
-      await exec('git', ['push', 'origin', `${sha}:refs/heads/${run.branchName}`]);
-      const remoteHead = (await exec('git', ['ls-remote', 'origin', `refs/heads/${run.branchName}`])).trim().split(/\s+/)[0] || null;
-      if (remoteHead !== sha) throw Object.assign(new Error('Nhánh trên remote không trỏ đúng commit đã review; không tạo PR.'), { code: 'pin_mismatch' });
+      const lsRemote = async (ref) => (await exec('git', ['ls-remote', url, ref])).trim().split(/\s+/)[0] || null;
+      let remoteBase;
+      try { remoteBase = await lsRemote(`refs/heads/${run.baseBranch}`); } catch (err) { throw effErr(`Không đọc được remote đã duyệt: ${err.message}`, 'pr_base_unverified', false); }
+      if (remoteBase !== run.baseSha) throw effErr(`HOLD: nhánh ${run.baseBranch} trên remote (${String(remoteBase || 'không có').slice(0, 12)}) khác commit gốc đã test (${String(run.baseSha || '').slice(0, 12)}); không push, không tạo PR.`, 'pr_base_unverified', false);
+      // Kiểm lần cuối ngay trước push: remote origin vẫn là URL đã duyệt (gh dựa vào remote của repo).
+      const cur = remoteOf(run.repoCwd);
+      if (!cur || cur.pushUrl !== url || urlHash(cur.url) !== binding.remote.urlHash) throw effErr('Remote origin đã đổi sau khi duyệt; không push.', 'stale_target', false, { diff: ['remote'] });
+      onPhase('push');
+      try { await exec('git', ['push', url, `${sha}:refs/heads/${run.branchName}`]); } catch (err) {
+        // Push lỗi: đối soát ngay. Ref trên remote đổi nguyên tử, nên ls-remote cho biết push đã xảy ra hay chưa.
+        let now = null; let known = true;
+        try { now = await lsRemote(`refs/heads/${run.branchName}`); } catch { known = false; }
+        if (!known) throw effErr(`Push lỗi và không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' });
+        if (now !== sha) throw effErr(`Push không thành công: ${err.message}`, 'push_failed', false);
+      }
+      let remoteHead = null;
+      try { remoteHead = await lsRemote(`refs/heads/${run.branchName}`); } catch (err) { throw effErr(`Đã push nhưng không đọc lại được remote: ${err.message}`, 'push_unknown', 'unknown', { phase: 'push' }); }
+      if (remoteHead !== sha) throw effErr('Nhánh trên remote không trỏ đúng commit đã review sau khi push.', 'push_unknown', 'unknown', { phase: 'push' });
+      run.prPushed = { url, branch: run.branchName, sha };
+      onPhase('pushed');
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
-      const out = await exec('gh', ['pr', 'create', '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]);
+      let out;
+      try { out = await exec('gh', ['pr', 'create', '--head', run.branchName, '--base', run.baseBranch, '--title', run.title, '--body', body]); } catch (err) {
+        // PR có thể đã được tạo (vd lỗi mạng sau khi gửi): không biết -> UNKNOWN, đối soát bằng "gh pr list", không tạo lại.
+        throw effErr(`Đã push; tạo PR lỗi: ${err.message}`, 'pr_unknown', 'unknown', { phase: 'pushed' });
+      }
       run.prUrl = (out.match(/https:\/\/\S+/) || [''])[0];
-      cleanupWorktree(run);
+      try { cleanupWorktree(run); } catch (err) { logSafe('[PR: dọn worktree]', err); }
+      return run.prUrl;
     } finally {
       this.busy.delete(run.id);
       this.wakeIdle(run.id);
     }
+  }
+
+  // v5.4.4 (đối soát PR): đo trên remote đã duyệt (ls-remote) và GitHub (gh pr list, chỉ đọc). Trả { pushed, prUrl }:
+  // pushed true/false/null (không đọc được); prUrl chuỗi / '' (gh nói không có) / null (không đọc được).
+  async reconcilePr(run, binding) {
+    const cur = run.repoCwd ? remoteOf(run.repoCwd) : null;
+    const url = cur && binding?.remote && urlHash(cur.pushUrl) === binding.remote.pushHash ? cur.pushUrl : null; // chỉ đọc remote ĐÃ DUYỆT
+    const exec = async (cmd, args) => {
+      const res = await spawnCommand({ cmd, args, cwd: fs.existsSync(run.worktreePath || '') ? run.worktreePath : run.repoCwd, env: { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }, onChunk() {}, registerStop: (stop, kill) => this.registerStop(run.id, stop, kill) });
+      if (res.code !== 0) throw new Error(`${cmd} ${args[0]}: mã ${res.code}`);
+      return res.stdout;
+    };
+    let pushed = null;
+    if (url) { try { pushed = ((await exec('git', ['ls-remote', url, `refs/heads/${run.branchName}`])).trim().split(/\s+/)[0] || null) === binding.head; } catch { pushed = null; } }
+    let prUrl = null;
+    try { const out = await exec('gh', ['pr', 'list', '--head', run.branchName, '--state', 'all', '--json', 'url', '--jq', '.[0].url']); prUrl = (out.match(/https:\/\/\S+/) || [''])[0]; } catch { prUrl = null; }
+    return { pushed, prUrl };
   }
 
   // Chạy tiếp run lỗi/đã dừng: giữ kế hoạch, nhánh và các bước đã xong.
@@ -1309,26 +1423,35 @@ class Orchestrator {
     // nghiệm thu, diff và bằng chứng test đo được. Kết luận có cấu trúc: VERDICT: ACCEPT | REJECT | UNKNOWN.
     const ev0 = run.testEvidence || null;
     // v5.4.3: nội dung được review là MỘT commit đã pin (cùng commit đã test nếu không có gì đổi giữa test và review).
-    let preCommit = null;
-    if (run.worktreePath && !isMock) { try { preCommit = pinCommit(run); } catch { preCommit = null; } }
+    // v5.4.4 (GAP-B2): reviewer xem snapshot CHỈ ĐỌC của commit đã pin (như bước test), không xem worktree writer ghi được.
+    // Snapshot đổi, worktree đổi hay HEAD đổi trong lúc review -> không có commit đã review -> kết luận UNKNOWN.
+    let preCommit = null; let rsnap = null;
+    if (run.worktreePath && !isMock) {
+      try { rsnap = makeTestSnapshot(run); preCommit = rsnap.commit; } catch (err) { rsnap = null; preCommit = null; logSafe('[review snapshot]', err); }
+    }
     const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
-    const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer);
-    const rev = await this.runStep(run, review, reviewPrompt(run, ev0, isMock));
+    const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer, rsnap ? { cwd: rsnap.cwd, roBinds: SANDBOX.active && !STRICT ? [rsnap.src] : [] } : {});
+    let rev;
+    try { rev = await this.runStep(run, review, reviewPrompt(run, ev0, isMock)); } catch (err) { dropTestSnapshot(rsnap); throw err; }
+    const rsnapOk = rsnap ? snapshotUnchanged(run, rsnap) : false;
+    dropTestSnapshot(rsnap);
     if (run.status === 'stopped') return;
     run.summary = rev.stdout.trim().split('\n').slice(-5).join('\n').slice(0, 480);
     run.reviewedTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const postCommit = preCommit ? tryGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']) : null;
     const clean = preCommit ? tryGit(run.worktreePath, ['status', '--porcelain']) === '' : false;
-    run.reviewedCommit = preCommit && postCommit === preCommit && clean ? preCommit : null;
+    run.reviewedCommit = preCommit && rsnapOk && postCommit === preCommit && clean ? preCommit : null;
+    run.reviewReadOnly = Boolean(rsnap) && SANDBOX.active; // chỉ đọc được cưỡng chế khi sandbox chạy
     // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
     // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
-    const verdict = rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
+    const verdict = rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout, run.contract?.criteria?.length || 0) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
     run.evidence = sealEvidence({ // v5.4.1: niêm phong (mã băm nội dung), đóng băng trong bộ nhớ
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
       verdict: verdict.verdict, reasons: verdict.reasons,
-      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base, commit: ev0.commit || null, readOnly: ev0.readOnly === true } : null,
+      test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base, commit: ev0.commit || null, readOnly: ev0.readOnly === true, sandbox: ev0.sandbox || null, config: ev0.config || null } : null,
       reviewTree: run.reviewedTree, commit: run.reviewedCommit || null, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
+      contract: run.contract?.hash || null, reviewReadOnly: run.reviewReadOnly === true, // v5.4.4 (GAP-A1, GAP-B2)
     });
     run.staleTree = false;
 
@@ -1376,7 +1499,7 @@ class Orchestrator {
           // không phải worktree đã xác minh (snapshot nằm trong repo gốc, ngoài worktree).
           const enforced = SANDBOX.active;
           const ok = enforced && sOk && head === snap.commit && clean && (run.baseSha || null) === baseBefore;
-          run.testEvidence = { command: run.testCmd, exit: 0, mock: false, tree: ok ? snap.tree : null, treeBefore: snap.tree, treeAfter: sOk ? snap.tree : null, commit: snap.commit, base: baseBefore, readOnly: enforced, at: nowIso() };
+          run.testEvidence = { command: run.testCmd, exit: 0, mock: false, tree: ok ? snap.tree : null, treeBefore: snap.tree, treeAfter: sOk ? snap.tree : null, commit: snap.commit, base: baseBefore, readOnly: enforced, sandbox: sandboxFacts(), config: testConfigDigest(run), at: nowIso() };
         }
         dropTestSnapshot(snap);
       }
@@ -1436,6 +1559,10 @@ module.exports = {
   snapshotTree,
   createWorktree, // v5.4.2: xuất để test hồi quy pin của việc sửa CI
   pinReviewed, // v5.4.3
+  effectBinding, // v5.4.4
+  testConfigDigest,
+  casMerge,
+  remoteOf,
   verifyPinned,
   makeTestSnapshot, // v5.4.3: xuất để test hồi quy lớp kiểm snapshot
   snapshotUnchanged,

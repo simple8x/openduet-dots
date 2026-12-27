@@ -8,6 +8,8 @@ const T = require('./tasks');
 const TS = require('./taskspec');
 const adapters = require('./adapters');
 const crypto = require('crypto');
+const { EffectBroker } = require('./effect-broker');
+const lockErr = () => Object.assign(new Error('Tác động trước chưa rõ kết quả (UNKNOWN); bấm Đối soát để kiểm repo/remote trước, không chạy lại việc này.'), { status: 409, code: 'effect_unknown' });
 
 function actionOf(choice, isolated) {
   return { merge: 'merge', pr: 'pr', discard: 'discard', revise: isolated ? 'work' : 'work_in_place', retry: isolated ? 'work' : 'work_in_place', approve: isolated ? 'work' : 'work_in_place' }[choice] || null;
@@ -28,6 +30,8 @@ class Worker {
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
   constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0, canRun = () => null }) {
     Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision, canRun });
+    // v5.4.4: mọi tác động Git đi qua broker (sổ hiệu ứng bền, dùng chung cho duyệt tay, tự merge, Dừng mục tiêu, khởi động lại).
+    this.broker = new EffectBroker({ engine, orchestrator, git, persist: () => this.persistApproval(), journal });
   }
 
   // v5.3.1 (quyết định duyệt): một lần duyệt chỉ có hiệu lực cho đúng bối cảnh lúc hỏi. Dấu bối cảnh: hợp đồng (cấu hình repo
@@ -56,7 +60,10 @@ class Worker {
     // v5.4.3: + commit đã pin và ref nhánh của run: nhánh bị đổi sau review thì duyệt cũ hết hiệu lực.
     let branchRef = null;
     try { if (task.run?.branchName && task.run?.repoCwd) branchRef = this.git.headOf(task.run.repoCwd, task.run.branchName) || null; } catch { branchRef = null; }
-    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null, task.run?.baseSha || null, baseHead, task.run?.reviewedCommit || null, branchRef];
+    // v5.4.4: + remote (URL fetch + URL push): đổi remote sau khi hỏi thì duyệt cũ hết hiệu lực (PR không đi sang remote khác).
+    let remote = null;
+    try { if (repo.cwd && this.git.remoteOf) remote = this.git.remoteOf(repo.cwd); } catch { remote = null; }
+    return [repo.cwd || null, now.identity || null, now.branch || null, task.baseBranch || null, task.run?.baseBranch || null, task.run?.branchName || null, task.run?.baseSha || null, baseHead, task.run?.reviewedCommit || null, branchRef, remote];
   }
 
   // Hỏi lại = câu hỏi MỚI (id, thời điểm, dấu bối cảnh mới); không mang theo trạng thái đã dùng.
@@ -177,6 +184,7 @@ class Worker {
       run.pin = { branch: task.ciPin.branch, sha: task.ciPin.sha };
     }
     if (task.spec) run.spec = task.spec; // v5.4: TaskSpec đi cùng run (reviewer đọc tiêu chí nghiệm thu, ràng buộc)
+    run.contract = T.contractOf(task.spec || {}); // v5.4.4 (GAP-A1): hợp đồng nghiệm thu chốt TRƯỚC khi viết code
     run.taskId = task.id;
     run.editGranted = this.authority(task) === null && ['work', 'fix'].includes(task.kind); // engine kiểm ở từng bước ghi
     run.autonomyMode = d.decision === 'pass' ? 'full_auto' : 'ask_each';
@@ -241,24 +249,28 @@ class Worker {
   // nhưng bạn vẫn thấy câu hỏi, và câu hỏi được tính lại khi bạn trả lời lựa chọn khác.
   askMerge(task, stale = false) {
     const run = task.run;
+    // v5.4.4: tác động trước chưa rõ kết quả hoặc mục tiêu đã yêu cầu huỷ: không hỏi Merge/PR mới (không có đường chạy lại).
+    if (this.broker.locked(task) || task.cancel) return;
     // v5.4.2: nhánh đích không còn ở commit gốc đã test -> không hỏi Merge; hỏi Test và review lại (cập nhật nhánh gốc).
     if (!stale && run.baseBranch && run.baseSha && this.git.headOf(run.repoCwd, run.baseBranch) !== run.baseSha) stale = 'target';
     const base = T.mergeQuestion(run, { stale });
     const q = { ...this.filterOptions(task, base), allOptions: base.options.map((o) => o.id) };
     if (!stale) q.targetHead = run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null;
     q.evidenceId = run.evidence?.id || null; // v5.4.1: câu hỏi gắn đúng bằng chứng lúc hỏi
+    q.binding = this.broker.bindingOf(task); // v5.4.4: đích đầy đủ (repo, remote, nhánh/commit gốc, commit/cây đã review, bằng chứng)
     this.setQuestion(task, q);
   }
 
   onReviewed(task) {
     const run = task.run;
+    if (this.broker.locked(task) || task.cancel) return; // v5.4.4: UNKNOWN khoá cả đường tự merge
     if (!task.autoTried && autoMergeOk(run) && !this.isPaused()) {
       const d = this.decide(task, 'merge', 'agent');
       if (d.decision === 'pass') {
         task.autoTried = true;
         task.autoPending = true;
         const gen = this.epoch();
-        const evidence = { evidenceId: run.evidence?.id || null, tree: run.reviewedTree, targetHead: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null };
+        const evidence = { evidenceId: run.evidence?.id || null, tree: run.reviewedTree, targetHead: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null, binding: this.broker.bindingOf(task) };
         T.addUpdate(task, 'Luật cho phép tự merge và đủ bằng chứng: đang merge.');
         this.orchestrator.idle(run.id).then(() => {
           if (!task.autoPending) return null; // Dừng tất cả đã huỷ (stopAll đặt câu hỏi)
@@ -266,6 +278,7 @@ class Worker {
           return this.effect(task, 'merge', evidence, 'agent', gen);
         }).then((r) => {
           if (!r || r.status === 200) return;
+          if (r.body.unknown || this.broker.locked(task)) { this.onChange(task); return; } // v5.4.4: UNKNOWN: không hỏi lại
           if (task.question?.kind !== 'merge') this.askMerge(task, r.body.code === 'stale_base' ? 'target' : r.body.code === 'stale_target');
           this.onChange(task);
         });
@@ -280,6 +293,8 @@ class Worker {
     const run = task.run;
     const stopped = () => this.isPaused() || (gen !== undefined && gen !== this.epoch());
     const deny = (code, msg) => { this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'refused', code }); return refuse(code, msg); };
+    if (this.broker.locked(task)) return deny('effect_unknown', lockErr().message);
+    if (task.cancel) return deny('cancel_requested', 'Mục tiêu đã yêu cầu huỷ việc này.');
     if (stopped()) return deny('stopped', 'Đang dừng tất cả hoặc lệnh có từ trước khi Dừng tất cả.');
     const untrusted = this.trustRefusal(task);
     if (untrusted && action !== 'discard') return deny('sandbox_required', untrusted);
@@ -290,6 +305,8 @@ class Worker {
       if (!ev?.tree) return deny('no_evidence', 'Chưa có vân tay nhánh đã review.');
       const eb = T.evidenceBlock(run); // v5.4: REJECT hoặc bằng chứng không gắn đúng tree -> không merge/PR, kể cả bạn chọn
       if (eb) return deny(eb.code, eb.why);
+      // v5.4.4 (GAP-P1): cấu hình test hiện tại (lệnh, lệnh chuẩn bị, hồ sơ sandbox) phải đúng cấu hình đã chạy ra bằng chứng.
+      if (typeof this.engine.testConfigDigest === 'function' && run.evidence?.test?.config !== this.engine.testConfigDigest(run)) return deny('stale_evidence', 'Cấu hình test (lệnh hay hồ sơ sandbox) đã đổi sau khi test; cần test và review lại.');
       // v5.4.3: commit đã pin phải là commit trong bằng chứng (engine còn kiểm ref/HEAD/cây/tổ tiên ngay trước merge/push).
       if (!run.reviewedCommit || run.evidence?.commit !== run.reviewedCommit) return deny('stale_evidence', 'Commit đã review không khớp bằng chứng; cần test và review lại.');
       // v5.4.1: bằng chứng phải đúng là bằng chứng lúc hỏi/lúc quyết định tự merge (không bị thay sau đó).
@@ -297,6 +314,9 @@ class Worker {
       let cur = null;
       try { cur = this.engine.worktreeTree(run); } catch { cur = null; }
       if (cur !== ev.tree) { run.staleTree = true; return deny('stale_target', 'Nội dung nhánh đã đổi sau khi test và review.'); }
+      // v5.4.4: đích đo lại phải đúng đích lúc duyệt (gồm remote); engine kiểm lần nữa ở biên dispatch.
+      const now = this.broker.bindingOf(task);
+      if (now && !this.broker.sameBinding(now, ev.binding)) return deny('stale_target', 'Đích (repo, remote, nhánh hay commit) đã đổi sau khi duyệt; cần duyệt lại.');
     }
     if (action === 'merge' && run.baseBranch) {
       const head = this.git.headOf(run.repoCwd, run.baseBranch);
@@ -308,36 +328,64 @@ class Worker {
       if (run.baseSha && (head !== run.baseSha || (testedBase && testedBase !== run.baseSha))) return deny('stale_base', 'Nhánh đích không còn ở commit gốc đã test; bấm Test và review lại để cập nhật nhánh gốc rồi test lại.');
     }
     if (stopped()) return deny('stopped', 'Đang dừng tất cả.');
-    try {
-      if (action === 'merge') {
-        this.engine.mergeRun(run); run.status = 'merged';
-        // v5.4.1: artifact để việc phụ thuộc dựa vào: đầu nhánh gốc sau merge (chứa thay đổi của run này).
-        task.artifact = { kind: 'merge', baseBranch: run.baseBranch || null, sha: run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null, at: T.nowIso() };
-      }
-      if (action === 'discard') { this.engine.cleanupWorktree(run); run.status = 'rejected'; }
-      if (action === 'pr') {
-        task.effectInFlight = true;
-        try { await this.orchestrator.openPr(run); } finally { task.effectInFlight = false; }
-        run.status = 'done';
-        // v5.4.1: PR chưa phải thay đổi trên nhánh gốc: việc phụ thuộc chờ tới khi commit này nằm trong nhánh gốc.
-        task.artifact = { kind: 'pr', baseBranch: run.baseBranch || null, sha: run.branchName ? this.git.headOf(run.repoCwd, run.branchName) : null, url: run.prUrl || null, at: T.nowIso() };
-      }
-    } catch (err) {
-      this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: err.code === 'merge_unknown' ? 'unknown' : 'failed', code: err.code || 'error' });
-      // v5.4.3: tác động có thể đã xảy ra nhưng không xác nhận được: UNKNOWN, không hỏi duyệt lại, không tự làm lại.
-      if (err.code === 'merge_unknown') { run.status = 'unknown'; this.block(task, err.message, 'effect_unknown'); return { status: 409, body: { error: err.message, code: err.code, started: true, unknown: true } }; }
-      // v5.3.2: đã bắt đầu thao tác (có thể đã có tác dụng một phần): đánh dấu để lần duyệt này không bao giờ được dùng lại.
-      return { status: 409, body: { error: err.message, code: err.code || 'effect_failed', started: true } };
+    // v5.4.4: tác động đi qua broker: sổ hiệu ứng ghi bền DISPATCHED trước khi chạm Git; kết quả CONFIRMED / NOT_APPLIED / UNKNOWN.
+    let entry;
+    if (action === 'pr') task.effectInFlight = true;
+    try { entry = await this.broker.dispatch(task, action, ev?.binding || this.broker.bindingOf(task), by); } catch (err) {
+      if (action === 'pr') task.effectInFlight = false;
+      return deny(err.code || 'effect_refused', err.message); // chưa chạm Git (ghi sổ lỗi hoặc đang khoá)
     }
+    if (action === 'pr') task.effectInFlight = false;
+    if (entry.state === 'CONFIRMED') this.applyConfirmed(task, entry);
+    const out = this.afterEffect(task, entry);
+    if (out) return out;
+    return { status: 200, body: { ok: true, warning: run.mergeWarning || undefined } };
+  }
+
+  // Tác động đã xảy ra (đo được): cập nhật run/việc như trước v5.4.4.
+  applyConfirmed(task, entry) {
+    const run = task.run;
+    if (entry.action === 'merge') {
+      run.status = 'merged';
+      // v5.4.1: artifact để việc phụ thuộc dựa vào: đầu nhánh gốc sau merge (chứa thay đổi của run này).
+      task.artifact = { kind: 'merge', baseBranch: run.baseBranch || null, sha: entry.result?.commit || (run.baseBranch ? this.git.headOf(run.repoCwd, run.baseBranch) : null), at: T.nowIso() };
+    }
+    if (entry.action === 'discard') run.status = 'rejected';
+    if (entry.action === 'pr') {
+      run.status = 'done';
+      // v5.4.1: PR chưa phải thay đổi trên nhánh gốc: việc phụ thuộc chờ tới khi commit này nằm trong nhánh gốc.
+      task.artifact = { kind: 'pr', baseBranch: run.baseBranch || null, sha: entry.binding?.head || run.reviewedCommit || null, url: run.prUrl || null, at: T.nowIso() };
+    }
+    Object.assign(task, { blocked: null, outcome: null });
     run.finishedAt = T.nowIso();
-    this.journal.append({ type: 'effect', taskId: task.id, action, by, decision: 'done' });
+    if (task.cancel === 'CANCEL_REQUESTED') { task.cancel = 'CANCEL_TOO_LATE'; T.addUpdate(task, 'Mục tiêu đã yêu cầu huỷ, nhưng tác động đã xảy ra trước đó (đã xác nhận).'); }
     this.orchestrator.onRunUpdate(run);
-    return { status: 200, body: { ok: true } };
+  }
+
+  // Kết quả không phải CONFIRMED: trả lời 409 cho người gọi. UNKNOWN khoá việc (không hỏi lại, không chạy lại).
+  afterEffect(task, entry) {
+    if (entry.state === 'CONFIRMED') return null;
+    const run = task.run;
+    if (entry.state === 'UNKNOWN') {
+      run.status = 'unknown';
+      this.block(task, `${entry.error || 'Kết quả tác động không xác định.'}${entry.phase === 'pushed' ? ' (đã push lên remote đã duyệt)' : ''}`, 'effect_unknown');
+      if (task.cancel === 'CANCEL_REQUESTED') T.addUpdate(task, 'Mục tiêu đã yêu cầu huỷ; kết quả tác động không rõ, cần đối soát.');
+      return { status: 409, body: { error: entry.error, code: entry.code || 'effect_unknown', started: true, unknown: true, phase: entry.phase || null } };
+    }
+    // NOT_APPLIED: chắc chắn chưa có tác dụng; lần duyệt đã dùng không được dùng lại (hỏi bằng câu hỏi mới).
+    if (task.cancel === 'CANCEL_REQUESTED') {
+      Object.assign(task, { cancel: 'CANCELLED', outcome: 'cancelled', state: 'done', question: null, finishedAt: task.finishedAt || T.nowIso() });
+      T.addUpdate(task, 'Mục tiêu đã dừng: tác động chưa xảy ra, đã huỷ việc này.');
+      this.onChange(task);
+      return { status: 409, body: { error: entry.error, code: 'cancelled', started: true, cancelled: true } };
+    }
+    return { status: 409, body: { error: entry.error, code: entry.code || 'effect_failed', started: true, applied: false } };
   }
 
   async answer(task, { questionId, choice, note } = {}) {
     const q = task.question;
     if (this.isPaused()) return refuse('paused', 'Đang dừng tất cả. Bấm Bật lại trước.');
+    if (this.broker.locked(task)) return refuse('effect_unknown', lockErr().message); // v5.4.4
     if (task.state !== 'needs_you' || !q) return refuse('not_waiting', 'Việc này không chờ bạn trả lời.');
     if (questionId !== q.id) return { status: 409, body: { error: 'Câu hỏi đã thay đổi, hãy xem câu hỏi mới.', code: 'stale_question', question: q } };
     // v5.3.1: duyệt dùng một lần (consume-once): đang/đã xử lý một câu trả lời cho câu hỏi này thì từ chối câu thứ hai.
@@ -415,10 +463,10 @@ class Worker {
     };
     if (['merge', 'pr', 'discard'].includes(choice)) {
       let r;
-      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
+      try { r = await this.effect(task, choice, { tree: q.tree, targetHead: q.targetHead, evidenceId: q.evidenceId, binding: q.binding || null }, 'user'); } catch (err) { r = { status: 409, body: { error: err.message, code: 'effect_failed', started: true } }; }
       if (r.status === 200) return r;
-      if (r.body.started && r.body.unknown) { this.onChange(task); return r; }
-      if (r.body.started) { this.askMerge(task); this.onChange(task); r.body.question = task.question; return r; }
+      if (r.body.started && (r.body.unknown || r.body.cancelled)) { this.onChange(task); return r; }
+      if (r.body.started) { this.askMerge(task, ['stale_base', 'cas_failed', 'pr_base_unverified'].includes(r.body.code) ? 'target' : ['stale_target', 'pin_mismatch', 'base_not_ancestor'].includes(r.body.code)); this.onChange(task); r.body.question = task.question; return r; }
       reopen(r);
       if (r.body.code === 'stale_evidence') { this.askMerge(task); this.onChange(task); r.body.question = task.question; }
       if (['stale_target', 'stale_base'].includes(r.body.code)) { this.askMerge(task, r.body.code === 'stale_base' ? 'target' : true); this.onChange(task); r.body.question = task.question; }
@@ -444,6 +492,7 @@ class Worker {
   }
 
   resumeRun(task, note) {
+    if (this.broker.locked(task)) throw lockErr(); // v5.4.4: không đường nào xoá UNKNOWN ngoài đối soát
     const repo = this.getRepo(task.repoId);
     if (!repo) throw Object.assign(new Error('Repo của việc này không còn trong cấu hình.'), { status: 409 });
     Object.assign(task, { autoTried: false, autoPending: false, blocked: null, outcome: null });
@@ -505,6 +554,8 @@ class Worker {
   }
 
   resume(task, note = '') {
+    if (this.broker.locked(task)) throw lockErr(); // v5.4.4
+    if (task.cancel) throw Object.assign(new Error('Mục tiêu đã dừng việc này.'), { status: 409, code: 'goal_closed' });
     if (task.approvalInDoubt) throw Object.assign(new Error('Lần duyệt trước có kết quả chưa xác định; kiểm tra repo/remote, không chạy lại việc này.'), { status: 409, code: 'approval_in_doubt' });
     if (task.state !== 'stopped') throw Object.assign(new Error('Chỉ chạy tiếp được việc đã dừng.'), { status: 409 });
     if (this.isPaused()) throw Object.assign(new Error('Đang dừng tất cả. Bấm Bật lại trước.'), { status: 409, code: 'paused' });
@@ -524,10 +575,37 @@ class Worker {
     return this.resumeRun(task, note);
   }
 
+  // v5.4.4: đối soát (nút Đối soát): đo tác động thật trên đích đã duyệt. CONFIRMED -> xong như bình thường; NOT_APPLIED ->
+  // mở khoá, hỏi lại bằng câu hỏi mới (duyệt mới); vẫn không rõ -> giữ UNKNOWN. Không bao giờ chạy lại tác động.
+  async reconcile(task) {
+    if (!this.broker.locked(task)) return { state: task.effect?.state || null, changed: false };
+    const r = await this.broker.reconcile(task);
+    if (!r.changed) { this.onChange(task); return r; }
+    if (r.state === 'CONFIRMED') { this.applyConfirmed(task, task.effect); this.onChange(task); return r; }
+    // NOT_APPLIED
+    Object.assign(task, { blocked: null, outcome: null });
+    if (task.cancel === 'CANCEL_REQUESTED') { this.afterEffect(task, task.effect); return r; }
+    if (task.run && task.run.worktreePath && fs.existsSync(task.run.worktreePath)) { task.run.status = 'await_merge'; this.askMerge(task); }
+    else { task.state = 'stopped'; task.blocked = { code: 'not_applied', reason: 'Đối soát: tác động chưa xảy ra và nhánh không còn; giao lại việc nếu cần.' }; }
+    T.addUpdate(task, 'Đối soát: tác động chưa xảy ra; cần duyệt lại nếu vẫn muốn làm.');
+    this.onChange(task);
+    return r;
+  }
+
   // Khởi động lại: tiến trình đang chạy đã mất -> "đã dừng". Tự merge đang chờ không tự chạy lại: thành câu hỏi.
   recover(tasks) {
     for (const t of tasks) {
       const r = t.run;
+      // v5.4.4: sổ hiệu ứng còn DISPATCHED (duyệt tay hay tự merge) = có thể đã có tác dụng: UNKNOWN, không hỏi lại, không chạy lại.
+      if (this.broker.recover(t) || this.broker.locked(t)) {
+        t.question = null;
+        t.state = 'stopped';
+        t.blocked = { code: 'effect_unknown', reason: 'Server khởi động lại khi tác động đang chạy; kết quả chưa xác định. Bấm Đối soát để kiểm repo/remote.' };
+        t.outcome = 'unknown';
+        if (r) { r.status = 'unknown'; for (const s of r.steps || []) if (s.status === 'running') s.status = 'stopped'; }
+        Object.assign(t, { autoPending: false, effectInFlight: false });
+        continue;
+      }
       if (t.approvalInDoubt || t.question?.consumed) {
         if (!t.approvalInDoubt) {
           t.approvalInDoubt = { questionId: t.question.id, action: t.question.consumedChoice || 'unknown', recoveredAt: T.nowIso() };

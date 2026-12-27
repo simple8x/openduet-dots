@@ -71,8 +71,12 @@ function evidenceBlock(run) {
   if (ev.mock || !ev.tested || !t) return none('Chưa có kết quả test thật (repo chưa có lệnh test, hoặc chạy mô phỏng).');
   if (!t.command || t.exit !== 0) return none('Kết quả test không đủ (thiếu lệnh hoặc không thoát 0).');
   if (t.readOnly !== true) return none('Test không chạy trên nguồn chỉ đọc được cưỡng chế (cần sandbox), nên không chứng minh được nguồn đã test.');
+  // v5.4.4 (GAP-P1): cấu hình thực thi do harness đo phải có trong bằng chứng (sandbox chạy, hồ sơ, mã băm cấu hình test).
+  if (!t.sandbox || t.sandbox.active !== true || !t.sandbox.profile || !t.config) return none('Bằng chứng test thiếu cấu hình thực thi do harness đo (sandbox, hồ sơ, cấu hình test).');
   if (!t.tree || !t.base || !t.commit) return none('Bằng chứng test thiếu cây, commit gốc hoặc commit đã test (test đã làm đổi nguồn, hay không dựng được snapshot).');
   if (t.tree !== run.reviewedTree || t.base !== (run.baseSha || null)) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
+  // v5.4.4: bằng chứng review gắn đúng hợp đồng nghiệm thu đã chốt lúc tạo run (run cũ không có hợp đồng: bỏ qua kiểm này).
+  if (run.contract && (!contractIntact(run.contract) || ev.contract !== run.contract.hash)) return { code: 'stale_evidence', why: 'Hợp đồng nghiệm thu đã đổi sau khi chốt, hoặc review không chấm theo hợp đồng đó.' };
   if (!ev.commit || ev.commit !== t.commit || (run.reviewedCommit || null) !== ev.commit) return { code: 'stale_evidence', why: 'Commit đã test, commit đã review và commit đã pin không trùng nhau.' };
   return null;
 }
@@ -165,13 +169,50 @@ function setQuestion(task, q) {
 }
 
 // Bản gửi ra trình duyệt: bỏ đối tượng run nội bộ, lọc bí mật trong mọi chuỗi do agent sinh ra.
+// v5.4.4 (GAP-S1): MỘT trạng thái vòng đời, suy ra từ các trường sẵn có (không lưu riêng, nên không lệch nhau). Chuyển trạng thái
+// do harness đo (bằng chứng, sổ hiệu ứng), không do lời agent. Thứ tự kiểm = độ ưu tiên (trạng thái khoá đứng trước).
+const LIFECYCLE = ['QUEUED', 'WORKING', 'PAUSED', 'NEEDS_INPUT', 'VERIFIED', 'AWAITING_APPROVAL', 'DISPATCHED', 'CONFIRMED', 'UNKNOWN', 'CANCEL_REQUESTED', 'CANCELLED', 'FAILED', 'BLOCKED', 'DONE'];
+function lifecycleOf(t, { paused = false } = {}) {
+  const e = t.effect;
+  if (t.cancel === 'CANCEL_REQUESTED') return 'CANCEL_REQUESTED';
+  if (e?.state === 'DISPATCHED') return 'DISPATCHED';
+  if (e?.state === 'UNKNOWN' || t.outcome === 'unknown') return 'UNKNOWN';
+  if (e?.state === 'CONFIRMED' && t.state === 'done') return 'CONFIRMED';
+  if (t.cancel === 'CANCELLED' || t.outcome === 'cancelled') return 'CANCELLED';
+  if (t.state === 'done') return t.outcome === 'failed' ? 'FAILED' : 'DONE';
+  if (t.outcome === 'failed' || t.run?.status === 'failed') return 'FAILED';
+  if (t.state === 'stopped') return t.outcome === 'blocked' || t.blocked?.code ? 'BLOCKED' : 'PAUSED';
+  if (paused && ['working', 'queued'].includes(t.state)) return 'PAUSED';
+  if (t.run?.status === 'await_merge') {
+    if (evidenceBlock(t.run)) return 'NEEDS_INPUT'; // chưa đủ bằng chứng: không phải đã xác minh
+    return t.state === 'needs_you' && t.question?.kind === 'merge' ? 'AWAITING_APPROVAL' : 'VERIFIED';
+  }
+  if (t.state === 'needs_you') return 'NEEDS_INPUT';
+  if (['queued', 'proposed'].includes(t.state)) return 'QUEUED';
+  return 'WORKING';
+}
+
+// v5.4.4 (GAP-A1, hợp đồng nghiệm thu): chốt TRƯỚC khi viết code (lúc tạo run), không đổi trong suốt run. Reviewer chấm
+// đúng các tiêu chí này; bằng chứng review gắn mã băm hợp đồng; hợp đồng đổi (hay bị sửa) thì bằng chứng không còn dùng được.
+function contractOf(spec) {
+  const criteria = (spec?.criteria || []).map((x) => oneLine(x, 300));
+  const constraints = (spec?.constraints || []).map((x) => oneLine(x, 300));
+  const hash = crypto.createHash('sha256').update(JSON.stringify({ criteria, constraints })).digest('hex');
+  return { criteria, constraints, hash };
+}
+const contractIntact = (c) => Boolean(c) && contractOf(c).hash === c.hash;
+
+const publicEffect = (e) => (e ? { id: e.id, action: e.action, by: e.by, state: e.state, phase: e.phase || null, code: e.code || null, at: e.at, endedAt: e.endedAt || null, reconciledAt: e.reconciledAt || null } : null);
 function publicTask(t) {
   const { run, ...rest } = t;
   return {
     ...rest,
+    lifecycle: lifecycleOf(t),
+    effect: publicEffect(rest.effect),
+    effects: (rest.effects || []).map(publicEffect),
     answer: scrubSecrets(rest.answer || ''),
     result: scrubSecrets(rest.result || ''),
-    question: rest.question ? { ...rest.question, text: scrubSecrets(rest.question.text), tree: undefined, targetHead: undefined, hasTree: Boolean(rest.question.tree) } : null,
+    question: rest.question ? { ...rest.question, text: scrubSecrets(rest.question.text), tree: undefined, targetHead: undefined, binding: undefined, hasTree: Boolean(rest.question.tree) } : null,
     branch: run?.branchName || null,
     hasDiff: Boolean(run?.diffPreview),
     diffStat: run?.diffStat || '',
@@ -197,4 +238,4 @@ function brief(tasks, { since = null, usage = null } = {}) {
   return lines.join('\n');
 }
 
-module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, sealEvidence, evidenceIntact, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, brief, oneLine };
+module.exports = { STATES, OUTCOMES, KINDS, ORIGINS, newId, nowIso, newTask, addUpdate, stateOfRun, mergeQuestion, evidenceBlock, sealEvidence, evidenceIntact, autoEvidenceOk, planQuestion, failedQuestion, setQuestion, publicTask, lifecycleOf, LIFECYCLE, contractOf, contractIntact, brief, oneLine };

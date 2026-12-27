@@ -76,3 +76,16 @@ GAP-S1 (đề xuất, chưa làm vì bạn chốt "không mở rộng tính năn
 | GAP-B2 | Reviewer ở hồ sơ engine đọc worktree có quyền ghi | Hồ sơ strict đã chặn; hồ sơ engine là chế độ dev | Bạn chốt hồ sơ chạy thật |
 | GAP-P1 | Cấu hình sandbox/env vào bằng chứng | Mở rộng contract bằng chứng | Bạn duyệt sau audit |
 | GAP-A1 | Hợp đồng nghiệm thu từng việc trước khi code | Tính năng mới | Bạn duyệt sau audit |
+
+## Cập nhật v5.4.4 (sau Dot audit 54cee33)
+
+| Mã | Trạng thái sau v5.4.4 |
+|---|---|
+| GAP-S1 | Đã làm: `T.lifecycleOf()` (14 trạng thái), API trả `lifecycle`. Vẫn suy ra (không lưu riêng), nên không có hai nguồn lệch nhau. |
+| GAP-C1 | Đã làm một phần: `core/effect-broker.js` là cửa duy nhất cho tác động Git, giữ sổ hiệu ứng bền (DISPATCHED → CONFIRMED / NOT_APPLIED / UNKNOWN), đối soát. **Chưa** tách tiến trình/uid: PROPOSED, cần quyết định triển khai. |
+| GAP-C2 | Đã làm: `casMerge()` (merge-tree + commit-tree + `update-ref <new> <old>`). Cần git ≥ 2.38; cũ hơn thì từ chối. |
+| GAP-B2 | Đã làm: reviewer chạy trên snapshot chỉ đọc của commit đã pin. |
+| GAP-P1 | Đã làm: bằng chứng test có `sandbox` + `config`; cấu hình đổi thì không merge/PR. |
+| GAP-A1 | Đã làm: hợp đồng nghiệm thu chốt lúc tạo run; reviewer chấm từng tiêu chí; bằng chứng gắn mã băm hợp đồng. |
+
+Nguyên lý S1 §7.2 (lý do kết thúc tách biệt) và S5 (CAS ref) chuyển từ "Một phần" sang "Đã có"; nguyên lý 21 (broker tách tiến trình) vẫn GAP-C1. Chi tiết: `CHANGES-v5.4.4.md`.

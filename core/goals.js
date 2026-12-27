@@ -94,9 +94,18 @@ class Goals {
   stop(parent) {
     parent.closed = true;
     for (const c of this.childrenOf(parent)) {
+      // v5.4.4: tác động (merge/PR) đang chạy hay chưa rõ kết quả: chỉ YÊU CẦU huỷ (CANCEL_REQUESTED). Kết quả cuối theo sổ
+      // hiệu ứng: chưa xảy ra -> CANCELLED; đã xảy ra -> giữ kết quả thật; không rõ -> UNKNOWN chờ đối soát.
+      if (c.effectInFlight || (c.effect && ['DISPATCHED', 'UNKNOWN'].includes(c.effect.state))) {
+        c.cancel = 'CANCEL_REQUESTED';
+        T.addUpdate(c, 'Mục tiêu đã dừng: đã yêu cầu huỷ; tác động đang chạy, chờ kết quả thật trước khi báo.');
+        this.onChange(c);
+        continue;
+      }
       if (TERMINAL(c)) continue;
+      if (c.autoPending) c.autoPending = false; // tự merge chưa dispatch: huỷ được ngay
       if (c.state === 'working') this.worker.stop(c);
-      Object.assign(c, { state: c.state === 'working' ? c.state : 'done', outcome: 'cancelled', question: null, finishedAt: c.finishedAt || T.nowIso() });
+      Object.assign(c, { state: c.state === 'working' ? c.state : 'done', outcome: 'cancelled', cancel: 'CANCELLED', question: null, finishedAt: c.finishedAt || T.nowIso() });
       if (c.state === 'working') c.state = 'stopped';
       T.addUpdate(c, 'Mục tiêu đã dừng: huỷ việc con này.');
       this.onChange(c);

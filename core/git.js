@@ -45,4 +45,12 @@ function isAncestor(cwd, a, b) {
 }
 function remoteUrl(cwd) { return realDir(cwd) ? tryGit(cwd, ['remote', 'get-url', 'origin']) || null : null; }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, isAncestor };
+// v5.4.4: remote theo tên: URL fetch và URL push (đích thật của push), để gắn vào lần duyệt PR.
+function remoteOf(cwd, name = 'origin') {
+  if (!realDir(cwd)) return null;
+  const url = tryGit(cwd, ['remote', 'get-url', name]);
+  if (!url) return null;
+  return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url };
+}
+
+module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, remoteOf, isAncestor };

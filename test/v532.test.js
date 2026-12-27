@@ -209,11 +209,11 @@ function wworld({ inspect } = {}) {
   const dir = tmp();
   const w = { gen: 0, rules: [{ class: 'shared', mode: 'allow' }], calls: { merge: 0 }, journal: [], ins: { cwd: dir, identity: 'ID1', branch: 'main' } };
   const orchestrator = { busy: new Map(), stoppers: new Map(), idle: () => Promise.resolve(), onRunUpdate: () => {}, stopRun() {}, openPr: () => Promise.resolve(), createRun: () => ({ id: 'r', steps: [], notes: [] }), resume() {} };
-  const engine = { isGitRepo: () => true, worktreeTree: () => 'TREE', mergeRun: () => { w.calls.merge++; if (w.mergeThrows) throw Object.assign(new Error('xung đột giữa chừng'), { code: 'merge_conflict' }); }, cleanupWorktree: () => {} };
+  const engine = { isGitRepo: () => true, worktreeTree: () => 'TREE', mergeRun: () => { w.calls.merge++; if (w.mergeThrows) throw Object.assign(new Error('xung đột giữa chừng'), { code: 'merge_conflict', applied: false }); }, cleanupWorktree: () => {} };
   const gitx = { inspect: inspect || ((cwd) => ({ ...w.ins, cwd })), headOf: () => 'HEAD1' };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1', grant: { edit: true, by: 'user_command' } }); // v5.4.2: việc sửa do bạn giao
-  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'HEAD1', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C' }), reviewedTree: 'TREE', reviewedCommit: 'C', baseSha: 'HEAD1' }; // v5.4.3: merge cần bằng chứng đủ (test thật, chỉ đọc, commit đã pin)
+  task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'HEAD1', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' }), reviewedTree: 'TREE', reviewedCommit: 'C', baseSha: 'HEAD1' }; // v5.4.3: merge cần bằng chứng đủ (test thật, chỉ đọc, commit đã pin)
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: (id) => (id === repo.id ? repo : null), getRules: () => w.rules, getTask: () => task, journal: { append: (e) => w.journal.push(e) }, onChange() {}, isPaused: () => false, epoch: () => w.gen, trustOk: () => true });
   w.worker.askMerge(task);
   Object.assign(w, { task, repo, dir });
@@ -277,9 +277,9 @@ test('audit B4: consumed approval persists synchronously before effect and canno
     const recovered = JSON.parse(JSON.stringify(persisted));
     w.worker.recover([recovered]);
     assert.equal(recovered.state, 'stopped');
-    assert.equal(recovered.blocked.code, 'approval_in_doubt');
+    assert.ok(['approval_in_doubt', 'effect_unknown'].includes(recovered.blocked.code), recovered.blocked.code); // v5.4.4: sổ hiệu ứng (DISPATCHED) khoá trước
     assert.equal((await w.worker.answer(recovered, { questionId: qid, choice: 'pr' })).status, 409);
-    assert.throws(() => w.worker.resume(recovered), (e) => e.code === 'approval_in_doubt');
+    assert.throws(() => w.worker.resume(recovered), (e) => ['approval_in_doubt', 'effect_unknown'].includes(e.code));
     w.worker.recover([recovered]);
     assert.equal(recovered.question, null, 'second restart still blocks');
   };
@@ -351,10 +351,10 @@ esac
     await s.kill();
     const restarted = await boot({ dir: s.dir, env: { OPENDUET_SANDBOX: 'off' } });
     const saved = await restarted.task(t.id);
-    assert.equal(saved.blocked.code, 'approval_in_doubt');
+    assert.ok(['approval_in_doubt', 'effect_unknown'].includes(saved.blocked.code), saved.blocked.code); // v5.4.4
     const again = await restarted.req('POST', `/api/tasks/${t.id}/answer`, { questionId: t.question.id, choice: 'pr' }, { 'idempotency-key': 'crash-pr-fresh-key' });
     assert.equal(again.status, 409);
-    assert.equal((await restarted.req('POST', `/api/tasks/${t.id}/resume`, {})).json.code, 'approval_in_doubt');
+    assert.ok(['approval_in_doubt', 'effect_unknown'].includes((await restarted.req('POST', `/api/tasks/${t.id}/resume`, {})).json.code)); // v5.4.4
     assert.equal(fs.readFileSync(marker, 'utf8').trim().split('\n').length, 1);
   } finally {
     if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }

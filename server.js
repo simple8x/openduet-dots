@@ -340,7 +340,7 @@ ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemor
 // Chu kỳ quét CI chỉ khi bạn đặt (không có số mặc định).
 const CI_WATCH_SEC = envInt('OPENDUET_CI_WATCH_SEC');
 if (CI_WATCH_SEC) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
-if (state.tasks.some((t) => t.approvalInDoubt)) flushState();
+if (state.tasks.some((t) => t.approvalInDoubt || t.effect?.recoveredAt)) flushState(); // v5.4.4: sổ hiệu ứng UNKNOWN ghi bền ngay
 for (const t of state.tasks) lastState.set(t.id, t.state);
 
 // Gợi ý từ check-in. Không trùng việc đang mở cùng khoá; không gợi lại thứ bạn đã bỏ khi vân tay tín hiệu chưa đổi.
@@ -539,7 +539,7 @@ async function handleWrite(method, pathname, body) {
     postChat('claude', out.reply, out.taskId);
     return ok(out);
   }
-  const tm = pathname.match(/^\/api\/tasks\/(task_[A-Za-z0-9]+)\/(answer|stop|resume|accept|dismiss|feedback)$/);
+  const tm = pathname.match(/^\/api\/tasks\/(task_[A-Za-z0-9]+)\/(answer|stop|resume|accept|dismiss|feedback|reconcile)$/);
   if (tm && method === 'POST') {
     const task = getTask(tm[1]);
     if (!task) return notFound('Không có việc này.');
@@ -549,6 +549,8 @@ async function handleWrite(method, pathname, body) {
     if (op === 'stop' && task.kind === 'goal') { if (task.closed) throw httpError(409, 'Mục tiêu đã dừng.'); goals.stop(task); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'stop') { if (!worker.stop(task)) throw httpError(409, 'Việc này không đang chạy.'); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'resume') { worker.resume(task, String(body.note || '').trim()); return ok(); }
+    // v5.4.4: đối soát tác động UNKNOWN: chỉ đo (repo gốc, remote đã duyệt, gh pr list chỉ đọc), không chạy lại tác động.
+    if (op === 'reconcile') { const r = await worker.reconcile(task); journal.append({ type: 'reconcile', taskId: task.id, by: 'user', decision: String(r.state || 'none').toLowerCase() }); return ok({ state: r.state, changed: r.changed }); }
     if (op === 'accept' || op === 'dismiss') {
       if (task.state !== 'proposed') throw httpError(409, 'Đây không phải gợi ý đang chờ.');
       journal.append({ type: op, taskId: task.id, by: 'user' });

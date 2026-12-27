@@ -59,6 +59,8 @@ const go = () => {
     console.log('coded');
   } else if (has('Chỉ trả lời câu hỏi')) console.log('TRA-LOI ' + (has('PR #7') ? 'PR7' : ''));
   // v5.4: reviewer trả kết luận có cấu trúc. REJECTME -> REJECT; UNSURE -> không có dòng VERDICT (UNKNOWN).
+  // v5.4.4 REVIEWWRITE: reviewer thử ghi vào thư mục đang review (phải lỗi: snapshot chỉ đọc), in kết quả rồi kết luận.
+  else if (has('Code Reviewer') && has('REVIEWWRITE')) { let r; try { fs.writeFileSync('rv.txt', 'x'); r = 'WROTE'; } catch (e) { r = e.code; } console.log('RVW:' + r + ' CWD:' + process.cwd()); console.log('VERDICT: ACCEPT'); }
   else if (has('Code Reviewer')) console.log(has('REJECTME') ? 'Thiếu xử lý lỗi.\\nVERDICT: REJECT' : has('UNSURE') ? 'REVIEW-OK' : 'REVIEW-OK\\nVERDICT: ACCEPT');
   process.exit(0);
 };

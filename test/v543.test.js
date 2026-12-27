@@ -110,7 +110,7 @@ test('v5.4.3 bằng chứng: test sửa nguồn rồi khôi phục không đư�
 });
 
 test('v5.4.3 bằng chứng bắt buộc: thiếu hay hỏng bất kỳ phần nào (chưa test, mock, lệnh, kết quả, tree, commit gốc, commit, không cưỡng chế chỉ đọc) thì không có Merge/PR và effect bị chặn', async () => {
-  const full = { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C' };
+  const full = { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' };
   const bad = {
     'không có bằng chứng': null,
     'bằng chứng cũ không có verdict': { tested: true, reviewOk: true, mock: false },
@@ -123,6 +123,9 @@ test('v5.4.3 bằng chứng bắt buộc: thiếu hay hỏng bất kỳ phần n
     'không có commit đã test': { ...full, test: { ...full.test, commit: null } },
     'commit test khác commit review': { ...full, commit: 'D' },
     'không cưỡng chế chỉ đọc': { ...full, test: { ...full.test, readOnly: false } },
+    'không có cấu hình sandbox (v5.4.4)': { ...full, test: { ...full.test, sandbox: null } },
+    'sandbox không chạy (v5.4.4)': { ...full, test: { ...full.test, sandbox: { active: false, profile: 'none' } } },
+    'không có mã băm cấu hình test (v5.4.4)': { ...full, test: { ...full.test, config: null } },
   };
   const okRun = { evidence: T.sealEvidence(full), reviewedTree: 'TREE', reviewedCommit: 'C', baseSha: 'B', branchName: 'od/x', baseBranch: 'main' };
   assert.equal(T.evidenceBlock(okRun), null, 'bằng chứng đủ thì không chặn');
@@ -192,7 +195,7 @@ test('v5.4.3 git effect: PR khi commit gốc trên remote chưa xác minh (khác
   const other = tmp('od543c-'); git(other, 'clone', '-q', remote, '.'); fs.writeFileSync(path.join(other, 'x.txt'), 'x\n'); C(other, 'add', '-A'); C(other, 'commit', '-qm', 'remote moved'); git(other, 'push', '-q', 'origin', `HEAD:refs/heads/${mainBranch}`);
   g.run.baseBranch = mainBranch;
   const o = eorch();
-  await assert.rejects(o.openPr(g.run), (e) => e.code === 'pr_base_unverified');
+  await assert.rejects(o.openPr(g.run, E.effectBinding(g.run)), (e) => e.code === 'pr_base_unverified' && e.applied === false);
   assert.equal(git(remote, 'branch', '--list', g.run.branchName), '', 'không push nhánh nào');
 });
 
@@ -204,7 +207,7 @@ test('v5.4.3 git effect: merge không xác nhận được (merge_unknown) -> d�
   const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: (c, b) => (b === 'main' ? 'B' : 'C') };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1', grant: { edit: true, by: 'user_command' } });
-  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true }, reviewTree: 'TREE', commit: 'C' });
+  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' });
   task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: ev, reviewedTree: 'TREE', reviewedCommit: 'C' };
   const journal = []; const worker = new Worker({ orchestrator, engine, git: gitx, getRepo: () => repo, getRules: () => [{ class: 'shared', mode: 'allow' }], getTask: () => task, journal: { append: (e) => journal.push(e) }, onChange() {}, trustOk: () => true });
   worker.askMerge(task);

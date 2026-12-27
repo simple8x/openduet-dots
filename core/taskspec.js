@@ -53,7 +53,8 @@ function buildSpec({ text, intent, repoId = null, edit = null }) {
   const acceptance = [...accept];
   if (edits) acceptance.push('Lệnh test của repo thoát 0 trên đúng tree được review', 'Reviewer độc lập trả ACCEPT cho đúng tree đó');
   const artifacts = edits ? ['branch', 'diff', 'test_log', 'review'] : intent === 'watch' ? ['signal'] : ['answer'];
-  return { objective: s, intent, scope: { repoId, paths: pathsIn(s) }, constraints, acceptance, artifacts };
+  // v5.4.4 (GAP-A1): criteria = tiêu chí do bạn viết (reviewer chấm từng tiêu chí); hai tiêu chí mặc định do harness đo.
+  return { objective: s, intent, scope: { repoId, paths: pathsIn(s) }, constraints, acceptance, criteria: accept, artifacts };
 }
 
 // Việc con của một mục tiêu: mỗi dòng liệt kê (1. ..., - ...) là một việc; "(sau 1)" là phụ thuộc vào việc số 1.
