@@ -364,6 +364,15 @@ class WorkerRuntime:
             },
         )
         prefix = self.system_ref.runner.out_prefix(run_dir)
+        sandboxed = self.system_ref.runner.will_sandbox()
+        # The plan of the worker is read only: the worker may read it but
+        # never rewrite it, so it is bound into the sandbox on its own.
+        spec_arg = "/run/spec.json" if sandboxed else spec_path
+        extra_binds: List[Dict[str, Any]] = []
+        if sandboxed:
+            extra_binds.append(
+                {"src": spec_path, "dst": "/run/spec.json", "mode": "ro", "dir": False}
+            )
         spec = {
             "socket": self.system_ref.runner.socket_path(capability.socket_path),
             "token": capability.token,
@@ -386,8 +395,9 @@ class WorkerRuntime:
         with open(spec_path, "w", encoding="utf-8") as fh:
             json.dump(spec, fh, ensure_ascii=False)
         os.chmod(spec_path, 0o644)
-        # The worker writes its result into the run directory.
-        self._chown(run_dir)
+        # The worker writes its result into the output area of the run,
+        # never into the run directory itself: the log, the plan and the
+        # receipts of the task belong to the control plane.
         self._chown(socket_dir)
 
         timeout = int(settings.get("worker", {}).get("process_timeout_s", 1800))
@@ -400,11 +410,12 @@ class WorkerRuntime:
                     "-m",
                     "orchestra_worker.worker_main",
                     "--spec",
-                    prefix + os.path.basename(spec_path),
+                    spec_arg,
                 ],
                 out_dir=run_dir,
                 socket_path=capability.socket_path,
                 timeout=timeout,
+                extra_binds=extra_binds,
             )
         finally:
             # The capability dies with the run, whatever happened.
@@ -424,9 +435,11 @@ class WorkerRuntime:
                 "error": "the worker process exited with code " + str(run.exit_code),
             }
 
-        # The result file lives in the run directory, not in the sandbox:
-        # the sandbox wrote it to /out, which is the run directory.
-        read = self._read_result(result_path, run_dir)
+        # The result file lives in the output area of the run, not in the
+        # sandbox: the sandbox wrote it to /out, which is that area.
+        read = self._read_result(
+            os.path.join(run.out_dir, os.path.basename(result_path)), run.out_dir
+        )
         if not read.get("ok"):
             return {"ok": False, "error": read.get("error", "the worker produced no result")}
         result = read["result"]

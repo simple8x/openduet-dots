@@ -186,15 +186,10 @@ class Verifier:
                     source_read_only = True
                     out_dir = os.path.join(run_root, "verify")
                     os.makedirs(out_dir, exist_ok=True)
-                    report_path = os.path.join(out_dir, report_file)
                     verdict = PASS
                     for index, command in enumerate(commands):
-                        # A report of an earlier command may not be used.
-                        if os.path.exists(report_path):
-                            try:
-                                os.remove(report_path)
-                            except OSError:
-                                pass
+                        # Every command gets a fresh output area, so a
+                        # report of an earlier command can never be used.
                         run = self.runner.run(
                             phase="verify-" + str(index),
                             workspace=candidate_dir,
@@ -243,6 +238,7 @@ class Verifier:
                             )
                             break
                         if require_report:
+                            report_path = os.path.join(run.out_dir, report_file)
                             read = self._read_report(report_path)
                             if not read.get("ok"):
                                 verdict = HOLD

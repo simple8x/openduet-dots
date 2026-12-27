@@ -42,6 +42,7 @@ quan và danh sách phần còn thiếu.
 | 30 | Recovery đánh dấu tiến trình còn sống là crash | effect có owner + lease + fencing token; recovery chỉ chạm effect lease hết hạn mà owner không còn heartbeat | ::test_an_effect_of_a_live_owner_is_left_alone, ::test_a_late_attempt_may_not_settle_a_settled_effect |
 | 31 | Image deploy không mở được sandbox: thiếu `unshare`/`newuidmap`, và compose drop hết capability nên kernel từ chối user namespace | image cài `util-linux` + `uidmap`; compose thêm `cap_add: SYS_ADMIN` (chỉ để tạo namespace, worker không giữ capability); CI chạy trong container `--privileged` | job `in-docker` của workflow |
 | 32 | Vùng output thuộc root: khi có uid range mapping thật, worker không phải root nên không ghi được report → mọi run kết thúc ở HOLD | vùng output được chuyển sang uid mà worker chạy (`_chown_to_worker`); test hồi quy đỏ-trước/xanh-sau | ::test_the_worker_can_write_in_the_output_area |
+| 33 | Worker ghi được vào control plane: `/out` là cả thư mục của task nên worker (kể cả tiến trình sống sót) ghi đè được `verdict.json` của harness → evidence có thể bị giả mạo | `/out` chỉ là **một** thư mục port của lệnh (`<phase>/port`); log, report, plan nằm ngoài `/out`; plan bind read-only ở `/run/spec.json` | ::test_the_worker_cannot_write_the_report_of_the_control_plane |
 
 ## 2. Mô hình cách ly hiện tại
 

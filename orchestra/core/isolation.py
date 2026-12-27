@@ -18,6 +18,7 @@ import os
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
@@ -64,6 +65,8 @@ class RunResult:
         self.stderr = ""
         self.sandboxed = False
         self.duration_s = 0.0
+        # where the worker was allowed to write, on the host
+        self.out_dir = ""
 
     @property
     def ok(self) -> bool:
@@ -190,7 +193,10 @@ class SandboxRunner:
         for name in sorted(BUNDLE_MODULES):
             with open(sources[name], "rb") as fh:
                 digest.update(fh.read())
-        target = os.path.join(self.bundle_dir, digest.hexdigest()[:16])
+        # A runner without a bundle directory must not write into the
+        # working directory of the core.
+        base = self.bundle_dir or os.path.join(tempfile.gettempdir(), "orchestra-bundle")
+        target = os.path.join(base, digest.hexdigest()[:16])
         package = os.path.join(target, "orchestra_worker")
         if not os.path.isdir(package):
             os.makedirs(package, exist_ok=True)
@@ -235,8 +241,14 @@ class SandboxRunner:
         os.makedirs(run_dir, exist_ok=True)
         root_dir = os.path.join(run_dir, "root")
         os.makedirs(root_dir, exist_ok=True)
-        # The output area belongs to the uid the worker runs as.
-        self._chown_to_worker(out_dir)
+        # The output area of the worker is a directory of its own.  The
+        # control plane of the task - the log of the run, the report of a
+        # harness, the plan of the worker - stays outside of it, so the
+        # worker can never write into it.
+        port_dir = os.path.join(run_dir, "port")
+        shutil.rmtree(port_dir, ignore_errors=True)
+        os.makedirs(port_dir, exist_ok=True)
+        self._chown_to_worker(port_dir)
         log_path = os.path.join(run_dir, "run.log")
 
         binds: List[Dict[str, Any]] = []
@@ -247,7 +259,7 @@ class SandboxRunner:
         # The workspace can be mounted read only: the harness that tests a
         # candidate must not be able to change the candidate.
         binds.append({"src": workspace, "dst": "/work", "mode": workspace_mode, "dir": True})
-        binds.append({"src": out_dir, "dst": "/out", "mode": "rw", "dir": True})
+        binds.append({"src": port_dir, "dst": "/out", "mode": "rw", "dir": True})
         # The scratch of the run lives outside of the workspace: the
         # workspace is the tree and nothing else.
         scratch = os.path.join(run_dir, "scratch")
@@ -359,6 +371,7 @@ class SandboxRunner:
                 start_new_session=True,
             )
         result.sandboxed = use_sandbox
+        result.out_dir = port_dir if use_sandbox else out_dir
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 import unittest
@@ -213,6 +214,85 @@ class TestRecovery(LedgerBase):
         self.assertNotEqual(rows[0]["fencing"], rows[1]["fencing"])
         self.assertEqual(rows[0]["attempt"], 1)
         self.assertEqual(rows[1]["attempt"], 2)
+
+
+class TestResumeScope(LedgerBase):
+    """Only the part that did not happen is asked for again.
+
+    A task whose outcome is unknown or partial is never replayed as a
+    whole: the missing effect alone is asked for again and the new
+    approval is bound to exactly that scope - the same candidate, the
+    same evidence, the same branch.
+    """
+
+    def setUp(self):
+        LedgerBase.setUp(self)
+        self.system.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET status=?, candidate_sha=?, evidence_id=? WHERE id=?",
+                ("unknown", "c" * 40, "ev_1", self.ticket_id),
+            )
+        )
+
+    def _effect(self, kind, action, status):
+        intent = dict(self.intent)
+        intent["action"] = action
+        begun = self.system.effects.begin(
+            self.ticket_id, kind, intent, owner="wrk_1", consume_approval=False
+        )
+        self.assertTrue(begun["ok"], begun)
+        eid = begun["id"]
+        if status == effects.CONFIRMED:
+            self.system.effects.confirm(eid, {"sha": "c" * 40})
+        elif status == effects.UNKNOWN:
+            self.system.effects.mark_unknown(eid, "the remote did not answer")
+        elif status == effects.NOT_APPLIED:
+            self.system.effects.not_applied(eid, "the push failed")
+        return eid
+
+    def test_only_the_missing_effect_is_asked_for_again(self):
+        push = self._effect("push", "push", effects.CONFIRMED)
+        self._effect("pr", "pr", effects.UNKNOWN)
+        res = self.system.workers.resume_effects(self.ticket_id)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["kind"], "pr")
+        pending = self.system.approvals.pending()
+        self.assertEqual(len(pending), 1)
+        scope = json.loads(pending[0]["scope"])
+        self.assertEqual(scope["action"], "pr")
+        self.assertEqual(scope["candidate_sha"], "c" * 40)
+        self.assertEqual(scope["evidence_id"], "ev_1")
+        self.assertEqual(scope["branch"], "agent/ledger")
+        # nothing ran again: the ledger still holds the same two effects
+        rows = self.effects_of()
+        self.assertEqual(len(rows), 2)
+        kept = [r for r in rows if r["id"] == push]
+        self.assertEqual(kept[0]["status"], effects.CONFIRMED)
+
+    def test_a_task_whose_effects_are_all_confirmed_is_never_resumed(self):
+        self._effect("push", "push", effects.CONFIRMED)
+        res = self.system.workers.resume_effects(self.ticket_id)
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.system.approvals.pending(), [])
+
+    def test_the_resume_is_bound_to_the_candidate_of_the_task(self):
+        self._effect("push", "push", effects.NOT_APPLIED)
+        self.system.engine.write(
+            lambda conn: conn.execute(
+                "UPDATE tickets SET candidate_sha=? WHERE id=?", ("e" * 40, self.ticket_id)
+            )
+        )
+        res = self.system.workers.resume_effects(self.ticket_id)
+        self.assertFalse(res["ok"])
+        self.assertIn("candidate", res["error"])
+        self.assertEqual(self.system.approvals.pending(), [])
+
+    def test_the_resume_never_executes_the_effect_itself(self):
+        self._effect("push", "push", effects.UNKNOWN)
+        before = len(self.effects_of())
+        self.system.workers.resume_effects(self.ticket_id)
+        self.assertEqual(len(self.effects_of()), before)
+        self.assertEqual(self.effects_of()[0]["status"], effects.UNKNOWN)
 
 
 if __name__ == "__main__":

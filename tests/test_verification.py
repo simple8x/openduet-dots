@@ -219,7 +219,7 @@ class TestTheOutputArea(VerificationBase):
                 timeout=60,
             )
             self.assertEqual(run.exit_code, 0, run.stdout[-400:])
-            written = os.path.join(out, "verdict.json")
+            written = os.path.join(run.out_dir, "verdict.json")
             self.assertTrue(
                 os.path.exists(written),
                 "the worker could not write in the output area",
@@ -229,6 +229,42 @@ class TestTheOutputArea(VerificationBase):
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
             shutil.rmtree(out, ignore_errors=True)
+
+    def test_the_worker_cannot_write_the_report_of_the_control_plane(self):
+        """The report of a harness belongs to the control plane.
+
+        The output area of a run is a directory of its own.  The report
+        of the verification, the log of the run and the plan of the
+        worker stay outside of it, so a worker that outlives its run
+        cannot rewrite the evidence of the task.
+        """
+        runner = self.system.runner
+        control = tempfile.mkdtemp(prefix="orchestra-control-")
+        verify_dir = os.path.join(control, "verify")
+        os.makedirs(verify_dir, exist_ok=True)
+        report = os.path.join(verify_dir, "verdict.json")
+        with open(report, "w", encoding="utf-8") as fh:
+            fh.write('{"tree": "ORIGINAL"}')
+        workspace = tempfile.mkdtemp(prefix="orchestra-control-ws-")
+        os.chmod(workspace, 0o755)
+        try:
+            run = runner.run(
+                phase="agent",
+                workspace=workspace,
+                command=[
+                    "/bin/sh",
+                    "-lc",
+                    "cp /etc/hostname /out/verify/verdict.json 2>/dev/null || true",
+                ],
+                out_dir=control,
+                timeout=60,
+            )
+            self.assertEqual(run.exit_code, 0, run.stdout[-400:])
+            with open(report, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), '{"tree": "ORIGINAL"}')
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
+            shutil.rmtree(control, ignore_errors=True)
 
 
 if __name__ == "__main__":

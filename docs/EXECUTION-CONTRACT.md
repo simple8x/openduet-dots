@@ -75,7 +75,8 @@ Hai pha: (1) quét và kiểm tra **mọi** artifact, (2) chỉ khi tất cả h
 ghi vào index. Không follow symlink, không đụng `.git`, không ghi ngoài root.
 
     Điểm cưỡng chế: worker::_copy_back (validate rồi mới stage)
-    Nghiệm thu:      tests/test_tree.py::TestValidateBeforeStage
+    Nghiệm thu:      tests/test_tree.py::TestUnsupported +
+                    tests/test_variants.py::TestARefusedResultIsNotStagedAtAll
 
 ---
 
@@ -86,7 +87,8 @@ ghi vào index. Không follow symlink, không đụng `.git`, không ghi ngoài 
 Trước khi chạy lệnh đầu tiên: materialize candidate tree, quét lại thư mục,
 so manifest với manifest của Git. Lệch → HOLD, không test.
 
-    Điểm cưỡng chế: verification.py::_prepare_candidate
+    Điểm cưỡng chế: verification.py::snapshot + verification.py::verify
+                    (đối chiếu manifest trước lệnh đầu tiên)
     Nghiệm thu:      tests/test_verification.py::TestManifestBeforeTest
 
 ### B2. Source read-only thật, output riêng
@@ -94,16 +96,21 @@ so manifest với manifest của Git. Lệch → HOLD, không test.
 * source: bind `ro` trong kernel namespace (không phải "chạy trong thư mục
   khác") — kiểm chứng bằng cách thử ghi vào source từ trong sandbox;
 * vùng build/output: `/out` riêng, `TMPDIR`/`HOME` trỏ vào đó;
+* **`/out` là đúng MỘT thư mục port của lệnh đó** (`<phase>/port`), không phải cả
+  thư mục của task. Như vậy worker chỉ thấy đúng nơi nó được phép ghi, và không
+  thấy log, report hay plan của task;
 * **vùng output thuộc uid mà worker chạy**. Khi có uid range mapping
-  thật, worker không phải root trong namespace; nếu `/out` thuộc root thì
+  thật, worker không phải root trong namespace; nếu port thuộc root thì
   harness không ghi được report → mọi run kết thúc ở HOLD. Vùng output là
   nơi ghi, không phải nơi giữ bí mật, nên nó được chuyển sang uid của worker;
-* log, plan, receipt thuộc **control plane**: core đọc/ghi, worker không ghi
-  đè được (socket broker, thư mục run ngoài `/out`, file result đọc
-  `O_NOFOLLOW`).
+* log, plan, receipt thuộc **control plane**: chúng nằm NGOÀI `/out` nên worker
+  không thấy và không ghi đè được; plan của worker được bind **read-only** ở
+  `/run/spec.json`; file result đọc bằng `O_NOFOLLOW` và phải nằm trong port.
 
-    Điểm cưỡng chế: core/isolation.py (workspace_mode="ro") + worker::_read_result
-    Nghiệm thu:      tests/test_isolation.py::TestReadOnlySource
+    Điểm cưỡng chế: core/isolation.py (workspace_mode="ro", port_dir) + worker::_read_result
+    Nghiệm thu:      tests/test_round4.py::TestTheSourceUnderTestIsReadOnly +
+                    tests/test_isolation.py::TestKernelSandbox +
+                    tests/test_verification.py::TestTheOutputArea
                     tests/test_verification.py::TestTheOutputArea
 
 ### B3. Nghiệm thu không chỉ là exit 0
