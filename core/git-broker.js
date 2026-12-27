@@ -20,7 +20,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFileSync, spawn } = require('child_process');
 const os = require('os');
-const { DATA_DIR, sandbox: SANDBOX } = require('../sandbox');
+const { DATA_DIR, sandbox: SANDBOX, GIT_BIN } = require('../sandbox');
+// v5.5 (F2): git của controller (đọc cấu hình repo như dữ liệu) là binary đã ghim, không theo PATH.
+const GITX = () => { if (!GIT_BIN) throw Object.assign(new Error('không có git tin cậy (đường dẫn tuyệt đối, root sở hữu)'), { code: 'git_untrusted' }); return GIT_BIN; };
 
 const BROKER_DIR = path.join(DATA_DIR, 'broker');
 const urlHash = (u) => crypto.createHash('sha256').update(String(u)).digest('hex');
@@ -28,10 +30,11 @@ const redact = (u) => String(u).replace(/\/\/[^/@\s]*@/, '//***@').replace(/^([^
 const scrub = (s) => String(s || '').replace(/(https?:\/\/)[^/@\s]*@/g, '$1***@');
 
 // Giao thức cho phép: do chủ hệ thống đặt qua môi trường của server (không phải của repo; biến OPENDUET_* không bao giờ tới
-// tiến trình con). Mặc định https + ssh. file chỉ dùng cho cài đặt đặc biệt / test.
+// tiến trình con). v5.5: chỉ https (F1: ssh đọc ~/.ssh/config theo passwd, ngoài tầm kiểm của broker). file chỉ cho test
+// (broker production cũng tự chặn file).
 function transports() {
-  const raw = String(process.env.OPENDUET_REMOTE_TRANSPORTS || 'https,ssh');
-  return raw.split(',').map((s) => s.trim().toLowerCase()).filter((s) => ['https', 'ssh', 'file'].includes(s));
+  const raw = String(process.env.OPENDUET_REMOTE_TRANSPORTS || 'https');
+  return raw.split(',').map((s) => s.trim().toLowerCase()).filter((s) => ['https', 'file'].includes(s));
 }
 
 function brokerHome() {
@@ -59,7 +62,7 @@ const gitFlags = () => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=
 
 function gitSync(cwd, args, { input, env } = {}) {
   try {
-    return execFileSync('git', [...gitFlags(), ...args], { cwd, input, env: cleanEnv(env), encoding: input && Buffer.isBuffer(input) ? undefined : 'utf8', maxBuffer: 4 * 1024 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] });
+    return execFileSync(GITX(), [...gitFlags(), ...args], { cwd, input, env: cleanEnv(env), encoding: input && Buffer.isBuffer(input) ? undefined : 'utf8', maxBuffer: 4 * 1024 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (err) {
     throw Object.assign(new Error(`git ${args[0]}: ${scrub(String(err.stderr || err.message)).trim().split('\n').slice(-3).join(' ') || `mã ${err.status}`}`), { status: err.status });
   }
@@ -150,75 +153,13 @@ function resolveDestination(repoCwd, name = 'origin') {
   const repo = slugOf(pu);
   if (!repo) return refuse('pr_base_unverified', 'Không suy được repo GitHub đích từ URL remote.');
   if (slugOf(pd) !== repo || pd.host !== pu.host) return refuse('remote_redirect', 'pushurl trỏ tới repo khác URL fetch: không push.');
+  // v5.5 (F4): giao thức file so danh tính ĐẦY ĐỦ (đường dẫn thật), không so 2 đoạn cuối.
+  if (pd.transport === 'file') { let a; let b; try { a = fs.realpathSync(pu.path); b = fs.realpathSync(pd.path); } catch { return refuse('remote_missing', 'Đích file không tồn tại.'); } if (a !== b) return refuse('remote_redirect', 'pushurl trỏ tới repo khác URL fetch (đường dẫn đầy đủ khác): không push.'); }
   return { name, url, dest, repo, host: pu.host, transport: pd.transport, urlHash: urlHash(url), destHash: urlHash(dest), display: redact(dest) };
 }
 
-// ---------- Ngữ cảnh ----------
-const cfgQuote = (v) => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-// Ngữ cảnh rỗng: repo bare mới, cấu hình do broker ghi (đúng một remote "dest" nếu có đích), thư mục cwd rỗng cho gh.
-function openRemoteCtx(effectId, dest) {
-  fs.mkdirSync(BROKER_DIR, { recursive: true, mode: 0o700 });
-  const dir = fs.mkdtempSync(path.join(BROKER_DIR, `${String(effectId).replace(/[^\w-]/g, '')}-`));
-  fs.chmodSync(dir, 0o700);
-  gitSync(dir, ['init', '-q', '--bare', '--template=', dir]);
-  if (dest) fs.appendFileSync(path.join(dir, 'config'), `[remote "dest"]\n\turl = ${cfgQuote(dest)}\n`);
-  fs.chmodSync(path.join(dir, 'config'), 0o600);
-  const ghDir = path.join(dir, 'gh-cwd'); fs.mkdirSync(ghDir, { mode: 0o700 });
-  return { dir, ghDir };
-}
-function openCtx(effectId, { repoCwd, sha, base, tree, dest }) {
-  if (!/^[0-9a-f]{40,64}$/.test(String(sha)) || !/^[0-9a-f]{40,64}$/.test(String(base))) throw Object.assign(new Error('Commit không hợp lệ.'), { code: 'pin_mismatch' });
-  const ctx = openRemoteCtx(effectId, dest);
-  const { dir } = ctx;
-  try {
-    const objects = path.join(commonDir(repoCwd), 'objects');
-    const alt = path.join(dir, 'objects', 'info', 'alternates');
-    fs.mkdirSync(path.dirname(alt), { recursive: true });
-    // 1) Nhập object mới của commit đã review (so với commit gốc); index-pack tự tính lại hash (không tin kho object của repo).
-    fs.writeFileSync(alt, `${objects}\n`);
-    const pack = gitSync(dir, ['pack-objects', '--revs', '--stdout', '-q'], { input: Buffer.from(`${sha}\n^${base}\n`) });
-    fs.rmSync(alt, { force: true });
-    gitSync(dir, ['index-pack', '--stdin'], { input: pack }); // tự tính lại hash từng object (không --strict: object cũ của commit gốc nằm ở kho repo)
-    const got = String(gitSync(dir, ['rev-parse', '--verify', '-q', `${sha}^{commit}`])).trim();
-    const gotTree = String(gitSync(dir, ['rev-parse', '--verify', '-q', `${sha}^{tree}`])).trim();
-    if (got !== sha || gotTree !== tree) throw Object.assign(new Error('Object nhập vào ngữ cảnh broker không khớp commit/cây đã duyệt.'), { code: 'pin_mismatch' });
-    // 2) Lịch sử cũ (commit gốc đã có trên remote) đọc qua alternates để git tính phần cần gửi; remote tự kiểm hash khi nhận.
-    fs.writeFileSync(alt, `${objects}\n`);
-    try { gitSync(dir, ['merge-base', '--is-ancestor', base, sha]); } catch { throw Object.assign(new Error('Commit gốc đã duyệt không nằm trong lịch sử commit đã review.'), { code: 'base_not_ancestor' }); }
-    return ctx;
-  } catch (err) { removeCtx(ctx); throw err; }
-}
-function attachCtx(dir) {
-  if (!dir || !fs.existsSync(path.join(dir, 'config')) || !dir.startsWith(BROKER_DIR + path.sep)) return null;
-  return { dir, ghDir: path.join(dir, 'gh-cwd') };
-}
-// Đích đã ghi trong ngữ cảnh (để đối chiếu mã băm với lần duyệt): đúng một giá trị.
-function ctxDest(ctx) {
-  const vals = gitSync(ctx.dir, ['config', '--file', path.join(ctx.dir, 'config'), '--get-all', 'remote.dest.url']).trim().split('\n').filter(Boolean);
-  const pushes = (() => { try { return gitSync(ctx.dir, ['config', '--file', path.join(ctx.dir, 'config'), '--get-all', 'remote.dest.pushurl']).trim().split('\n').filter(Boolean); } catch { return []; } })();
-  if (vals.length !== 1 || pushes.length) throw Object.assign(new Error('Ngữ cảnh broker có nhiều đích.'), { code: 'remote_ambiguous' });
-  return vals[0];
-}
-function removeCtx(ctx) { if (ctx && ctx.dir && ctx.dir.startsWith(BROKER_DIR + path.sep)) fs.rmSync(ctx.dir, { recursive: true, force: true }); }
+// v5.5: ngữ cảnh/push/gh trong tiến trình controller đã bỏ: tác động Git chỉ còn ở effect broker (broker/service.js).
 
-async function lsRemote(ctx, ref, opts = {}) {
-  const r = await runAsync('git', [...gitFlags(), 'ls-remote', 'dest', ref], { cwd: ctx.dir, env: cleanEnv(), ...opts });
-  if (r.code !== 0) throw new Error(`git ls-remote: ${r.stderr.trim().split('\n').slice(-2).join(' ') || `mã ${r.code}`}`);
-  return r.stdout.trim().split(/\s+/)[0] || null;
-}
-async function push(ctx, sha, ref, opts = {}) {
-  const r = await runAsync('git', [...gitFlags(), 'push', '--porcelain', 'dest', `${sha}:${ref}`], { cwd: ctx.dir, env: cleanEnv(), ...opts });
-  if (r.code !== 0) throw new Error(`git push: ${r.stderr.trim().split('\n').slice(-2).join(' ') || `mã ${r.code}`}`);
-  return r.stdout;
-}
-async function gh(ctx, args, { repo, host }, opts = {}) {
-  const env = cleanEnv({ GH_REPO: repo, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1', ...(host && host !== 'github.com' && host !== 'local' ? { GH_HOST: host } : {}) }, { gh: true });
-  const r = await runAsync('gh', args, { cwd: ctx.ghDir, env, ...opts });
-  if (r.code !== 0) throw new Error(`gh ${args[0]} ${args[1] || ''}: ${r.stderr.trim().split('\n').slice(-2).join(' ') || `mã ${r.code}`}`);
-  return r.stdout;
-}
-
-// Ranh giới có cưỡng chế được không (để ghi vào binding và câu hỏi duyệt; không giả vờ an toàn khi chỉ có JS guard).
 // v5.4.6: ranh giới chỉ cưỡng chế được khi sandbox bật VÀ thông tin xác thực không nằm ở chỗ agent (cùng uid, thấy / ) đọc được.
 // Phát hiện (không sửa): file xác thực trong HOME của server, hoặc HOME/GH_CONFIG_DIR của broker nằm ngoài data/.
 function exposures() {
@@ -234,4 +175,4 @@ function exposures() {
 }
 const boundary = () => (!SANDBOX.active ? 'none' : (exposures().length ? 'sandbox-creds-exposed' : 'sandbox'));
 
-module.exports = { commonDir, BROKER_DIR, resolveDestination, parseRemote, slugOf, openCtx, openRemoteCtx, attachCtx, ctxDest, removeCtx, lsRemote, push, gh, urlHash, redact, transports, boundary, exposures, cleanEnv };
+module.exports = { commonDir, BROKER_DIR, resolveDestination, parseRemote, slugOf, urlHash, redact, transports, boundary, exposures, cleanEnv };

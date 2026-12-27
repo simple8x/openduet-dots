@@ -83,7 +83,7 @@ test('v5.4.4 P1 (biên dispatch): remote đổi giữa lúc duyệt và lúc pus
 });
 
 test('v5.4.4 P2a + P5 (UNKNOWN khoá chạy lại, sổ bền cho tự merge): merge thật đã xảy ra nhưng kết quả mất -> UNKNOWN, không hỏi Merge/PR mới, không merge lần 2; đối soát đo repo thật -> CONFIRMED', async () => {
-  const w = world({ autoRule: true, engineWrap: (e) => ({ ...e, mergeRun: (r, b) => { e.mergeRun(r, b); throw new Error('mất kết nối sau khi merge'); } }) });
+  const w = world({ autoRule: true, engineWrap: (e) => ({ ...e, mergeRun: async (r, b) => { await e.mergeRun(r, b); throw new Error('mất kết nối sau khi merge'); } }) });
   w.worker.onReviewed(w.task);
   for (let i = 0; i < 100 && w.task.autoPending; i++) await new Promise((r) => setTimeout(r, 10));
   for (let i = 0; i < 100 && !(w.task.effect && w.task.effect.state !== 'DISPATCHED'); i++) await new Promise((r) => setTimeout(r, 10));
@@ -130,7 +130,8 @@ test('v5.4.4 P3 (partial effect): push thật thành công, gh lỗi -> không p
   assert.notEqual(r.status, 200);
   assert.notEqual(r.body.code, 'effect_failed', 'không coi là lỗi thử lại được');
   assert.equal(w.task.effect?.state, 'UNKNOWN', 'đã push, PR chưa rõ: UNKNOWN');
-  assert.equal(w.task.effect?.phase, 'pushed', 'ghi nhận bước push đã xảy ra');
+  // v5.5: receipt push do broker ghi (sổ của broker) và trả về controller.
+  assert.equal(w.task.effect?.receipts?.push?.sha, w.run.reviewedCommit, 'ghi nhận bước push đã xảy ra');
   assert.ok(!w.task.question || !w.task.question.options.some((o) => o.id === 'pr'), 'không hỏi PR lại');
   // Đối soát: gh (giả) cho biết PR đã tồn tại -> CONFIRMED (không tạo PR lần 2).
   gh.seed({ repo: GF.slugOf(A), base: 'main', head: w.run.branchName });
@@ -172,27 +173,27 @@ test('v5.4.4 P5 (sổ bền, khởi động lại): crash khi hiệu ứng đang
   w.task.effect = { id: 'eff_1', action: 'merge', by: 'agent', state: 'DISPATCHED', at: T.nowIso() };
   w.task.autoPending = false; w.task.question = null;
   w.worker.recover([w.task]);
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  // v5.5: khoá (DISPATCHED, chờ hỏi sổ broker), không suy từ PID controller.
+  assert.ok(['DISPATCHED', 'UNKNOWN'].includes(w.task.effect.state)); assert.ok(w.worker.broker.locked(w.task));
   assert.equal(w.task.question, null, 'không hỏi Merge lại');
   assert.equal(w.task.outcome, 'unknown');
   assert.throws(() => w.worker.resume(w.task), (e) => e.code === 'effect_unknown');
 });
 
-test('v5.4.4 CAS ref nguyên tử: cập nhật nhánh đích chỉ khi nó còn đúng commit gốc; lệch thì không đổi ref, không đổi worktree', () => {
-  assert.equal(typeof E.casMerge, 'function', 'có casMerge');
+test('v5.4.4 CAS ref nguyên tử (v5.5: trong broker): nhánh đích lệch commit gốc thì broker không đổi ref, không đổi worktree; đúng commit gốc thì merge 2 cha', async () => {
   const w = world();
   const before = git(w.repo, 'rev-parse', 'main');
-  // Nhánh đích đi tiếp sau khi kiểm (mô phỏng người khác commit): CAS phải từ chối.
+  // Nhánh đích đi tiếp sau khi test (mô phỏng người khác commit): broker phải từ chối (NOT_APPLIED, applied=false).
   fs.writeFileSync(path.join(w.repo, 'b.txt'), 'b\n'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'khác');
   const moved = git(w.repo, 'rev-parse', 'main');
-  assert.throws(() => E.casMerge(w.repo, 'main', before, w.run.reviewedCommit, 'm'), (e) => e.code === 'cas_failed' && e.applied === false);
+  await assert.rejects(() => E.mergeRun(w.run, E.effectBinding(w.run)), (e) => ['stale_base', 'cas_failed'].includes(e.code) && e.applied === false);
   assert.equal(git(w.repo, 'rev-parse', 'main'), moved, 'ref không đổi');
   assert.equal(git(w.repo, 'status', '--porcelain'), '', 'worktree không đổi');
-  // Đúng commit gốc: CAS thành công, commit merge có cha 1 = commit gốc, cha 2 = commit đã pin.
-  const { commit: m, worktreeSynced } = E.casMerge(w.repo, 'main', moved, w.run.reviewedCommit, 'm');
-  assert.equal(worktreeSynced, true);
+  // Đưa main về commit gốc đã test: merge thành công, commit merge có cha 1 = commit gốc, cha 2 = commit đã pin.
+  git(w.repo, 'reset', '-q', '--hard', before);
+  const m = await E.mergeRun(w.run, E.effectBinding(w.run));
   assert.equal(git(w.repo, 'rev-parse', 'main'), m);
-  assert.equal(git(w.repo, 'rev-parse', `${m}^1`), moved);
+  assert.equal(git(w.repo, 'rev-parse', `${m}^1`), before);
   assert.equal(git(w.repo, 'rev-parse', `${m}^2`), w.run.reviewedCommit);
   assert.equal(git(w.repo, 'status', '--porcelain'), '', 'worktree đồng bộ với commit merge');
   assert.ok(fs.existsSync(path.join(w.repo, 'work.js')), 'file của run có trong repo gốc');
@@ -300,7 +301,7 @@ test('v5.4.4 đối soát PR: chưa push, chưa có PR -> NOT_APPLIED; đối so
   const w = world();
   const A = bare(w.repo);
   git(w.repo, 'remote', 'add', 'origin', A);
-  w.task.effect = { id: 'eff_x', action: 'pr', by: 'user', state: 'UNKNOWN', binding: E.effectBinding(w.run), at: T.nowIso() };
+  w.task.effect = { id: 'eff_0000000000aa', permitId: 'p'.repeat(24), action: 'pr', by: 'user', state: 'UNKNOWN', binding: E.effectBinding(w.run), at: T.nowIso() };
   Object.assign(w.task, { state: 'stopped', outcome: 'unknown', blocked: { code: 'effect_unknown' }, question: null });
   const calls0 = gh.calls();
   const rec = await w.worker.reconcile(w.task);
@@ -353,7 +354,7 @@ test('v5.4.4 lớp bind remote: dấu bối cảnh duyệt đổi khi remote đ�
   assert.equal(remoteRef(B, `refs/heads/${w.run.branchName}`), null);
 });
 
-test('v5.4.4 bước PR ghi bền: khi gh đang chạy (sau push), bản đã ghi xuống đĩa có phase "pushed"', async () => {
+test('v5.4.4 bước PR ghi bền (v5.5: sổ của broker): khi gh đang chạy (sau push), sổ broker đã ghi DISPATCHED + receipt push; sổ controller DISPATCHED kèm permitId', async () => {
   const gh = fakeGh(); gh.mode('wait'); try { fs.unlinkSync(path.join(gh.dir, 'go')); } catch { /* chưa có */ } try { fs.unlinkSync(path.join(gh.dir, 'waiting')); } catch { /* chưa có */ }
   const w = world();
   const A = bare(w.repo);
@@ -361,11 +362,15 @@ test('v5.4.4 bước PR ghi bền: khi gh đang chạy (sau push), bản đã gh
   w.worker.askMerge(w.task);
   const pending = w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
   for (let i = 0; i < 400 && !gh.waiting(); i++) await new Promise((r) => setTimeout(r, 10));
-  let persisted;
-  try { persisted = w.store.snapshot.find((t) => t.id === w.task.id)?.effect; } finally { gh.go(); }
+  let persisted; let broker;
+  try {
+    persisted = w.store.snapshot.find((t) => t.id === w.task.id)?.effect;
+    broker = (await require('../core/broker-client').client().status(persisted.id)).entry;
+  } finally { gh.go(); }
   await pending;
-  assert.equal(persisted?.state, 'DISPATCHED');
-  assert.equal(persisted?.phase, 'pushed', 'crash lúc này: khởi động lại biết đã push');
+  assert.equal(persisted?.state, 'DISPATCHED'); assert.ok(persisted?.permitId, 'permitId ghi bền trước khi gửi');
+  assert.equal(broker?.state, 'DISPATCHED'); assert.equal(broker?.phase, 'pr');
+  assert.equal(broker?.receipts?.push?.sha, w.run.reviewedCommit, 'crash lúc này: khởi động lại biết đã push');
 });
 
 test('v5.4.4 huỷ khi chưa rõ: Dừng mục tiêu lúc UNKNOWN -> CANCEL_REQUESTED; đối soát thấy chưa xảy ra -> CANCELLED (không hỏi duyệt lại)', async () => {
@@ -376,7 +381,7 @@ test('v5.4.4 huỷ khi chưa rõ: Dừng mục tiêu lúc UNKNOWN -> CANCEL_REQU
   const parent = Object.assign(T.newTask({ objective: 'mục tiêu', repoId: 'repo_a' }), { kind: 'goal', state: 'working', grant: { edit: true, by: 'user_command' }, children: [w.task.id] });
   w.task.parentId = parent.id; w.tasks.set(parent.id, parent);
   const goals = new Goals({ getTasks: () => [...w.tasks.values()], getTask: (id) => w.tasks.get(id), worker: w.worker, onChange() {}, journal: { append() {} } });
-  w.task.effect = { id: 'eff_c', action: 'pr', by: 'user', state: 'UNKNOWN', binding: E.effectBinding(w.run), at: T.nowIso() };
+  w.task.effect = { id: 'eff_0000000000cc', permitId: 'q'.repeat(24), action: 'pr', by: 'user', state: 'UNKNOWN', binding: E.effectBinding(w.run), at: T.nowIso() };
   Object.assign(w.task, { state: 'stopped', outcome: 'unknown', blocked: { code: 'effect_unknown' }, question: null });
   goals.stop(parent);
   assert.equal(w.task.cancel, 'CANCEL_REQUESTED'); assert.notEqual(w.task.outcome, 'cancelled');

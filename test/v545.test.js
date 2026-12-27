@@ -160,7 +160,8 @@ for (const action of ['merge', 'pr']) {
         assert.equal(T.lifecycleOf(s.task), 'CONFIRMED', tag);
         assert.equal(s.task.effect.projected, true, `${tag}: đã chiếu`);
       } else {
-        assert.equal(e.state, 'UNKNOWN', `${tag}: DISPATCHED khi khởi động lại = UNKNOWN`);
+        // v5.5: sổ controller DISPATCHED/UNKNOWN khi khởi động lại (không suy từ PID); Đối soát hỏi sổ của broker.
+        assert.ok(['UNKNOWN', 'DISPATCHED'].includes(e.state), `${tag}: khoá (DISPATCHED/UNKNOWN), không phải ${e.state}`);
         const rec = await s.worker.reconcile(s.task);
         assert.equal(rec.state, 'CONFIRMED', `${tag}: đối soát đo được tác động thật`);
         assert.equal(s.task.state, 'done', tag);
@@ -224,7 +225,9 @@ test('v5.4.5 L5 định danh PR: gh dùng --repo theo remote đã duyệt; PR tr
 test('v5.4.5 L6 (RV-6) URL remote không nằm trên dòng lệnh của git push / ls-remote (argv đọc được qua /proc); vẫn push đúng remote đã duyệt', async () => {
   const shimDir = tmp('od545-gitshim-'); const log = path.join(shimDir, 'argv');
   fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh\ncase "$*" in *push*|*ls-remote*) printf '%s\\n' "$*" >> ${JSON.stringify(log)} ;; esac\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
-  const oldPath = process.env.PATH; process.env.PATH = `${shimDir}:${oldPath}`;
+  // v5.5: git của push/ls-remote chạy TRONG BROKER (binary tuyệt đối): ghi argv bằng git giả cấu hình cho broker dev (mode test).
+  const dev = require('../core/broker-client').client().dev;
+  dev.reconfigure({ bin: { git: path.join(shimDir, 'git') } });
   try {
     const gh = fakeGh(); gh.mode('ok');
     const w = world(); const bare = ghRemote(w.repo);
@@ -240,7 +243,7 @@ test('v5.4.5 L6 (RV-6) URL remote không nằm trên dòng lệnh của git push
     for (const l of engineCalls) {
       assert.ok(!l.includes(bare) && !l.includes(GH_URL), `URL remote nằm trên argv: ${l}`);
     }
-  } finally { process.env.PATH = oldPath; }
+  } finally { dev.resetConfig(); }
 });
 
 test('v5.4.5/v5.4.6 L7 remote đổi giữa push và gh (RV-2): tác động chạy trong ngữ cảnh broker đã ghim -> push chỉ tới A, PR trên repo đã duyệt, ref của B không bao giờ đổi', async () => {

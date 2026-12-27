@@ -8,8 +8,11 @@ const { spawnSync } = require('child_process');
 const L = require('../../testlib/reviewer/lib');
 const { git, fakeGh, bare, remoteRef, world, mergeOpts, until, isAnc, tmp } = L;
 
-// Fault-injecting git shim placed first in PATH (the engine resolves `git` through PATH, also inside bwrap).
+// v5.5: git của tác động chạy TRONG BROKER (binary tuyệt đối, không theo PATH). Tiêm lỗi = khởi động lại broker dev với git giả
+// (chỉ ở mode test); sổ của broker giữ nguyên.
+const BCm = require('../../core/broker-client');
 function gitShim() {
+  const dev = BCm.client().dev;
   const dir = tmp('rv-gitshim-');
   const sh = `#!/bin/sh
 D=${JSON.stringify(dir)}
@@ -24,14 +27,17 @@ case "$*" in
 esac
 exec /usr/bin/git "$@"`;
   fs.writeFileSync(path.join(dir, 'git'), sh, { mode: 0o755 });
-  process.env.PATH = `${dir}:${process.env.PATH}`;
+  dev.reconfigure({ bin: { git: path.join(dir, 'git') } });
   const f = (n) => path.join(dir, n);
-  return { on: (n, v = '1') => fs.writeFileSync(f(n), v), off: (n) => fs.rmSync(f(n), { force: true }), remove: () => { process.env.PATH = process.env.PATH.split(':').filter((p) => p !== dir).join(':'); } };
+  return { on: (n, v = '1') => fs.writeFileSync(f(n), v), off: (n) => fs.rmSync(f(n), { force: true }), remove: () => dev.resetConfig() };
 }
+// Broker dev (một dịch vụ, một sổ) phải có trước khi tạo tiến trình con: con dùng chung qua OPENDUET_BROKER_DEV_DIR.
+BCm.client();
 
 function crash(mode) {
   const stateFile = path.join(tmp('rv-crash-'), 'state.json');
   const r = spawnSync(process.execPath, [path.join(__dirname, '..', '..', 'testlib', 'reviewer', 'crash-child.js'), mode, stateFile], { env: process.env, encoding: 'utf8', timeout: 60000 });
+  if (mode === 'pr-after-push') { const dev = BCm.client().dev; dev.setFault({}); dev.restart(); }
   const setup = JSON.parse(r.stdout.split('\n')[0]);
   return { setup, signal: r.signal, status: r.status, stateFile, stderr: r.stderr };
 }
@@ -76,7 +82,8 @@ test('ATK-CRASH-1 SIGKILL after real merge, before ledger CONFIRMED -> restart: 
   assert.equal(c.signal, 'SIGKILL', c.stderr);
   assert.ok(isAnc(c.setup.repo, c.setup.reviewed, 'main'), 'merge landed before crash');
   const w = restart(c);
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  // v5.5: controller không suy từ PID; sổ controller giữ DISPATCHED (khoá) tới khi hỏi sổ của broker.
+  assert.ok(['DISPATCHED', 'UNKNOWN'].includes(w.task.effect.state), w.task.effect.state);
   assert.equal(w.task.question, null);
   assert.throws(() => w.worker.resume(w.task));
   w.worker.onReviewed(w.task); await L.sleep(50);
@@ -91,7 +98,7 @@ test('ATK-CRASH-1-auto same for auto-merge path', async (t) => {
   const c = crash('auto-merge-after-git');
   assert.equal(c.signal, 'SIGKILL', c.stderr);
   const w = restart(c);
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  assert.ok(['DISPATCHED', 'UNKNOWN'].includes(w.task.effect.state), w.task.effect.state);
   assert.deepEqual(mergeOpts(w.task), []);
   assert.equal((await w.worker.reconcile(w.task)).state, 'CONFIRMED');
 });
@@ -105,9 +112,10 @@ test('ATK-CRASH-2 SIGKILL after DISPATCHED persisted, before git -> restart UNKN
   assert.ok(!isAnc(c.setup.repo, c.setup.reviewed, 'main'));
   const w = restart(c);
   const oldQ = onDisk.question && onDisk.question.id;
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  assert.ok(['DISPATCHED', 'UNKNOWN'].includes(w.task.effect.state), w.task.effect.state);
   const rec = await w.worker.reconcile(w.task);
-  assert.equal(rec.state, 'NOT_APPLIED');
+  // v5.5: broker chưa nhận permit -> huỷ permit ở broker (ghi bền) -> chứng minh được chưa tác động.
+  assert.equal(rec.state, 'NOT_APPLIED', JSON.stringify(rec));
   assert.ok(w.task.question && w.task.question.id !== oldQ, 'fresh question');
   const r = await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'merge' });
   assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -121,8 +129,7 @@ test('ATK-CRASH-3 SIGKILL during PR after push recorded (before gh) -> restart U
   assert.equal(remoteRef(c.setup.remote, `refs/heads/${c.setup.branch}`), c.setup.reviewed);
   const gh = fakeGh(); gh.mode('ok');
   const w = restart(c);
-  assert.equal(w.task.effect.state, 'UNKNOWN');
-  assert.equal(w.task.effect.phase, 'pushed');
+  assert.ok(['DISPATCHED', 'UNKNOWN'].includes(w.task.effect.state), w.task.effect.state);
   const rec = await w.worker.reconcile(w.task);
   assert.equal(gh.creates().length, 0, 'reconcile created a PR');
   // v5.4.5 (quyết định P1 #2 trong audit Dot của 0b0ff5c): push đã xảy ra mà chưa có PR là PARTIAL, giữ receipt push,
@@ -137,11 +144,13 @@ test('ATK-CRASH-3 SIGKILL during PR after push recorded (before gh) -> restart U
 // ---------- reconcile soundness ----------
 test('ATK-REC-1 reconcile merge when `merge-base --is-ancestor` errors (exit 128) after a real merge -> must stay UNKNOWN, not NOT_APPLIED', async (t) => {
   if (!L.IS_NEW) return t.skip('no reconcile on 54cee33');
-  const shim = gitShim();
+  const shim = gitShim(); const dev = BCm.client().dev;
   try {
-    const w = world({ engineWrap: (e) => ({ ...e, mergeRun: (r, b) => { e.mergeRun(r, b); throw new Error('lost'); } }) });
+    const w = world();
     w.worker.askMerge(w.task);
-    await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'merge' });
+    // v5.5: broker chết ngay sau update-ref (trước receipt): sổ broker UNKNOWN -> đối soát phải ĐO (không lấy từ sổ).
+    dev.setFault({ crashAt: 'after_update_ref' });
+    try { await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'merge' }); } finally { dev.setFault({}); dev.restart(); }
     assert.equal(w.task.effect.state, 'UNKNOWN');
     assert.ok(isAnc(w.repo, w.run.reviewedCommit, 'main'), 'merge landed');
     shim.on('fail-ancestor');
@@ -153,13 +162,14 @@ test('ATK-REC-1 reconcile merge when `merge-base --is-ancestor` errors (exit 128
 
 test('ATK-REC-2 CANCEL_REQUESTED + UNKNOWN merge + ancestor check error -> must not become CANCELLED', async (t) => {
   if (!L.IS_NEW) return t.skip('no reconcile on 54cee33');
-  const shim = gitShim();
+  const shim = gitShim(); const dev = BCm.client().dev;
   try {
-    const w = world({ engineWrap: (e) => ({ ...e, mergeRun: (r, b) => { e.mergeRun(r, b); throw new Error('lost'); } }) });
+    const w = world();
     const parent = Object.assign(L.T.newTask({ objective: 'goal', repoId: 'repo_a' }), { kind: 'goal', state: 'working', children: [w.task.id] });
     w.task.parentId = parent.id; w.tasks.set(parent.id, parent);
     w.worker.askMerge(w.task);
-    await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'merge' });
+    dev.setFault({ crashAt: 'after_update_ref' });
+    try { await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'merge' }); } finally { dev.setFault({}); dev.restart(); }
     w.goals.stop(parent);
     assert.equal(w.task.cancel, 'CANCEL_REQUESTED');
     shim.on('fail-ancestor');
@@ -180,14 +190,9 @@ test('ATK-REC-3 reconcile PR when gh list fails and remote changed -> stays UNKN
   gh.listFail(true);
   assert.equal((await w.worker.reconcile(w.task)).state, 'UNKNOWN');
   gh.listFail(false);
-  // v5.4.6: broker giữ đích đã duyệt trong ngữ cảnh riêng (data/broker) cho đối soát. Để giữ đúng ý của phá thử (đích đã duyệt
-  // KHÔNG đo được -> fail closed), bỏ cả ngữ cảnh đó rồi đổi remote: pushed không đo được, gh nói không có PR -> vẫn UNKNOWN.
-  if (w.task.effect.ctxDir) fs.rmSync(w.task.effect.ctxDir, { recursive: true, force: true });
+  // v5.5: broker đo trên ĐÍCH ĐÃ GHI TRONG SỔ CỦA BROKER, không đọc lại cấu hình repo. Đổi remote của repo không đổi được nơi đo:
+  // đích đã duyệt (A) có nhánh đã push, chưa có PR -> PARTIAL giữ receipt; B không bị đụng; không tạo PR.
   const B = bare(w.repo); git(w.repo, 'remote', 'set-url', 'origin', B);
-  const r2 = await w.worker.reconcile(w.task);
-  assert.equal(r2.state, 'UNKNOWN', 'remote changed: pushed unknown, gh says none -> must stay UNKNOWN');
-  // Đặt lại đúng remote đã duyệt (khớp mã băm): đo được đã push, chưa có PR -> PARTIAL giữ receipt; B không bị đụng; không tạo PR.
-  git(w.repo, 'remote', 'set-url', 'origin', A);
   const r3 = await w.worker.reconcile(w.task);
   assert.equal(r3.state, 'PARTIAL', JSON.stringify(r3));
   assert.equal(w.task.effect.receipts?.push?.sha, w.run.reviewedCommit);

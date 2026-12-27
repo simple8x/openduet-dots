@@ -73,7 +73,6 @@ class EffectBroker {
       throw ledgerErr(err);
     }
     this.journal.append({ type: 'effect', taskId: task.id, action: cur.action, by: cur.by, decision: cur.state === 'CONFIRMED' ? 'done' : String(cur.state).toLowerCase(), code: cur.code || null });
-    if (TERMINAL_EFFECT.has(cur.state) && cur.ctxDir) { try { require('./git-broker').removeCtx({ dir: cur.ctxDir }); } catch { /* dọn sau */ } }
     return true;
   }
 
@@ -114,38 +113,32 @@ class EffectBroker {
     if (entry.payloadHash !== payloadHash(entry.action, entry.binding, entry.questionId)) throw Object.assign(new Error('Payload đã duyệt bị đổi.'), { code: 'payload_mismatch', applied: false });
     const run = task.run; const action = entry.action; const bind = entry.binding;
     const token = crypto.randomBytes(8).toString('hex');
-    // APPROVED -> DISPATCHED: ghi bền TRƯỚC khi chạm Git. Ghi lỗi: chưa có gì xảy ra (ném applied false).
-    this.settle(task, entry, 'APPROVED', { state: 'DISPATCHED', owner: { boot: BOOT, pid: process.pid, start: SELF_START, token }, dispatchedAt: T.nowIso() });
+    // v5.5: permitId sinh và GHI BỀN cùng DISPATCHED TRƯỚC khi gửi tới broker: khởi động lại, controller hỏi broker theo effectId;
+    // broker chưa nhận -> huỷ permitId ở broker (chứng minh chưa tác động). Không dùng PID của controller làm bằng chứng.
+    const permitId = crypto.randomBytes(12).toString('hex');
+    this.settle(task, entry, 'APPROVED', { state: 'DISPATCHED', permitId, owner: { boot: BOOT, pid: process.pid, start: SELF_START, token }, dispatchedAt: T.nowIso() });
     this.live.set(entry.id, token);
-    const owned = () => task.effect?.id === entry.id && entry.state === 'DISPATCHED' && this.live.get(entry.id) === token;
-    // Bước con: ghi bền receipt TRƯỚC bước kế. Ghi lỗi: ném (openPr dừng; trước push = chưa có gì, sau push = không rõ).
-    const onPhase = (ph, receipt) => {
-      if (!owned()) throw new Error('mất quyền sở hữu tác động');
-      const prev = { phase: entry.phase, receipts: entry.receipts };
-      entry.phase = ph;
-      if (receipt) entry.receipts = { ...entry.receipts, [receipt.kind]: receipt.data };
-      try { this.persist(); } catch (err) { Object.assign(entry, prev); throw err; }
-    };
-    const onCtx = (dir) => { entry.ctxDir = dir; };
+    if (run) run.pendingEffect = { id: entry.id, permitId };
     let patch;
     try {
-      if (action === 'merge') patch = { result: { commit: this.engine.mergeRun(run, bind) || null } };
+      if (action === 'merge') patch = { result: { commit: (await this.engine.mergeRun(run, bind)) || null } };
       else if (action === 'pr') {
         const carried = entry.receipts?.push?.carried ? entry.receipts.push : null;
-        const pr = await this.orchestrator.openPr(run, bind, { onPhase, pushed: carried, effectId: entry.id, onCtx });
+        const pr = await this.orchestrator.openPr(run, bind, { pushed: carried, effectId: entry.id });
         patch = { result: { url: (pr && pr.url) || run.prUrl || null } };
-        if (pr && typeof pr === 'object') patch.receipts = { ...entry.receipts, pr };
+        if (pr && typeof pr === 'object') { const { receipts: br, ...rc } = pr; patch.receipts = { ...entry.receipts, ...(br || {}), pr: br?.pr || rc }; }
       } else if (action === 'discard') { this.engine.cleanupWorktree(run); patch = {}; } else throw Object.assign(new Error(`Tác động không hỗ trợ: ${action}`), { applied: false, code: 'bad_action' });
       patch.state = 'CONFIRMED';
     } catch (err) {
+      if (err.receipts && typeof err.receipts === 'object') entry.receipts = { ...entry.receipts, ...err.receipts };
       const applied = err.applied === false ? false : err.applied === true ? true : err.applied === 'partial' ? 'partial' : 'unknown';
       let state = applied === false ? 'NOT_APPLIED' : applied === true ? 'CONFIRMED' : applied === 'partial' ? (entry.receipts?.push ? 'PARTIAL' : 'UNKNOWN') : 'UNKNOWN';
       // Đã push trong lần dispatch này: không bao giờ "chưa tác dụng".
       if (state === 'NOT_APPLIED' && entry.receipts?.push && !entry.receipts.push.carried) state = 'UNKNOWN';
       // Tiếp tục từ PARTIAL mà không tạo được PR (vd ref trên remote đã đổi -> HOLD): push lịch sử vẫn còn -> PARTIAL.
       if (state === 'NOT_APPLIED' && entry.receipts?.push?.carried) state = 'PARTIAL';
-      patch = { state, code: err.code || 'effect_error', error: T.oneLine(err.message, 300), phase: err.phase || entry.phase };
-    }
+      patch = { state, code: err.code || 'effect_error', error: T.oneLine(err.message, 300), phase: err.phase || entry.phase, receipts: entry.receipts };
+    } finally { if (run && run.pendingEffect && run.pendingEffect.id === entry.id) delete run.pendingEffect; }
     patch.endedAt = T.nowIso();
     patch.projected = false;
     try {
@@ -169,49 +162,38 @@ class EffectBroker {
     if (!e) return false;
     if (e.state === 'APPROVED') { Object.assign(e, { state: 'REFUSED', code: 'interrupted_before_dispatch', error: 'Server khởi động lại trước khi tác động bắt đầu; lần duyệt không được dùng lại.', projected: false }); return false; }
     if (e.state !== 'DISPATCHED') return false;
-    const alive = this.ownerAlive(e);
-    if (alive !== false) { e.code = 'owner_alive'; return 'alive'; }
-    Object.assign(e, { state: 'UNKNOWN', code: 'interrupted', recoveredAt: T.nowIso(), projected: false });
-    return true;
+    // v5.5: chủ sở hữu tác động là BROKER (tiến trình riêng). Controller khởi động lại không suy gì từ PID: giữ DISPATCHED (khoá),
+    // Đối soát hỏi sổ của broker.
+    e.code = 'awaiting_broker';
+    return 'alive';
   }
 
   // Đối soát: CHỈ ĐO trên đích đã duyệt, theo binding lúc duyệt (không theo payload run có thể đã đổi). Không chạy lại gì.
   async reconcile(task) {
     const e = task.effect;
     if (!e || !LOCKING.has(e.state)) return { state: e?.state || null, changed: false };
-    if (this.isLive(e) || e.state === 'DISPATCHED' || this.ownerAlive(e) !== false) return { state: e.state, changed: false, code: 'effect_in_flight' };
-    const run = task.run; const b = e.binding || {};
-    let state = 'UNKNOWN'; const facts = {}; const patch = {};
-    if (e.action === 'merge') {
-      const repo = b.repo || run?.repoCwd; const base = b.baseBranch || run?.baseBranch; const head = b.head;
-      const baseNow = repo && base ? this.git.headOf(repo, base) : null;
-      facts.baseNow = baseNow;
-      // Chỉ "không phải tổ tiên" đo được rõ ràng (exit 1) mới là NOT_APPLIED; lỗi đọc giữ UNKNOWN.
-      const anc = head && baseNow ? (typeof this.git.ancestry === 'function' ? this.git.ancestry(repo, head, baseNow) : (this.git.isAncestor(repo, head, baseNow) ? true : null)) : null;
-      facts.ancestry = anc;
-      if (anc === true) { state = 'CONFIRMED'; patch.result = { commit: baseNow }; } else if (anc === false) state = 'NOT_APPLIED';
-    } else if (e.action === 'pr') {
-      const r = await this.orchestrator.reconcilePr(run, b, { ctxDir: e.ctxDir || null, effectId: e.id });
-      Object.assign(facts, { pushed: r.pushed, pr: r.pr ? 'found' : r.pr === null ? 'unknown' : 'none', mismatch: Boolean(r.mismatch) });
-      const pushReceipt = r.pushed === true ? { remote: b.remote?.display || null, destHash: b.remote?.destHash || null, repo: b.remote?.repo || null, branch: b.branch || run?.branchName, sha: b.head, reconciled: true } : null;
-      const hadPush = Boolean(e.receipts?.push) || r.pushed === true;
-      if (r.pr && !r.mismatch) {
-        state = 'CONFIRMED';
-        patch.receipts = { ...e.receipts, ...(pushReceipt && !e.receipts?.push ? { push: pushReceipt } : {}), pr: r.pr };
-        patch.result = { url: r.pr.url };
-      } else if (r.mismatch) { patch.code = 'pr_identity_mismatch'; } else if (r.pr === '' && hadPush && r.pushed !== null) {
-        state = 'PARTIAL'; patch.receipts = { ...e.receipts, push: e.receipts?.push || pushReceipt }; patch.phase = 'pushed';
-      } else if (r.pr === '' && r.pushed === false && !e.receipts?.push) state = 'NOT_APPLIED';
-    } else if (e.action === 'discard') {
-      state = run?.worktreePath && fs.existsSync(run.worktreePath) ? 'NOT_APPLIED' : 'CONFIRMED';
+    if (this.isLive(e)) return { state: e.state, changed: false, code: 'effect_in_flight' };
+    const run = task.run;
+    let r;
+    if (e.action === 'discard') r = { state: run?.worktreePath && fs.existsSync(run.worktreePath) ? 'NOT_APPLIED' : 'CONFIRMED' };
+    else {
+      try { r = await this.orchestrator.reconcileEffect(e); } catch (err) { r = { state: 'UNKNOWN', code: err.code || 'broker_unreachable', facts: { error: T.oneLine(err.message, 200) } }; }
+      if (r.inFlight) return { state: e.state, changed: false, code: 'effect_in_flight' };
     }
-    if (state === 'UNKNOWN') {
-      if (patch.code && patch.code !== e.code) { try { this.settle(task, e, 'UNKNOWN', { code: patch.code, facts }); } catch { /* chỉ là ghi chú */ } }
-      return { state, changed: false, facts, code: patch.code || null };
+    const facts = r.facts || {};
+    if (!TERMINAL_EFFECT.has(r.state)) {
+      const patch = { facts, ...(r.receipts ? { receipts: { ...e.receipts, ...r.receipts } } : {}) };
+      if (e.state === 'DISPATCHED') Object.assign(patch, { state: 'UNKNOWN', code: r.code || 'interrupted' });
+      else if (r.code) patch.code = r.code;
+      try { this.settle(task, e, e.state, patch); } catch { /* chỉ là ghi chú */ }
+      return { state: e.state, changed: false, facts, code: r.code || null };
     }
+    const patch = { state: r.state, reconciledAt: T.nowIso(), facts, projected: false, ...(r.code ? { code: r.code } : {}) };
+    if (r.receipts) patch.receipts = { ...e.receipts, ...r.receipts };
+    if (r.result) patch.result = r.result;
     let ok = false;
-    try { ok = this.settle(task, e, 'UNKNOWN', { ...patch, state, reconciledAt: T.nowIso(), facts, projected: false }); } catch (err) { return { state: e.state, changed: false, facts, code: 'ledger_write_failed', error: err.message }; }
-    return { state: ok ? state : e.state, changed: ok, facts };
+    try { ok = this.settle(task, e, e.state, patch); } catch (err) { return { state: e.state, changed: false, facts, code: 'ledger_write_failed', error: err.message }; }
+    return { state: ok ? r.state : e.state, changed: ok, facts };
   }
 }
 

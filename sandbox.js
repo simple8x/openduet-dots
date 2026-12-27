@@ -31,8 +31,22 @@ function bwrapArgs(cwd, roBinds = []) {
 
 const ID = /^[1-9][0-9]*$/;
 const drop = IS_ROOT ? { uid: String(process.env.OPENDUET_SANDBOX_UID || ''), gid: String(process.env.OPENDUET_SANDBOX_GID || '') } : null;
+// v5.5 (F2): bwrap/setpriv/git là binary ĐÃ GHIM theo đường dẫn tuyệt đối (root sở hữu, mọi thư mục cha không ghi được bởi
+// nhóm/người khác), không bao giờ tìm theo PATH: agent cùng uid có thể cài binary giả vào thư mục PATH mà uid ghi được.
+const { pinBin, ownShim } = require('./broker/checks');
+// v5.5 (F2): bwrap là binary đã ghim, không tìm theo PATH. OPENDUET_BWRAP_BIN (nếu đặt) được dùng NGUYÊN VẸN, không rơi về
+// bản khác: shim của hồ sơ strict (core/launcher.js) nằm trong data/ (agent không thấy/không ghi; chủ = uid server, 0700),
+// còn đường dẫn khác phải root sở hữu và không ai khác ghi được. Đặt mà không tin cậy -> không có bwrap (fail closed).
+const BWRAP_ENV = process.env.OPENDUET_BWRAP_BIN ? path.resolve(process.env.OPENDUET_BWRAP_BIN) : null;
+const SHIM = BWRAP_ENV && inside(DATA_DIR, BWRAP_ENV) ? ownShim(BWRAP_ENV, process.getuid()) : null;
+const BWRAP = BWRAP_ENV ? (inside(DATA_DIR, BWRAP_ENV) ? SHIM : pinBin([BWRAP_ENV], [0]).bin) : pinBin(['/usr/bin/bwrap', '/bin/bwrap'], [0]).bin;
+const SETPRIV = pinBin([process.env.OPENDUET_SETPRIV_BIN, '/usr/bin/setpriv', '/bin/setpriv'], [0]).bin;
+const GIT_BIN = pinBin([process.env.OPENDUET_GIT_BIN, '/usr/bin/git', '/bin/git'], [0]).bin;
 // Lệnh khởi chạy bwrap: root -> setpriv hạ quyền rồi exec bwrap.
-const launch = (args) => (drop ? ['setpriv', ['--reuid', drop.uid, '--regid', drop.gid, '--clear-groups', '--inh-caps=-all', '--bounding-set=-all', '--no-new-privs', 'bwrap', ...args]] : ['bwrap', args]);
+const launch = (args) => {
+  if (!BWRAP || (drop && !SETPRIV)) throw Object.assign(new Error(`không có ${!BWRAP ? 'bwrap' : 'setpriv'} tin cậy (đường dẫn tuyệt đối, root sở hữu)`), { code: 'ENOENT' });
+  return drop ? [SETPRIV, ['--reuid', drop.uid, '--regid', drop.gid, '--clear-groups', '--inh-caps=-all', '--bounding-set=-all', '--no-new-privs', BWRAP, ...args]] : [BWRAP, args];
+};
 
 const status = { active: false, reason: '', failClosed: false, dropUid: drop ? drop.uid : null };
 const closed = (reason) => { status.active = false; status.failClosed = true; status.reason = reason; };
@@ -58,14 +72,18 @@ else {
   }
 }
 
+const pinnedGit = () => { if (!GIT_BIN) throw Object.assign(new Error('Không có git đã ghim (root sở hữu, không ai khác ghi được).'), { code: 'git_unpinned' }); return GIT_BIN; };
 function wrap(cmd, args, cwd, { roBinds = [] } = {}) {
   if (status.failClosed) throw Object.assign(new Error(`Sandbox fail-closed: ${status.reason}`), { code: 'sandbox_fail_closed' });
   if (!status.active) {
     // Không có sandbox thì không cưỡng chế được chỉ đọc: người gọi cần chỉ đọc phải tự từ chối (không chạy giả như có).
     if (roBinds.length) throw Object.assign(new Error('Không có sandbox để gắn thư mục chỉ đọc.'), { code: 'ro_unavailable' });
-    return [cmd, args];
+    return [cmd === 'git' ? pinnedGit() : cmd, args];
   }
-  return launch([...bwrapArgs(fs.realpathSync(cwd), roBinds.map((p) => fs.realpathSync(p))), cmd, ...args]);
+  // v5.5 (F2): git của server là binary đã ghim. Hồ sơ strict: giữ tên "git" để launcher nhận ra git của engine và tự thay bằng
+  // binary đã ghim (một đường dẫn tuyệt đối do agent đưa vào không được quyền của engine). Hồ sơ engine: thay ngay ở đây.
+  const inner = cmd === 'git' && !SHIM ? pinnedGit() : cmd;
+  return launch([...bwrapArgs(fs.realpathSync(cwd), roBinds.map((p) => fs.realpathSync(p))), inner, ...args]);
 }
 
 // Biến OPENDUET_* (có PIN) không bao giờ truyền xuống tiến trình con.
@@ -80,4 +98,4 @@ function childEnv(extra) {
   return env;
 }
 
-module.exports = { CRED_ENV, wrap, childEnv, isProtected, APP_DIR, DATA_DIR, sandbox: { ...status, required: MODE === 'required' } };
+module.exports = { CRED_ENV, GIT_BIN, BWRAP, SETPRIV, wrap, childEnv, isProtected, APP_DIR, DATA_DIR, sandbox: { ...status, required: MODE === 'required' } };

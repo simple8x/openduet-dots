@@ -17,8 +17,9 @@ const { tmp } = require('./e2e');
 // chuyển hướng). Giao thức file chỉ được broker cho phép khi chủ hệ thống bật OPENDUET_REMOTE_TRANSPORTS (ở đây: tiến trình
 // test). gh giả suy đường dẫn bare từ slug owner/name.
 const REG = path.join(os.tmpdir(), `od-ghfake-remotes-${typeof process.getuid === 'function' ? process.getuid() : 'u'}`);
-if (!process.env.OPENDUET_REMOTE_TRANSPORTS) process.env.OPENDUET_REMOTE_TRANSPORTS = 'https,ssh,file';
-const TRANSPORT_ENV = { OPENDUET_REMOTE_TRANSPORTS: 'https,ssh,file' };
+if (!process.env.OPENDUET_REMOTE_TRANSPORTS) process.env.OPENDUET_REMOTE_TRANSPORTS = 'https,file';
+// v5.5: test dùng effect broker chế độ dev (tiến trình riêng, CÙNG UID, chỉ khi bật tường minh); đích file/local trong tmp.
+const TRANSPORT_ENV = { OPENDUET_REMOTE_TRANSPORTS: 'https,file', OPENDUET_BROKER_INSECURE_DEV: '1', OPENDUET_BROKER_DEV_ALLOW: fs.realpathSync(os.tmpdir()), OPENDUET_PERMIT_TTL_MS: '600000' };
 
 // Ghi gh giả vào thư mục bin (trạng thái ở state: ctl, calls, prs.json; mặc định = bin). Dùng khi gh phải nằm trong PATH của
 // tiến trình khác (vd server e2e, nơi thư mục app chỉ đọc trong sandbox: đặt state ở thư mục ghi được).
@@ -55,7 +56,8 @@ if (a[0] === 'pr' && a[1] === 'view') {
   process.stdout.write(JSON.stringify(view(p))); process.exit(0);
 }
 if (a[0] === 'pr' && a[1] === 'create') {
-  if (mode === 'wait') { fs.writeFileSync(path.join(D, 'waiting'), '1'); const t0 = Date.now(); while (!fs.existsSync(path.join(D, 'go')) && Date.now() - t0 < 60000) cp.execSync('sleep 0.05'); }
+  if (mode === 'waitfork') { const g = cp.spawn('sleep', ['987655'], { stdio: 'ignore' }); fs.writeFileSync(path.join(D, 'grandchild'), String(g.pid)); g.unref(); }
+  if (mode === 'wait' || mode === 'waitfork') { fs.writeFileSync(path.join(D, 'waiting'), '1'); const t0 = Date.now(); while (!fs.existsSync(path.join(D, 'go')) && Date.now() - t0 < 60000) cp.execSync('sleep 0.05'); }
   if (mode === 'fail') { console.error('gh: lỗi mạng giả'); process.exit(1); }
   if (!target) { console.error('gh: không xác định được repo'); process.exit(1); }
   const repo = mode === 'wrongrepo' ? 'evil/fork' : target;
@@ -80,6 +82,7 @@ function fakeGh(prefix = 'od-gh-') {
   return {
     dir, mode: (m) => fs.writeFileSync(f('ctl'), m), go: () => fs.writeFileSync(f('go'), '1'),
     waiting: () => fs.existsSync(f('waiting')),
+    grandchild: () => { try { return Number(fs.readFileSync(f('grandchild'), 'utf8')); } catch { return 0; } },
     listFail: (on) => (on ? fs.writeFileSync(f('listfail'), '1') : fs.rmSync(f('listfail'), { force: true })),
     calls, creates: () => calls().split('ARGS: ').filter((b) => b.startsWith('pr create')),
     prs: () => (fs.existsSync(f('prs.json')) ? JSON.parse(fs.readFileSync(f('prs.json'), 'utf8')) : []),

@@ -60,15 +60,18 @@ function prepare({ appDir, dataDir, env = process.env }) {
   const runDir = path.join(launcherDir, 'run');
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const rt = runtimeDir();
-  const policy = { appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null, workspaceBindings: {} };
+  let brokerTargets = []; try { brokerTargets = Object.values(JSON.parse(env.OPENDUET_BROKER_TARGETS || '{}') || {}).map(String); } catch { throw new Error('OPENDUET_BROKER_TARGETS không phải JSON {repo làm việc: đích broker}.'); }
+  const policy = { brokerTargets, appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null, workspaceBindings: {} };
   const norm = SL.normalizePolicy(policy); // ném lỗi nếu root/bind/đường dẫn chỉ-đọc không hợp lệ
-  const realBwrap = env.OPENDUET_BWRAP_REAL || findOnPath('bwrap', env.PATH, launcherDir);
+  // v5.5 (F2): bwrap thật là binary đã ghim (root sở hữu), không tìm theo PATH.
+  const realBwrap = env.OPENDUET_BWRAP_REAL || require('../broker/checks').pinBin(['/usr/bin/bwrap', '/bin/bwrap'], [0]).bin || findOnPath('bwrap', '/usr/bin:/bin', launcherDir);
   const policyFile = path.join(launcherDir, 'policy.json');
   fs.writeFileSync(policyFile, JSON.stringify({ ...policy, real: realBwrap }), { mode: 0o600 });
   const shim = path.join(launcherDir, 'bwrap');
   fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(appDir, 'core', 'strict-launcher.js'))} ${JSON.stringify(policyFile)} "$@"\n`, { mode: 0o700 });
   fs.chmodSync(shim, 0o700);
   env.PATH = `${launcherDir}${path.delimiter}${env.PATH || ''}`;
+  env.OPENDUET_BWRAP_BIN = shim; // v5.5: sandbox.js dùng đúng shim strict này (trong data/, agent không thấy/không ghi được)
   env.TMPDIR = tmpDir;
   Object.assign(cfg, { tmpDir, real: realBwrap, launcherDir, runDir, policyFile, workspaceDir: norm.workspaceDir, roots: norm.roots, writableBinds: norm.binds, roPaths: norm.ro.filter((r) => r !== rt), runtimeRo: rt ? [rt] : [] });
   return cfg;
@@ -115,7 +118,7 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   const base = path.join(root, `.openduet-probe-${token}`);
   const repo = path.join(base, 'repo');
   const ws = path.join(repo, '.openduet-worktrees', `run_probe${token}`);
-  const g = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=probe@localhost', '-c', 'user.name=probe', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null', ...a], { cwd, stdio: 'ignore', env: { PATH: process.env.PATH, HOME: os.homedir(), GIT_CONFIG_NOSYSTEM: '1' } });
+  const g = (cwd, ...a) => execFileSync(require('../sandbox').GIT_BIN || '/usr/bin/git', ['-c', 'user.email=probe@localhost', '-c', 'user.name=probe', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null', ...a], { cwd, stdio: 'ignore', env: { PATH: process.env.PATH, HOME: os.homedir(), GIT_CONFIG_NOSYSTEM: '1' } });
   try {
     fs.mkdirSync(repo, { recursive: true, mode: 0o700 });
     g(repo, 'init', '-q'); g(repo, 'commit', '-q', '--allow-empty', '-m', 'probe');
@@ -176,7 +179,7 @@ async function probe({ wrap, appDir, dataDir, cfg, allowedEnv }) {
   const read = (f) => { try { return fs.readFileSync(path.join(ws, f), 'utf8').trim(); } catch { return null; } };
   try {
     const [cmd, args] = wrap('/bin/sh', ['-c', script], ws);
-    if (cmd !== 'bwrap') throw new Error('engine không bọc lệnh bằng bwrap (sandbox không chạy)');
+    if (path.basename(cmd) !== 'bwrap') throw new Error('engine không bọc lệnh bằng bwrap (sandbox không chạy)');
     const code = await new Promise((resolve) => {
       const ch = spawn(cmd, args, { cwd: ws, stdio: 'ignore', env: process.env });
       ch.on('error', () => resolve(-1));

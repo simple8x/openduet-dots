@@ -11,6 +11,19 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 
 const ROOT = process.env.OD_ROOT || path.join(__dirname, '..');
+// v5.5: test dùng effect broker chế độ dev (tiến trình riêng, CÙNG UID, chỉ khi bật tường minh); đích file/local trong tmp.
+// Thời hạn permit trong test là giá trị THỬ NGHIỆM, không phải mặc định (chủ hệ thống đặt; UNKNOWN).
+if (!process.env.OPENDUET_BROKER_INSECURE_DEV && !process.env.OPENDUET_BROKER_SOCKET && !(process.getuid && process.getuid() === 0)) process.env.OPENDUET_BROKER_INSECURE_DEV = '1';
+if (!process.env.OPENDUET_BROKER_DEV_ALLOW) process.env.OPENDUET_BROKER_DEV_ALLOW = fs.realpathSync(os.tmpdir());
+if (!process.env.OPENDUET_PERMIT_TTL_MS) process.env.OPENDUET_PERMIT_TTL_MS = '600000';
+// Server con dùng chung broker dev của lượt test (một dịch vụ, một sổ: khởi động lại server vẫn đối soát đúng).
+function brokerEnv() {
+  const out = {};
+  for (const k of ['OPENDUET_BROKER_INSECURE_DEV', 'OPENDUET_BROKER_DEV_ALLOW', 'OPENDUET_PERMIT_TTL_MS', 'OPENDUET_BROKER_SOCKET', 'OPENDUET_BROKER_KEY_FILE']) if (process.env[k]) out[k] = process.env[k];
+  if (process.env.OPENDUET_BROKER_INSECURE_DEV === '1') { try { require('../core/broker-client').client(); } catch { /* server sẽ tự báo */ } }
+  if (process.env.OPENDUET_BROKER_DEV_DIR) out.OPENDUET_BROKER_DEV_DIR = process.env.OPENDUET_BROKER_DEV_DIR;
+  return out;
+}
 const crypto = require('crypto');
 const PIN = '424242';
 const cleanups = [];
@@ -116,7 +129,7 @@ async function boot({ env = {}, dir, expectExit = false, binOutside = false, cgr
   const port = await freePort();
   // launchPrefix (v5.3.2, chỉ cho test giả lập dịch vụ): lệnh bọc ngoài server (vd bwrap mount namespace + setpriv).
   const [file, argv] = launchPrefix ? [launchPrefix[0], [...launchPrefix.slice(1), process.execPath, 'server.js']] : cgroup ? ['/bin/sh', ['-c', `echo $$ > ${JSON.stringify(path.join(cgroup, 'cgroup.procs'))} && exec ${JSON.stringify(process.execPath)} server.js`]] : [process.execPath, ['server.js']];
-  const child = spawn(file, argv, { cwd: dir, env: { PATH: `${pathPrefix ? `${pathPrefix}:` : ''}${bin}:/usr/bin:/bin`, HOME: home, GIT_CONFIG_NOSYSTEM: '1', PORT: String(port), HOST: '127.0.0.1', OPENDUET_PIN: PIN, OPENDUET_ENV: 'development', ...env } });
+  const child = spawn(file, argv, { cwd: dir, env: { PATH: `${pathPrefix ? `${pathPrefix}:` : ''}${bin}:/usr/bin:/bin`, HOME: home, GIT_CONFIG_NOSYSTEM: '1', PORT: String(port), HOST: '127.0.0.1', OPENDUET_PIN: PIN, OPENDUET_ENV: 'development', ...brokerEnv(), ...env } });
   const s = { dir, port, log: '', cookie: '', home, exitCode: null, bin };
   child.stdout.on('data', (d) => (s.log += d)); child.stderr.on('data', (d) => (s.log += d));
   const gone = new Promise((r) => child.on('close', (code) => { s.exitCode = code; r(code); }));

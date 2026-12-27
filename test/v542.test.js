@@ -169,7 +169,7 @@ test('v5.4.2 merge base (bất biến, mọi thời điểm nhánh đích đi ti
   assert.ok(!w2.task.question.options.some((o) => o.id === 'merge'), 'test trên commit gốc khác: không có Merge');
 });
 
-test('v5.4.2 merge base (engine, git thật): mergeRun từ chối khi đầu nhánh đích khác commit gốc; refreshBase đưa đầu mới vào nhánh rồi merge cho đúng cây đã test', () => {
+test('v5.4.2 merge base (engine, git thật): mergeRun từ chối khi đầu nhánh đích khác commit gốc; refreshBase đưa đầu mới vào nhánh rồi merge cho đúng cây đã test', async () => {
   const repo = makeRepo();
   const wt = E.createWorktree(repo, 'run_mb');
   const run = { id: 'run_mb', repoCwd: repo, ...wt, title: 'mb', steps: [], notes: [] };
@@ -178,12 +178,12 @@ test('v5.4.2 merge base (engine, git thật): mergeRun từ chối khi đầu nh
   // Nhánh đích đi tiếp (commit khác) trước lúc merge.
   fs.writeFileSync(path.join(repo, 'other.js'), 'o\n'); git(repo, 'add', 'other.js'); git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'other');
   const moved = git(repo, 'rev-parse', 'HEAD');
-  assert.throws(() => E.mergeRun(run), (e) => e.code === 'stale_base');
+  await assert.rejects(() => E.mergeRun(run), (e) => e.code === 'stale_base');
   assert.equal(git(repo, 'rev-parse', 'HEAD'), moved, 'không merge gì');
   // Test và review lại: đưa đầu mới vào nhánh của run, cây mới được test/review, rồi merge đúng cây đó.
   assert.equal(E.refreshBase(run), true); assert.equal(run.baseSha, moved);
   E.pinReviewed(run);
-  E.mergeRun(run);
+  await E.mergeRun(run);
   assert.equal(git(repo, 'rev-parse', 'HEAD^{tree}'), run.reviewedTree, 'cây sau merge == cây đã test và review');
 });
 

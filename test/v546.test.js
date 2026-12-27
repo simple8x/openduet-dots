@@ -240,7 +240,8 @@ for (const action of ['merge', 'pr']) {
         const s = restartFromDisk(w);
         assert.equal(s.effects, 0, `${tag}: khởi động lại không chạy tác động`);
         const de = s.task.effect;
-        if (de && de.state === 'UNKNOWN') {
+        // v5.5: sổ controller còn DISPATCHED/UNKNOWN -> Đối soát hỏi sổ của broker (nguồn sự thật), không suy từ PID.
+        if (de && ['UNKNOWN', 'DISPATCHED'].includes(de.state)) {
           const rec = await s.worker.reconcile(s.task);
           assert.equal(rec.state, landed ? (action === 'pr' && !gh.creates().length ? 'PARTIAL' : 'CONFIRMED') : 'NOT_APPLIED', `${tag}: đối soát đúng ref thật (${JSON.stringify(rec)})`);
         } else if (landed && de) {
@@ -253,19 +254,41 @@ for (const action of ['merge', 'pr']) {
   });
 }
 
-test('v5.4.6 P1 owner ở tiến trình khác còn sống (pid + thời điểm khởi động khớp) -> khởi động lại giữ DISPATCHED, đối soát bị chặn; owner đã chết -> UNKNOWN', async () => {
-  const w = world();
-  const st = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8'); const start = st.slice(st.lastIndexOf(')') + 2).split(' ')[19];
-  w.task.effect = { id: 'eff_live', action: 'merge', state: 'DISPATCHED', binding: E.effectBinding(w.run), owner: { boot: 'other-boot', pid: process.pid, start, token: 'x' }, at: T.nowIso() };
-  w.task.effects = [w.task.effect];
-  w.worker.recover([w.task]);
-  assert.equal(w.task.effect.state, 'DISPATCHED');
+test('v5.5 P1 controller khởi động lại khi broker còn chạy tác động -> giữ DISPATCHED, đối soát báo đang chạy (không suy từ PID); broker xong -> CONFIRMED', async () => {
+  const gh = GF.fakeGh('od546-gh-'); gh.mode('wait');
+  const w = world(); const { A } = twoRemotes(w); git(w.repo, 'remote', 'add', 'origin', A);
+  const q = prQuestion(w);
+  const pending = w.worker.answer(w.task, { questionId: q.id, choice: 'pr' });
+  const t0 = Date.now(); while (!gh.waiting() && Date.now() - t0 < 20000) await new Promise((r) => setTimeout(r, 30));
+  assert.ok(gh.waiting(), 'broker đang chờ trong gh');
+  const s = restartFromDisk(w); // controller "chết" và khởi động lại từ đĩa; broker vẫn sống
+  assert.equal(s.task.effect.state, 'DISPATCHED');
+  assert.equal(s.task.effect.code, 'awaiting_broker');
+  const rec = await s.worker.reconcile(s.task);
+  assert.equal(rec.code, 'effect_in_flight', JSON.stringify(rec));
+  assert.equal(s.task.effect.state, 'DISPATCHED');
+  gh.go(); await pending;
+  const rec2 = await s.worker.reconcile(s.task);
+  assert.equal(rec2.state, 'CONFIRMED', JSON.stringify(rec2));
+  assert.equal(gh.creates().length, 1); assert.equal(s.effects, 0);
+});
+
+test('v5.5 P1 controller chết sau khi ghi DISPATCHED nhưng trước khi gửi permit -> đối soát huỷ permit ở broker = NOT_APPLIED chứng minh được; permit đó không dùng được nữa', async () => {
+  const w = world(); const BCm = require('../core/broker-client');
+  const q = prQuestion(w);
+  const real = w.worker.engine.mergeRun; let sent = false;
+  w.worker.engine.mergeRun = () => { throw Object.assign(new Error('chết trước khi gửi'), { code: 'crash_sim', applied: 'unknown' }); };
+  await w.worker.answer(w.task, { questionId: q.id, choice: 'merge' });
+  w.worker.engine.mergeRun = real; void sent;
+  const e = w.task.effect;
+  assert.equal(e.state, 'UNKNOWN'); assert.ok(e.permitId);
   const rec = await w.worker.reconcile(w.task);
-  assert.equal(rec.code, 'effect_in_flight');
-  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
-  w.task.effect.owner = { boot: 'other-boot', pid: Number(dead.stdout), start: '1', token: 'y' };
-  w.worker.recover([w.task]);
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  assert.equal(rec.state, 'NOT_APPLIED', JSON.stringify(rec));
+  const bc = BCm.client();
+  const pmt = { ...bc.permit({ effectId: e.id, action: 'merge', target: { kind: 'local', path: fs.realpathSync(w.repo) }, baseBranch: 'main', baseSha: w.run.baseSha, head: w.run.reviewedCommit, tree: w.run.reviewedTree }), id: e.permitId };
+  const r = await bc.execute(pmt, null);
+  assert.equal(r.ok, false); assert.equal(r.code, 'permit_replay');
+  assert.ok(!git(w.repo, 'branch', '--contains', w.run.reviewedCommit).includes('main'), 'main không đổi');
 });
 
 // ---------------- P1: PARTIAL, huỷ nhánh, mục tiêu ----------------
@@ -274,9 +297,10 @@ async function partial(w, gh) {
   gh.mode('fail');
   const q = prQuestion(w);
   await w.worker.answer(w.task, { questionId: q.id, choice: 'pr' });
-  assert.equal(w.task.effect.state, 'UNKNOWN');
+  // v5.5: broker: tạo PR lỗi, danh sách PR đọc được và rỗng -> PARTIAL ngay (receipt push); đọc không được -> UNKNOWN -> đối soát.
+  if (w.task.effect.state === 'UNKNOWN') { gh.mode('ok'); assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL'); }
+  assert.equal(w.task.effect.state, 'PARTIAL', JSON.stringify(w.task.effect));
   gh.mode('ok');
-  assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL');
   return { A, B };
 }
 for (const [name, mutate] of [
@@ -300,20 +324,22 @@ for (const [name, mutate] of [
   });
 }
 
-test('v5.4.6 P1 mất kết nối sau push (remote không đọc được, gh lỗi) -> UNKNOWN, đối soát vẫn UNKNOWN (không bao giờ NOT_APPLIED); có lại kết nối -> PARTIAL', async () => {
-  const gh = GF.fakeGh('od546-gh-'); gh.mode('fail');
+test('v5.4.6 P1 mất kết nối sau push (broker chết sau push, trước receipt; remote không đọc được) -> UNKNOWN, đối soát vẫn UNKNOWN (không bao giờ NOT_APPLIED); có lại kết nối -> PARTIAL', async () => {
+  const gh = GF.fakeGh('od546-gh-'); gh.mode('ok');
+  const dev = require('../core/broker-client').client().dev;
   const w = world(); const { A } = twoRemotes(w); git(w.repo, 'remote', 'add', 'origin', A);
   const p = GF.pathOf(A); const away = `${p}.away`;
-  w.hook = (x) => { if (x.task.effect?.phase === 'pushed' && x.task.effect.state === 'DISPATCHED' && fs.existsSync(p)) fs.renameSync(p, away); };
   const q = prQuestion(w);
-  await w.worker.answer(w.task, { questionId: q.id, choice: 'pr' }); w.hook = null;
-  assert.equal(w.task.effect.state, 'UNKNOWN');
-  gh.mode('ok');
+  dev.setFault({ crashAt: 'after_push' });
+  try { await w.worker.answer(w.task, { questionId: q.id, choice: 'pr' }); } finally { dev.setFault({}); dev.restart(); }
+  assert.equal(w.task.effect.state, 'UNKNOWN', JSON.stringify(w.task.effect));
+  assert.equal(ref(A, `refs/heads/${w.run.branchName}`), w.run.reviewedCommit, 'push đã tới remote');
+  fs.renameSync(p, away);
   const r1 = await w.worker.reconcile(w.task);
   assert.equal(r1.state, 'UNKNOWN', JSON.stringify(r1));
   fs.renameSync(away, p);
   assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL');
-  assert.equal(gh.creates().length, 1, 'không tạo PR lần 2');
+  assert.equal(gh.creates().length, 0, 'không tạo PR khi đối soát');
 });
 
 test('v5.4.6 P1 huỷ nhánh cục bộ sau PARTIAL -> vẫn hiện đã push (kết cục partial), không CANCELLED thuần; mục tiêu cha không CANCELLED', async () => {
@@ -355,8 +381,8 @@ test('v5.4.6 P1 dừng mục tiêu trước / trong / sau từng bước PR -> k
     goals.stop(parent);
     assert.equal(w.task.outcome, 'partial'); assert.notEqual(parent.outcome, 'cancelled'); assert.match(parent.result, /push/);
   }
-  { // UNKNOWN: cha CANCEL_REQUESTED, không cancelled
-    const gh = GF.fakeGh('od546-gh-'); gh.mode('fail');
+  { // UNKNOWN (tạo PR lỗi và không đọc được danh sách PR): cha CANCEL_REQUESTED, không cancelled
+    const gh = GF.fakeGh('od546-gh-'); gh.mode('fail'); gh.listFail(true);
     const { w, parent, goals } = mk(); const { A } = twoRemotes(w); git(w.repo, 'remote', 'add', 'origin', A);
     await w.worker.answer(w.task, { questionId: prQuestion(w).id, choice: 'pr' });
     goals.stop(parent);
@@ -397,7 +423,7 @@ test('v5.4.6 P1 từ chối trước dispatch + ghi lỗi đúng lúc mở lại
 });
 
 test('v5.4.6 P1 đối soát CONFIRMED nhưng ghi bản chiếu lỗi -> không ném, tác động vẫn CONFIRMED trong bộ nhớ; khởi động lại chiếu lại', async () => {
-  const w = world({ engineWrap: (e) => ({ ...e, mergeRun: (r, b) => { e.mergeRun(r, b); throw new Error('mất xác nhận'); } }) });
+  const w = world({ engineWrap: (e) => ({ ...e, mergeRun: async (r, b) => { await e.mergeRun(r, b); throw new Error('mất xác nhận'); } }) });
   const q = prQuestion(w);
   await w.worker.answer(w.task, { questionId: q.id, choice: 'merge' });
   assert.equal(w.task.effect.state, 'UNKNOWN');
@@ -423,13 +449,17 @@ test('v5.4.6 P0 hook của repo (reference-transaction) không chạy khi broker
   assert.ok(!fs.existsSync(marker), `hook của repo đã chạy trong bước tác động: ${fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : ''}`);
 });
 
-test('v5.4.6 P0 broker: commit/tree nhập vào không khớp binding -> pin_mismatch, không để lại ngữ cảnh', () => {
+test('v5.4.6 P0 broker (v5.5: tiến trình broker): commit/tree nhập vào không khớp binding -> NOT_APPLIED pack_mismatch, không để lại kho tạm', async () => {
   const w = world();
+  const BCm = require('../core/broker-client'); const bc = BCm.client();
   const sha = git(w.run.worktreePath, 'rev-parse', 'HEAD');
   const wrongTree = git(w.repo, 'rev-parse', `${w.run.baseSha}^{tree}`);
-  const GBk = require('../core/git-broker');
-  assert.throws(() => GBk.openCtx('eff_t1', { repoCwd: w.repo, sha, base: w.run.baseSha, tree: wrongTree }), (e) => e.code === 'pin_mismatch');
-  assert.ok(!fs.existsSync(path.join(GBk.BROKER_DIR, 'eff_t1')), 'ngữ cảnh lỗi phải bị gỡ');
+  const p = bc.permit({ effectId: `eff_${require('crypto').randomBytes(6).toString('hex')}`, action: 'merge', target: { kind: 'local', path: fs.realpathSync(w.repo) }, baseBranch: 'main', baseSha: w.run.baseSha, head: sha, tree: wrongTree });
+  const pk = spawnSync('git', ['-C', w.repo, 'pack-objects', '--revs', '--stdout', '-q'], { input: `${sha}\n`, maxBuffer: 1 << 28 }).stdout;
+  const r = await bc.execute(p, async function* g() { yield pk; });
+  assert.equal(r.entry.state, 'NOT_APPLIED'); assert.equal(r.entry.code, 'pack_mismatch');
+  const stores = path.join(bc.dev.cfg.stateDir, 'stores');
+  assert.ok(!fs.readdirSync(stores).some((n) => n.startsWith(p.effectId)), 'kho tạm của effect lỗi phải bị gỡ');
 });
 
 test('v5.4.6 P1 goal: tác động đã xảy ra tính theo LỊCH SỬ receipt, không theo trạng thái cuối (PARTIAL rồi PR bị từ chối)', () => {

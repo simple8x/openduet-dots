@@ -152,7 +152,7 @@ function grun() {
 }
 const C = (cwd, ...a) => git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a);
 
-test('v5.4.3 git effect: nhánh bị đổi sau review (thêm commit rồi revert, amend, đổi ref) dù cây giống hệt thì không merge; merge đúng SHA đã pin', () => {
+test('v5.4.3 git effect: nhánh bị đổi sau review (thêm commit rồi revert, amend, đổi ref) dù cây giống hệt thì không merge; merge đúng SHA đã pin', async () => {
   const tampers = {
     'commit thêm rồi revert (lịch sử chứa thứ chưa review)': ({ wt }) => { fs.writeFileSync(path.join(wt, 'secret.txt'), 's\n'); C(wt, 'add', '-A'); C(wt, 'commit', '-qm', 'x'); fs.rmSync(path.join(wt, 'secret.txt')); C(wt, 'add', '-A'); C(wt, 'commit', '-qm', 'y'); },
     'amend (cùng cây, SHA khác)': ({ wt }) => { C(wt, 'commit', '-q', '--amend', '-m', 'amended'); },
@@ -162,28 +162,28 @@ test('v5.4.3 git effect: nhánh bị đổi sau review (thêm commit rồi rever
     const g = grun();
     const before = git(g.repo, 'rev-parse', 'HEAD');
     tamper(g);
-    assert.throws(() => E.mergeRun(g.run), (e) => ['stale_target', 'pin_mismatch'].includes(e.code), name);
+    await assert.rejects(() => E.mergeRun(g.run), (e) => ['stale_target', 'pin_mismatch'].includes(e.code), name);
     assert.equal(git(g.repo, 'rev-parse', 'HEAD'), before, `${name}: không merge gì`);
   }
   const g = grun();
   const base = git(g.repo, 'rev-parse', 'HEAD');
-  E.mergeRun(g.run);
+  await E.mergeRun(g.run);
   assert.equal(git(g.repo, 'rev-parse', 'HEAD^2'), g.run.reviewedCommit, 'merge đúng commit đã pin');
   assert.equal(git(g.repo, 'rev-parse', 'HEAD^1'), base);
   assert.equal(git(g.repo, 'rev-parse', 'HEAD^{tree}'), g.run.reviewedTree);
 });
 
-test('v5.4.3 git effect: commit đã pin không có commit gốc trong lịch sử, hay worktree còn thay đổi chưa commit, thì không merge', () => {
+test('v5.4.3 git effect: commit đã pin không có commit gốc trong lịch sử, hay worktree còn thay đổi chưa commit, thì không merge', async () => {
   const g = grun();
   const t = git(g.wt, 'rev-parse', 'HEAD^{tree}');
   const orphan = C(g.wt, 'commit-tree', t, '-m', 'orphan');
   git(g.wt, 'reset', '-q', '--hard', orphan);
   Object.assign(g.run, { reviewedCommit: orphan, reviewedTree: t });
   const before = git(g.repo, 'rev-parse', 'HEAD');
-  assert.throws(() => E.mergeRun(g.run), (e) => ['base_not_ancestor', 'pin_mismatch'].includes(e.code));
+  await assert.rejects(() => E.mergeRun(g.run), (e) => ['base_not_ancestor', 'pin_mismatch'].includes(e.code));
   assert.equal(git(g.repo, 'rev-parse', 'HEAD'), before);
   const g2 = grun(); fs.writeFileSync(path.join(g2.wt, 'late.txt'), 'l\n');
-  assert.throws(() => E.mergeRun(g2.run), (e) => ['stale_target', 'pin_mismatch'].includes(e.code), 'thay đổi sau review không được commit lúc merge');
+  await assert.rejects(() => E.mergeRun(g2.run), (e) => ['stale_target', 'pin_mismatch'].includes(e.code), 'thay đổi sau review không được commit lúc merge');
 });
 
 test('v5.4.3 git effect: PR khi commit gốc trên remote chưa xác minh (khác commit gốc đã test) thì HOLD, không push gì', async () => {

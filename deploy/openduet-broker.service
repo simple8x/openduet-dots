@@ -1,0 +1,39 @@
+# v5.5: effect broker của OpenDuet — UID riêng (openduet-broker), KHÔNG root. Đường duy nhất thực hiện tác động Git.
+# TRẠNG THÁI: PROPOSED, CHƯA KIỂM TRÊN VPS (máy thử không có systemd). Không cài lên production khi chưa kiểm và duyệt.
+# Giới hạn tài nguyên, thời gian dừng, khoảng restart: UNKNOWN (chủ hệ thống đặt).
+# KillMode=control-group: dừng/chết broker thì systemd diệt cả git/gh con (bổ sung cho setpriv --pdeathsig của broker).
+# Broker khởi động lại tự cách ly hiệu ứng DISPATCHED cũ (UNKNOWN, khoá thử lại); không phát lại.
+
+[Unit]
+Description=OpenDuet effect broker (separate UID, non-root)
+Before=openduet.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openduet-broker
+Group=openduet-broker
+WorkingDirectory=/var/lib/openduet-broker
+ExecStart=/usr/bin/node /opt/openduet/broker/service.js --config /etc/openduet-broker/config.json
+Restart=on-failure
+# RestartSec=UNKNOWN
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# Ghi được: sổ, home, socket, đích merge. Không gì khác (app, cấu hình, khoá chỉ đọc).
+ReadWritePaths=/var/lib/openduet-broker/state /var/lib/openduet-broker/home /var/lib/openduet-broker/run /srv/openduet-broker/targets
+# Môi trường tối thiểu: broker tự dựng env cho git/gh, không kế thừa PATH/SSH_AUTH_SOCK/proxy/credential helper.
+Environment=PATH=/usr/bin:/bin
+UnsetEnvironment=SSH_AUTH_SOCK GIT_DIR GIT_WORK_TREE LD_PRELOAD LD_LIBRARY_PATH
+# MemoryMax=  TasksMax=  CPUQuota=  TimeoutStopSec=   (UNKNOWN)
+
+[Install]
+WantedBy=multi-user.target

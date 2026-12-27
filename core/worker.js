@@ -271,7 +271,7 @@ class Worker {
     q.binding = this.broker.bindingOf(task); // v5.4.4: đích đầy đủ (repo, remote, nhánh/commit gốc, commit/cây đã review, bằng chứng)
     // v5.4.5: câu hỏi nêu rõ đích của PR (remote push thật + repo GitHub mà gh sẽ tạo PR), đúng giá trị đã bind.
     const rb = q.binding?.remote;
-    q.options = q.options.map((o) => (o.id !== 'pr' ? o : { ...o, detail: rb?.repo ? `Push nhánh lên ${rb.display} và mở PR trên ${rb.repo} (nhánh đích ${run.baseBranch}). Ra ngoài máy.${rb.boundary === 'sandbox' ? '' : rb.boundary === 'none' ? ' Cảnh báo: sandbox tắt, agent cùng quyền có thể sửa đích/khoá xác thực (ranh giới không cưỡng chế được).' : ' Cảnh báo: khoá xác thực nằm chỗ agent đọc được (HOME server hoặc ngoài data/); ranh giới đích không cưỡng chế được.'}` : 'Không suy được repo GitHub đích từ URL remote origin: PR sẽ bị từ chối, không push.' }));
+    q.options = q.options.map((o) => (o.id !== 'pr' ? o : { ...o, detail: rb?.repo ? `Push nhánh lên ${rb.display} và mở PR trên ${rb.repo} (nhánh đích ${run.baseBranch}). Ra ngoài máy.${(() => { const bb = typeof this.orchestrator.brokerBoundary === 'function' ? this.orchestrator.brokerBoundary() : (this.engine.brokerBoundary ? this.engine.brokerBoundary() : 'unchecked'); return bb === 'separated' ? '' : bb === 'insecure-dev' ? ' Cảnh báo: broker chạy CÙNG UID (chế độ dev), ranh giới không cưỡng chế được.' : ' Ranh giới broker sẽ được kiểm ngay trước khi tác động; không đạt thì BLOCKED.'; })()}}` : 'Không suy được repo GitHub đích từ URL remote origin: PR sẽ bị từ chối, không push.' }));
     this.setQuestion(task, q);
   }
 
@@ -457,6 +457,8 @@ class Worker {
   async answer(task, { questionId, choice, note } = {}) {
     const q = task.question;
     if (this.isPaused()) return refuse('paused', 'Đang dừng tất cả. Bấm Bật lại trước.');
+    // v5.5: lần duyệt đã dùng thì báo "đã dùng" trước cả khoá tác động (tác động broker là bất đồng bộ: câu thứ hai tới khi câu đầu đang chạy).
+    if (q && questionId === q.id && q.consumed) return { status: 409, body: { error: 'Câu hỏi này đã được trả lời.', code: 'approval_consumed' } };
     if (this.broker.locked(task)) return refuse('effect_unknown', lockErr().message); // v5.4.4
     if (task.state !== 'needs_you' || !q) return refuse('not_waiting', 'Việc này không chờ bạn trả lời.');
     if (questionId !== q.id) return { status: 409, body: { error: 'Câu hỏi đã thay đổi, hãy xem câu hỏi mới.', code: 'stale_question', question: q } };

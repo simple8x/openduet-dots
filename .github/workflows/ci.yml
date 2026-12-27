@@ -2,6 +2,7 @@
 # v5.3: job "test" cài bubblewrap và đặt OD_REQUIRE_BWRAP=1: test sandbox P0 KHÔNG được skip (thiếu bwrap là FAIL).
 # Lưu ý: ubuntu-24.04 có thể chặn user namespace không đặc quyền (AppArmor); khi đó test sandbox sẽ FAIL, không skip.
 # Đổi runner hay chính sách AppArmor là quyết định của chủ hệ thống, workflow này không tự nới.
+# v5.5: job "multiuid" chạy ranh giới 3 UID thật (không skip); bước root chạy E2/B3 với effect broker thật (UID riêng).
 # Job "browser" cài Playwright ghim 1.61.1 + Chromium và BẮT BUỘC chạy smoke test (thiếu trình duyệt là FAIL).
 # v5.3.1: bước "root" chạy test hồi quy E2 bằng sudo (hạ UID/GID, fail-closed). Giới hạn trình duyệt (số bước, thời gian)
 # bắt buộc; số trong workflow là SỐ THỬ NGHIỆM cho CI, KHÔNG phải mặc định cho VPS (con số thật: UNKNOWN, chủ hệ thống đặt).
@@ -32,6 +33,21 @@ jobs:
           # Tài khoản sandbox (65534, odtest) phải đọc được thư mục app; /home/runner không cho người khác vào: chạy từ bản sao.
           sudo rm -rf /opt/od-ci && sudo cp -a "$GITHUB_WORKSPACE" /opt/od-ci && sudo chmod -R a+rX /opt/od-ci
           cd /opt/od-ci && sudo env "PATH=$PATH" node --test --test-concurrency=1 test/v531.test.js test/v532.test.js
+  # v5.5: ranh giới 3 UID THẬT (controller / effect broker / agent) bằng kernel, IPC Unix socket thật, broker mode production.
+  # OD_REQUIRE_MULTIUID=1: thiếu root hay bước nào không chạy được là FAIL, không skip. Không gọi dịch vụ thật.
+  multiuid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: command -v setpriv && setpriv --version && git --version
+      - name: 3 UID thật (root chỉ dựng tài khoản/thư mục như admin)
+        run: |
+          sudo rm -rf /opt/od-mu && sudo cp -a "$GITHUB_WORKSPACE" /opt/od-mu && sudo chown -R root:root /opt/od-mu && sudo chmod -R a+rX,go-w /opt/od-mu
+          cd /opt/od-mu && sudo env "PATH=$PATH" OD_REQUIRE_MULTIUID=1 node --test --test-concurrency=1 test/v55-multiuid.test.js
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

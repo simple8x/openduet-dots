@@ -159,7 +159,9 @@ try { execFileSync('bwrap', ['--unshare-pid', '--dev-bind', '/', '/', '--proc', 
 test('v5.1 P1 sandbox: repo phải khai báo tin cậy; repo không tin cậy không chạy khi thiếu sandbox; chế độ bắt buộc thì không khởi động', OPT, async () => {
   let pathPrefix = '';
   if (bwrap) { pathPrefix = tmp('od51-nobwrap-'); fs.writeFileSync(path.join(pathPrefix, 'bwrap'), '#!/bin/sh\necho "bwrap hỏng (mô phỏng)" >&2\nexit 1\n', { mode: 0o755 }); }
-  const s = await boot({ pathPrefix }); const repo = makeRepo();
+  // v5.5 (F2): bwrap không còn tìm theo PATH; mô phỏng "bwrap không dùng được" bằng bwrap chỉ định không tin cậy (không root sở hữu).
+  const bwEnv = pathPrefix ? { OPENDUET_BWRAP_BIN: path.join(pathPrefix, 'bwrap') } : {};
+  const s = await boot({ pathPrefix, env: bwEnv }); const repo = makeRepo();
   assert.equal((await s.req('POST', '/api/repos', { name: 'r', cwd: repo })).status, 400, 'không có mặc định tin cậy');
   await s.repo({ name: 'u', cwd: repo, trust: 'untrusted', testCmd: 'true' });
   const r = await s.say('@u /fix gì đó');
@@ -175,7 +177,7 @@ test('v5.1 P1 sandbox: repo phải khai báo tin cậy; repo không tin cậy kh
   assert.ok(st.security.untrustedBlocked.length === 1);
   assert.ok((await s.req('GET', '/api/journal')).json.events.some((e) => e.code === 'sandbox_required'));
   assert.match(s.log, /Repo không tin cậy bị từ chối/);
-  const req = await boot({ env: { OPENDUET_SANDBOX: 'required' }, expectExit: true, pathPrefix });
+  const req = await boot({ env: { OPENDUET_SANDBOX: 'required', ...bwEnv }, expectExit: true, pathPrefix });
   assert.equal(req.exitCode, 1);
   assert.match(req.log, /OPENDUET_SANDBOX=required nhưng/);
 });

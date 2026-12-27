@@ -6,8 +6,10 @@
 
 [Unit]
 Description=OpenDuet orchestrator (non-root)
-After=network-online.target
+After=network-online.target openduet-broker.service
 Wants=network-online.target
+# v5.5: tác động Git chỉ qua effect broker (UID riêng). Thiếu broker: tác động bị chặn (BLOCKED), không chạy cùng UID.
+Requires=openduet-broker.service
 
 [Service]
 Type=simple

@@ -2,7 +2,7 @@
 // Test hồi quy v5.3.1 (sửa có giới hạn theo quyết định của chủ hệ thống): E1 (diff bỏ sót ghi đè cùng độ dài, xoá worktree
 // khi chưa xác minh), E2 (sandbox chạy bằng root), workspace riêng từng run, duyệt dùng một lần / vô hiệu khi bối cảnh đổi /
 // TTL theo effect, tombstone chống trùng. Không gọi LLM, không mạng ngoài.
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
@@ -115,7 +115,10 @@ test('v5.3.1 E2 (e2e, root + UID 65534): việc chạy qua pipeline trong sandbo
   // Chế độ root (chỉ dùng khi phát triển): repo và thư mục worktree phải thuộc tài khoản sandbox, vì git chạy bằng tài khoản đó.
   fs.mkdirSync(path.join(repo, '.openduet-worktrees'));
   execFileSync('chown', ['-R', '65534:65534', repo]);
-  const s = await boot({ binOutside: true, openToSandboxUid: 65534, env: { OPENDUET_SANDBOX_UID: '65534', OPENDUET_SANDBOX_GID: '65534', OPENDUET_SANDBOX: 'required' } });
+  // v5.5: tác động Git chỉ qua effect broker THẬT (UID riêng, không root); đích merge là repo của broker, agent (65534) không đọc/ghi được.
+  const rb = await require('../testlib/rootbroker').startRootBroker({ controller: { uid: 0, gid: 0 }, agentUids: [65534], source: fs.realpathSync(repo) });
+  after(() => rb.stop());
+  const s = await boot({ binOutside: true, openToSandboxUid: 65534, env: { OPENDUET_SANDBOX_UID: '65534', OPENDUET_SANDBOX_GID: '65534', OPENDUET_SANDBOX: 'required', ...rb.env } });
   const st = await s.req('GET', '/api/security');
   assert.equal(st.json.sandbox?.engineDropUid ?? st.json.engineDropUid ?? '65534', '65534');
   await s.repo({ cwd: repo });
@@ -123,8 +126,11 @@ test('v5.3.1 E2 (e2e, root + UID 65534): việc chạy qua pipeline trong sandbo
   assert.equal(t.question?.kind, 'merge', s.log.slice(-1500) + JSON.stringify((await s.req('GET', `/api/tasks/${t.id}`)).json).slice(0, 1500));
   const m = await s.answer(t, 'merge');
   assert.equal(m.status, 200, m.text + JSON.stringify({ q: t.question, u: t.updates?.slice(-4) }));
-  await until(() => fs.existsSync(path.join(repo, 'new.txt')), 'merge xong');
-  assert.equal(fs.statSync(path.join(repo, 'new.txt')).uid, 65534, 'file do tài khoản sandbox ghi, không phải root');
+  // v5.5: merge do broker ghi vào đích của broker (không phải root, không phải tài khoản sandbox). Repo làm việc của sandbox
+  // KHÔNG được đọc đích (contract A) nên ở chế độ root-dev này không tự đồng bộ: server báo cảnh báo, không giả là đã đồng bộ.
+  await until(() => fs.existsSync(path.join(rb.target, 'new.txt')), 'merge xong ở đích broker');
+  assert.equal(fs.statSync(path.join(rb.target, 'new.txt')).uid, rb.uid, 'file do tài khoản broker ghi, không phải root');
+  assert.ok(!fs.existsSync(path.join(repo, 'new.txt')), 'repo làm việc không bị ghi bởi broker/root');
 });
 
 // ---------- Workspace riêng từng run (shim) ----------

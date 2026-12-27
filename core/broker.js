@@ -18,12 +18,24 @@ function slugFromRemote(url) {
 
 // runner(args, { timeoutMs, signal }) -> Promise<{ code, stdout }>. Mặc định: gh thật, env tối thiểu (PATH, HOME, GH_TOKEN nếu có).
 // v5.4.1: signal (AbortSignal) huỷ được lệnh đang chạy (Dừng tất cả, đổi epoch): giết cả nhóm tiến trình, trả code -2.
+let DEV_GH = null;
+function ghBin() {
+  const pinned = require('../broker/checks').pinBin([process.env.OPENDUET_GH_BIN, '/usr/bin/gh', '/usr/local/bin/gh'], [0]).bin;
+  if (process.env.OPENDUET_BROKER_INSECURE_DEV === '1' && process.env.OPENDUET_ENV !== 'production' && !(process.getuid && process.getuid() === 0)) {
+    for (const d of String(process.env.PATH || '').split(':')) { const p = require('path').join(d, 'gh'); try { require('fs').accessSync(p, require('fs').constants.X_OK); DEV_GH = p; return p; } catch { /* */ } }
+  }
+  return pinned;
+}
 function ghRunner(args, { timeoutMs = null, signal = null } = {}) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve({ code: -2, stdout: '' });
-    const env = { PATH: process.env.PATH, HOME: process.env.HOME, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' };
+    const env = { PATH: '/usr/bin:/bin', HOME: process.env.HOME, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' };
     if (process.env.GH_TOKEN) env.GH_TOKEN = process.env.GH_TOKEN;
-    let child; try { child = spawn('gh', args, { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'ignore'], detached: true }); } catch { return resolve({ code: -1, stdout: '' }); }
+    // v5.5 (F2): gh (chạy NGOÀI sandbox, có token) là binary đã ghim (root sở hữu, cha không ghi được), không theo PATH.
+    // Chỉ chế độ dev KHÔNG tách UID (bật tường minh, không production) mới dùng gh theo PATH (gh giả của test).
+    const bin = ghBin();
+    if (!bin) return resolve({ code: -1, stdout: '' });
+    let child; try { child = spawn(bin, args, { cwd: os.tmpdir(), env: bin === DEV_GH ? { ...env, PATH: process.env.PATH } : env, stdio: ['ignore', 'pipe', 'ignore'], detached: true }); } catch { return resolve({ code: -1, stdout: '' }); }
     let out = ''; let size = 0;
     const timer = timeoutMs ? setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* */ } }, timeoutMs) : null;
     const onAbort = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* */ } };

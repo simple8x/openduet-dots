@@ -370,7 +370,7 @@ test('v5.3.2 E2: root chưa đặt UID: git của engine (snapshot, diff, merge,
   const repo = path.join(d, 'r'); fs.mkdirSync(repo);
   const code = `
     const O=require('./orchestrator');const g=require('./core/git');const {FileTools}=require('./api-agent');const C=require('./core/connectors');
-    const out={};const t=(k,f)=>{try{const v=f();out[k]=v&&v.then?'promise':'ran:'+JSON.stringify(v).slice(0,40)}catch(e){out[k]='threw'}};
+    const out={};const t=(k,f)=>{try{const v=f();out[k]=v&&v.then?(v.catch(()=>{}),'promise'):'ran:'+JSON.stringify(v).slice(0,40)}catch(e){out[k]='threw'}};
     t('snapshot',()=>O.getRepoSnapshot(${JSON.stringify(repo)}));t('isGit',()=>O.isGitRepo(${JSON.stringify(repo)}));
     t('diff',()=>O.getWorkDiff(${JSON.stringify(repo)},'HEAD'));t('merge',()=>O.mergeRun({repoCwd:${JSON.stringify(repo)},branchName:'x',baseBranch:'main',title:'t'}));
     t('cleanup',()=>O.cleanupWorktree({repoCwd:${JSON.stringify(repo)},worktreePath:${JSON.stringify(repo)},branchName:'x',id:'r'}));
@@ -388,7 +388,7 @@ test('v5.3.2 B3 (giả lập dịch vụ, root): repo đã duyệt chỉ đọc;
   const U = String(spawnSync('id', ['-u', 'odtest'], { encoding: 'utf8' }).stdout.trim() || '');
   assert.ok(U, 'cần tài khoản thường odtest để giả lập tài khoản dịch vụ');
   const base = fs.realpathSync(fs.mkdtempSync('/srv/od532-emu-')); fs.chmodSync(base, 0o755);
-  let s = null;
+  let s = null; let rb = null;
   try {
     const canon = path.join(base, 'canon', 'demo'); fs.mkdirSync(canon, { recursive: true });
     G(canon, 'init', '-q'); fs.writeFileSync(path.join(canon, 'a.txt'), 'a\n'); G(canon, 'add', '-A'); G(canon, 'commit', '-qm', 'i');
@@ -438,7 +438,9 @@ exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-
     const probe = spawnSync(outer[0], [...outer.slice(1), '/bin/sh', '-c', `grep -E '^(NoNewPrivs|CapBnd|CapEff)' /proc/self/status; id -u; (echo x >> ${canon}/a.txt) 2>/dev/null && echo CANON-WRITE; (touch /usr/od532) 2>/dev/null && echo USR-WRITE; (touch ${repos}/demo/ok) && echo CLONE-WRITE; rm -f ${repos}/demo/ok`], { encoding: 'utf8' });
     assert.match(probe.stdout, /NoNewPrivs:\s*1/, `môi trường giả lập không chạy: exit ${probe.status} ${probe.stderr}`); assert.match(probe.stdout, /CapBnd:\s*0+\n/); assert.match(probe.stdout, new RegExp(`\\n${U}\\n`));
     assert.ok(!/CANON-WRITE|USR-WRITE/.test(probe.stdout), probe.stdout); assert.match(probe.stdout, /CLONE-WRITE/);
-    s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: `${repos},${workspaces}`, OPENDUET_WORKSPACES_DIR: workspaces, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required', OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '5', OPENDUET_LOGIN_LOCK_SEC: '10', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '10', OPENDUET_RETENTION_DAYS: 'unbounded' } });
+    // v5.5: broker THẬT bằng UID riêng; đích = bản clone của dịch vụ, thuộc broker (nhóm dịch vụ chỉ đọc).
+    rb = await require('../testlib/rootbroker').startRootBroker({ controller: { uid: Number(U), gid: Number(spawnSync('id', ['-g', 'odtest'], { encoding: 'utf8' }).stdout.trim()) }, agentUids: [Number(U)] /* strict: agent cùng UID dịch vụ, tách bằng sandbox (phép thử ranh giới kiểm) */, source: path.join(repos, 'demo') });
+    s = await boot({ dir: app, binOutside: bin, launchPrefix: outer, env: { ...rb.env, OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: `${repos},${workspaces}`, OPENDUET_WORKSPACES_DIR: workspaces, OPENDUET_STRICT_RO_PATHS: bin, OPENDUET_SANDBOX: 'required', OPENDUET_ENV: 'production', OPENDUET_LOGIN_MAX_FAILS: '5', OPENDUET_LOGIN_LOCK_SEC: '10', OPENDUET_CONNECTOR_TIMEOUT_SEC: '30', OPENDUET_STOP_CONFIRM_SEC: '10', OPENDUET_RETENTION_DAYS: 'unbounded' } });
     const sec = await s.req('GET', '/api/state');
     assert.equal(sec.status, 200, sec.text);
     assert.equal(sec.json.security?.sandbox?.verified, true, JSON.stringify(sec.json.security?.sandbox?.check) + s.log.slice(-1200));
@@ -447,11 +449,13 @@ exec setpriv --reuid ${U} --regid ${U} --clear-groups --no-new-privs --bounding-
     const t = await s.wait((await s.say('/work Việc B3 dịch vụ')).json.taskId, ['needs_you', 'failed', 'done']);
     assert.equal(t.question?.kind, 'merge', s.log.slice(-1200) + JSON.stringify(t.updates?.slice(-3)));
     const m = await s.answer(t, 'merge'); assert.equal(m.status, 200, m.text)
-    await until(() => fs.existsSync(path.join(repos, 'demo', 'new.txt')), 'merge vào bản clone');
+    await until(() => fs.existsSync(path.join(rb.target, 'new.txt')), 'merge vào đích broker');
+    assert.equal(fs.statSync(path.join(rb.target, 'new.txt')).uid, rb.uid, 'broker ghi đích');
+    await until(() => fs.existsSync(path.join(repos, 'demo', 'new.txt')), 'đồng bộ bản clone của dịch vụ từ đích broker');
     assert.equal(fs.statSync(path.join(repos, 'demo', 'new.txt')).uid, Number(U), 'do tài khoản dịch vụ ghi');
     assert.equal(snapshot(canon), before, 'repo đã duyệt không đổi')
   } finally {
     // setpriv xoá PDEATHSIG khi đổi uid, nên dừng bwrap ngoài không kéo theo server: diệt mọi tiến trình đang ở trong base.
     for (const pid of fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x))) { try { if (fs.readlinkSync(`/proc/${pid}/cwd`).startsWith(base)) process.kill(Number(pid), 'SIGKILL'); } catch { /* */ } }
-    if (s) await s.kill(); fs.rmSync(base, { recursive: true, force: true }); }
+    if (s) await s.kill(); if (rb) rb.stop(); fs.rmSync(base, { recursive: true, force: true }); }
 });

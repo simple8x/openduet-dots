@@ -18,6 +18,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
+// v5.5 (F2): git của server/launcher là binary đã ghim (root sở hữu), không tìm theo PATH.
+const PINNED_GIT = require('../broker/checks').pinBin([process.env.OPENDUET_GIT_BIN, '/usr/bin/git', '/bin/git'], [0]).bin;
 
 const BASE_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'TZ', 'TMPDIR'];
 const DENY = /(TOKEN|SECRET|PASS|KEY|CRED|AUTH|COOKIE|SESSION|PRIVATE|CERT)/i;
@@ -128,7 +130,15 @@ function normalizePolicy(policy) {
     for (const root of roots) if (inside(r, root) || inside(root, r)) refuse(`Bind ghi chồng lấn workspace root (${r}).`);
     return { path: r, purpose: String(b.purpose).trim() };
   });
-  return { app, data, tmp, home, ro, roots, binds, prot, workspaceDir, workspaceBindings: policy.workspaceBindings || {}, network: policy.network, uid: policy.uid };
+  // v5.5: đích merge của broker (repo thuộc UID broker). Chỉ git của ENGINE thấy (chỉ đọc) để đồng bộ repo làm việc sau merge;
+  // agent và lệnh test KHÔNG thấy (contract A: agent không đọc/ghi repo đích).
+  const brokerTargets = (policy.brokerTargets || []).map((p) => {
+    const r = real(p); if (!r) refuse(`Đích broker không tồn tại: ${p}`);
+    if (inside(r, app) || inside(app, r) || (data && (inside(r, data) || inside(data, r)))) refuse(`Đích broker chồng lấn app/data: ${r}`);
+    for (const root of roots) if (inside(r, root) || inside(root, r)) refuse(`Đích broker chồng lấn workspace root (${r}).`);
+    return r;
+  });
+  return { app, data, tmp, home, ro, roots, binds, prot, workspaceDir, workspaceBindings: policy.workspaceBindings || {}, network: policy.network, uid: policy.uid, brokerTargets };
 }
 
 // v5.3.2 (B1/B2, review độc lập v5.3.1): loại workspace xác định bằng METADATA GIT, không bằng tên thư mục.
@@ -242,7 +252,8 @@ function checkEngineGitConfig(L) {
   if (!st.isFile() || st.nlink !== 1 || st.size > 65536) refuse('Engine git: config không phải file thường độc lập hoặc quá lớn.');
   let raw;
   try {
-    raw = execFileSync('git', ['config', '--no-includes', '--file', config, '--null', '--list'], {
+    if (!PINNED_GIT) throw new Error('không có git đã ghim (root sở hữu)');
+    raw = execFileSync(PINNED_GIT, ['config', '--no-includes', '--file', config, '--null', '--list'], {
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 262144,
       env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
     });
@@ -296,13 +307,18 @@ function buildStrict(argv, policy, env, ctx = {}) {
   for (const r of P.ro) args.push('--ro-bind', r, r);
   // Engine scratches contain indexes across commands. Agents/tests receive a private /tmp, not the shared host scratch.
   if (engineGit) args.push('--bind', P.tmp, P.tmp);
+  if (engineGit) for (const t of P.brokerTargets || []) args.push('--ro-bind', t, t);
   for (const b of P.binds) args.push('--bind', b.path, b.path);
   for (const d of rw) args.push('--bind', d, d);
   for (const d of ro) args.push('--ro-bind', d, d);
   for (const f of roFiles) args.push('--ro-bind', f, f);
   // v5.3.2: gốc sandbox (tmpfs do bwrap dựng) chỉ đọc: không tạo được file "giả" ở chỗ của repo gốc hay bất kỳ đâu ngoài
   // các mount ghi được đã liệt kê.
-  args.push('--remount-ro', '/', '--chdir', L ? L.cwd : '/', '--', ...p.cmd);
+  // v5.5 (F2): lệnh git của engine (đúng tên "git" do server truyền) chạy bằng binary đã ghim, không theo PATH trong sandbox.
+  // Đường dẫn tuyệt đối do agent/lệnh test đưa vào KHÔNG được coi là git của engine (không được quyền ghi .git).
+  if (engineGit && !PINNED_GIT) throw new Error('không có git đã ghim (root sở hữu)');
+  const cmd = engineGit ? [PINNED_GIT, ...p.cmd.slice(1)] : p.cmd;
+  args.push('--remount-ro', '/', '--chdir', L ? L.cwd : '/', '--', ...cmd);
   const mounts = auditMounts(args, P);
   const out = {};
   for (const [k, v] of Object.entries(env)) {
