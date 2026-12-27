@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 import unittest
 
 from orchestra.core import tree
+from orchestra.core.isolation import SandboxRunner
 from tests.helpers import Base, make_remote
 
 def report_command(tests: int = 1, failed: int = 0, skipped: int = 0) -> str:
@@ -188,6 +191,44 @@ class TestCommitExactTree(VerificationBase):
             self.git.workspace_dir(self.ticket_id), ["rev-parse", commit["sha"] + "^{tree}"]
         )["stdout"].strip()
         self.assertEqual(tree_of_commit, self.tree_sha)
+
+
+class TestTheOutputArea(VerificationBase):
+    """The output area belongs to the uid the worker runs as.
+
+    With a real uid range mapping the worker is not root inside the
+    namespace.  If the output area belonged to root the harness could
+    never write its report, every run would end in a hold and nothing
+    would ever be pushed.  The area is only an output area, so it is
+    given to the worker.
+    """
+
+    def test_the_worker_can_write_in_the_output_area(self):
+        runner = self.system.runner
+        outer = runner.outer_uid()
+        workspace = tempfile.mkdtemp(prefix="orchestra-area-ws-")
+        out = tempfile.mkdtemp(prefix="orchestra-area-out-")
+        os.chmod(workspace, 0o755)
+        os.chmod(out, 0o755)
+        try:
+            run = runner.run(
+                phase="probe",
+                workspace=workspace,
+                command=["/bin/sh", "-lc", "printf {} > /out/verdict.json"],
+                out_dir=out,
+                timeout=60,
+            )
+            self.assertEqual(run.exit_code, 0, run.stdout[-400:])
+            written = os.path.join(out, "verdict.json")
+            self.assertTrue(
+                os.path.exists(written),
+                "the worker could not write in the output area",
+            )
+            if os.geteuid() == 0:
+                self.assertEqual(os.stat(written).st_uid, outer)
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
+            shutil.rmtree(out, ignore_errors=True)
 
 
 if __name__ == "__main__":

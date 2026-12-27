@@ -94,12 +94,17 @@ so manifest với manifest của Git. Lệch → HOLD, không test.
 * source: bind `ro` trong kernel namespace (không phải "chạy trong thư mục
   khác") — kiểm chứng bằng cách thử ghi vào source từ trong sandbox;
 * vùng build/output: `/out` riêng, `TMPDIR`/`HOME` trỏ vào đó;
+* **vùng output thuộc uid mà worker chạy**. Khi có uid range mapping
+  thật, worker không phải root trong namespace; nếu `/out` thuộc root thì
+  harness không ghi được report → mọi run kết thúc ở HOLD. Vùng output là
+  nơi ghi, không phải nơi giữ bí mật, nên nó được chuyển sang uid của worker;
 * log, plan, receipt thuộc **control plane**: core đọc/ghi, worker không ghi
   đè được (socket broker, thư mục run ngoài `/out`, file result đọc
   `O_NOFOLLOW`).
 
     Điểm cưỡng chế: core/isolation.py (workspace_mode="ro") + worker::_read_result
     Nghiệm thu:      tests/test_isolation.py::TestReadOnlySource
+                    tests/test_verification.py::TestTheOutputArea
 
 ### B3. Nghiệm thu không chỉ là exit 0
 

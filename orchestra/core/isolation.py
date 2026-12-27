@@ -128,6 +128,29 @@ class SandboxRunner:
         """
         return os.environ.get("ORCHESTRA_ALLOW_UNSANDBOXED", "") == "1"
 
+    def _chown_to_worker(self, path: str) -> None:
+        """Give a directory to the uid the worker runs as.
+
+        With a real uid range mapping the worker is not root inside the
+        namespace, so a directory that belongs to root is not writable for
+        it: the harness could never write its report and every run would
+        end in a hold.  The directory is only an output area, so nothing is
+        lost by giving it away.
+        """
+        if os.geteuid() != 0:
+            return
+        uid_value = self.outer_uid()
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid_value, uid_value)
+                except OSError:
+                    pass
+        try:
+            os.chown(path, uid_value, uid_value)
+        except OSError:
+            pass
+
     def socket_path(self, real_path: str) -> str:
         """Where the worker finds the broker socket."""
         return "/run/broker.sock" if self.will_sandbox() else real_path
@@ -212,6 +235,8 @@ class SandboxRunner:
         os.makedirs(run_dir, exist_ok=True)
         root_dir = os.path.join(run_dir, "root")
         os.makedirs(root_dir, exist_ok=True)
+        # The output area belongs to the uid the worker runs as.
+        self._chown_to_worker(out_dir)
         log_path = os.path.join(run_dir, "run.log")
 
         binds: List[Dict[str, Any]] = []

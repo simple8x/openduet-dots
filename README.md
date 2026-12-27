@@ -57,7 +57,7 @@ ngân sách, xử lý sự cố.
     cd orchestra
     python3 -m orchestra.cli init
     python3 -m orchestra.cli demo            # 5 tin nhắn: 3 cái rác bị bỏ qua, 1 việc thật
-    python3 -m unittest discover -s tests    # 127 test
+    python3 -m unittest discover -s tests    # 128 test
 
     # 4 regression test phải ĐỎ trước khi sửa (chứng minh test bắt đúng lỗi)
     ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions

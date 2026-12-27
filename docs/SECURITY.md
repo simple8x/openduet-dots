@@ -40,6 +40,8 @@ quan và danh sách phần còn thiếu.
 | 28 | Timeout / mất response / crash bị coi là FAIL có thể retry | effect ledger bốn trạng thái: confirmed / not_applied / unknown / partial; timeout và crash là `unknown`, không tự replay | ::test_the_effect_is_unknown_and_not_failed, ::test_the_effect_stays_dispatched_and_becomes_unknown |
 | 29 | Approval bị tiêu rồi nhưng chưa có intent nào trên sổ | consume approval và ghi intent trong MỘT transaction (core/effects.py::begin) | ::test_the_approval_and_the_intent_appear_together |
 | 30 | Recovery đánh dấu tiến trình còn sống là crash | effect có owner + lease + fencing token; recovery chỉ chạm effect lease hết hạn mà owner không còn heartbeat | ::test_an_effect_of_a_live_owner_is_left_alone, ::test_a_late_attempt_may_not_settle_a_settled_effect |
+| 31 | Image deploy không mở được sandbox: thiếu `unshare`/`newuidmap`, và compose drop hết capability nên kernel từ chối user namespace | image cài `util-linux` + `uidmap`; compose thêm `cap_add: SYS_ADMIN` (chỉ để tạo namespace, worker không giữ capability); CI chạy trong container `--privileged` | job `in-docker` của workflow |
+| 32 | Vùng output thuộc root: khi có uid range mapping thật, worker không phải root nên không ghi được report → mọi run kết thúc ở HOLD | vùng output được chuyển sang uid mà worker chạy (`_chown_to_worker`); test hồi quy đỏ-trước/xanh-sau | ::test_the_worker_can_write_in_the_output_area |
 
 ## 2. Mô hình cách ly hiện tại
 
