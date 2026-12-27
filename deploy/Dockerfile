@@ -1,10 +1,20 @@
 # Always-on AI orchestration core.
 # Minimal image: the core is pure Python, the agent needs git and rg.
+#
+# util-linux and uidmap are not optional: the execution boundary is a real
+# kernel sandbox (user, mount, network and pid namespaces).  Without unshare
+# and the uidmap helper the sandbox cannot be opened at all and every run
+# fails closed, which means the service cannot work.
 FROM python:3.11-slim AS base
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ripgrep ca-certificates curl \
+ && apt-get install -y --no-install-recommends git ripgrep ca-certificates curl util-linux uidmap \
  && rm -rf /var/lib/apt/lists/*
+
+# The uid range mapping needs the ranges of the caller in these files.
+# The service itself runs as a normal user and maps a single uid; the root
+# entry is what lets the ci container exercise the full range.
+RUN printf 'root:0:65536\n' >> /etc/subuid && printf 'root:0:65536\n' >> /etc/subgid
 
 RUN useradd --create-home --uid 10001 orchestra
 WORKDIR /app

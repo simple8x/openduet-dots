@@ -6,6 +6,13 @@
 #
 # The data directory holds the SQLite database, the git workspaces of the
 # workers, the research cache and the sent messages.  Back it up.
+#
+# The sandbox is a real kernel sandbox: the service opens user, mount,
+# network and pid namespaces for every run.  Opening a user namespace
+# inside a container needs CAP_SYS_ADMIN, otherwise the kernel refuses it
+# and every task fails closed.  The capability is needed to create the
+# namespaces; the worker itself never keeps it, it runs inside its own
+# namespace with the capabilities dropped.
 
 services:
   orchestra:
@@ -26,6 +33,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      # the kernel refuses to open a user namespace without this one
+      - SYS_ADMIN
     read_only: false
     tmpfs:
       - /tmp:size=256m
