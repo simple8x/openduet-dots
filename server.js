@@ -249,6 +249,7 @@ const idem = new IdemStore(state.idem, flushState);
 // Ranh giới Dừng tất cả: paused + thế hệ (stopGen). Mọi việc nền/hiệu ứng mang thế hệ lúc bắt đầu; khác thế hệ là bỏ.
 const isPaused = () => state.paused;
 const epoch = () => state.stopGen;
+engine.setStopEpochSource(epoch); // v5.5.1: permit cũ hơn lần Dừng tất cả bị broker từ chối
 // v5.2 (P0): repo không tin cậy chỉ chạy ở hồ sơ strict khi phép tự kiểm lúc khởi động đạt hết (SANDBOX_CHECK.verified).
 // "sandbox.active" (bwrap chạy được) KHÔNG đủ. Repo cũ chưa có trường trust: coi là không tin cậy.
 // v5.3 (P0): thêm 3 điều kiện. (1) mạng none: code repo không có mạng. (2) mọi vai (planner/coder/reviewer) dùng agent
@@ -677,11 +678,14 @@ async function doStopAll() {
   broadcast('paused', { paused: true, stopping: true });
   const checkin = proactive.abort();
   ciWatch?.cancel(); // v5.4.1: huỷ lệnh broker CI đang chạy
+  // v5.5.1: thu hồi ở broker mọi permit cũ hơn lần dừng này (kể cả permit đã nhận, chưa tới bước không đảo ngược).
+  let revoke = null;
+  const revoking = engine.revokeBrokerPermits(state.stopGen).then((x) => { revoke = x; });
   const stopped = worker.stopAll(state.tasks);
   flushState();
   journal.append({ type: 'stop_all', by: 'user', count: stopped.length });
   const deadline = STOP_CONFIRM_SEC ? Date.now() + STOP_CONFIRM_SEC * 1000 : null;
-  const r = await worker.confirmStopped(state.tasks, { timeoutMs: STOP_CONFIRM_SEC ? STOP_CONFIRM_SEC * 1000 : null, extra: [checkin, ciWatch ? ciWatch.idle() : null].filter(Boolean) });
+  const r = await worker.confirmStopped(state.tasks, { timeoutMs: STOP_CONFIRM_SEC ? STOP_CONFIRM_SEC * 1000 : null, extra: [revoking, checkin, ciWatch ? ciWatch.idle() : null].filter(Boolean) });
   flushState();
   const unconfirmed = (pending, why, extra = {}) => {
     journal.append({ type: 'stop_all', code: 'stop_unconfirmed', count: pending.length });
@@ -689,6 +693,7 @@ async function doStopAll() {
     return { status: 504, body: { error: 'Chưa xác nhận được mọi tiến trình đã thoát.', code: 'stop_unconfirmed', pending, why, paused: true, ...extra } };
   };
   if (!r.ok) return unconfirmed(r.pending, r.why);
+  if (!revoke?.ok) return unconfirmed([], 'broker_epoch_unconfirmed', { broker: revoke?.code || null });
   // v5.3 (P0): kiểm độc lập với sổ sách engine. Tiến trình mang nhãn của lần chạy này hoặc nằm trong pid namespace của
   // sandbox mà vẫn sống (vd đã setsid và đóng stdio) bị SIGKILL; chỉ trả 200 khi quét lại không còn tiến trình nào.
   let strayKilled = 0;
@@ -834,6 +839,10 @@ async function startServer() {
     journal.append({ type: 'sandbox_check', decision: SANDBOX_CHECK.verified ? 'verified' : 'failed', code: SANDBOX_CHECK.error ? 'probe_error' : null });
     if (RUN_MODE === 'production' && !SANDBOX_CHECK.verified) throw new Error(`Strict production: tự kiểm cách ly không đạt: ${SANDBOX_CHECK.error || SANDBOX_CHECK.failed?.join(', ')}`);
   }
+  // v5.5.1: broker giữ mức thu hồi bền. state.json mất hoặc khôi phục từ bản cũ -> stopGen thấp hơn, mọi permit MỚI sẽ bị từ
+  // chối mãi: nâng stopGen theo broker (lần duyệt cũ vẫn mang epoch cũ nên vẫn bị từ chối).
+  const floor = await engine.brokerStopFloor();
+  if (floor !== null && floor > state.stopGen) { state.stopGen = floor; flushState(); journal.append({ type: 'stop_all', code: 'epoch_adopted', count: floor }); }
   server.listen(PORT, HOST, onListen);
   // v5.4: sau khởi động lại, việc con đang chờ phụ thuộc được đánh giá lại (việc đã dừng/không rõ kết quả không tự chạy lại).
   goals.tick();

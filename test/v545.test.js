@@ -104,11 +104,18 @@ test('v5.4.5 L1 fencing: kết quả của dispatch cũ không ghi đè sổ khi
   assert.equal(b.settle(w.task, cur, 'UNKNOWN', { state: 'NOT_APPLIED' }), true);
 });
 
-test('v5.4.5 L2 partial: push thật xong, gh lỗi, đối soát thấy đã push nhưng chưa có PR -> PARTIAL giữ receipt push (không NOT_APPLIED); duyệt mới chỉ tạo PR, không push lại', async () => {
-  const gh = fakeGh(); gh.mode('fail');
+// v5.5.1: broker chết ngay sau receipt push, trước khi gọi gh -> đường duy nhất còn ra PARTIAL (chứng minh chưa tạo PR).
+async function pushedNoCreate(w) {
+  const dev = require('../core/broker-client').client().dev;
+  dev.setFault({ crashAt: 'after_push_receipt' });
+  try { await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' }); } finally { dev.setFault({}); dev.restart(); }
+}
+
+test('v5.4.5 L2 partial: push thật xong, chưa hề gọi gh, đối soát thấy đã push nhưng chưa có PR -> PARTIAL giữ receipt push (không NOT_APPLIED); duyệt mới chỉ tạo PR, không push lại', async () => {
+  const gh = fakeGh(); gh.mode('ok');
   const w = world(); const bare = ghRemote(w.repo);
   w.worker.askMerge(w.task);
-  await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
+  await pushedNoCreate(w);
   assert.equal(remoteRef(bare, `refs/heads/${w.run.branchName}`), w.run.reviewedCommit, 'đã push thật');
   assert.equal(w.task.effect.state, 'UNKNOWN');
   gh.mode('ok');
@@ -276,11 +283,10 @@ test('v5.4.5 L4c goal cha đã dừng: một con đã merge (CONFIRMED), một c
 });
 
 test('v5.4.5 L8 PARTIAL: lớp effect() tự từ chối merge (không chỉ dựa vào câu hỏi): partial_effect, không chạm Git', async () => {
-  const gh = fakeGh(); gh.mode('fail');
+  const gh = fakeGh(); gh.mode('ok');
   const w = world(); ghRemote(w.repo);
   w.worker.askMerge(w.task);
-  await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
-  gh.mode('ok');
+  await pushedNoCreate(w);
   assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL');
   const q = w.task.question; const before = git(w.repo, 'rev-parse', 'main');
   const r = await w.worker.effect(w.task, 'merge', { tree: q.tree, targetHead: q.targetHead || git(w.repo, 'rev-parse', 'main'), evidenceId: q.evidenceId, binding: q.binding }, 'user');

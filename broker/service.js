@@ -247,7 +247,7 @@ function prIdentity(pr, { repo, base, head, sha }) {
   if (pr.headRefOid !== sha) why.push('headSha');
   if (pr.isCrossRepository !== false) why.push('crossRepo');
   const owner = pr.headRepositoryOwner?.login; const name = pr.headRepository?.name;
-  if (owner && name && !sameRepo(repo.split('/').slice(-2).join('/'), `${owner}/${name}`)) why.push('headRepo');
+  if (!owner || !name || !sameRepo(repo.split('/').slice(-2).join('/'), `${owner}/${name}`)) why.push('headRepo');
   return { ok: why.length === 0, why, receipt: { repo, number: Number(pr.number), url: pr.url, base: pr.baseRefName, head: pr.headRefName, headSha: pr.headRefOid, state: pr.state || null } };
 }
 function ghBin(e) { return (TEST && e.devGh) || BIN.gh; }
@@ -275,6 +275,13 @@ async function findPr(e) {
 
 // ---------- thực thi ----------
 const view = (e) => { const o = { ...e }; delete o.child; return o; };
+// v5.5.1: thu hồi (Dừng tất cả -> epoch) và hạn được kiểm LẠI ngay trước MỖI bước không đảo ngược (update-ref, push, tạo PR),
+// không chỉ lúc nhận permit. Gọi đồng bộ: giữa lần kiểm này và lệnh có tác động không có `await`, nên yêu cầu `epoch` không xen được.
+function fenced(e) {
+  if (e.epoch < L.minEpoch) return { code: 'permit_revoked', error: 'permit thuộc epoch đã thu hồi (Dừng tất cả)' };
+  if (!(e.exp > Date.now())) return { code: 'permit_expired', error: 'permit hết hạn' };
+  return null;
+}
 async function runMerge(e, store) {
   const T = e.target.path; const ref = `refs/heads/${e.baseBranch}`;
   const g = (args) => gitSync(args, { cwd: T });
@@ -299,8 +306,12 @@ async function runMerge(e, store) {
   const M = g(['-c', 'user.name=openduet', '-c', 'user.email=openduet@localhost', 'commit-tree', tree, '-p', e.baseSha, '-p', e.head, '-m', e.message || `Merge ${e.head.slice(0, 12)}`]);
   if (!bare) { try { g(['read-tree', '-n', '-m', '-u', e.baseSha, M]); } catch { return refuse('repo_dirty', 'cây làm việc của repo đích không cập nhật được'); } }
   checkpoint('before_merge_dispatch');
+  const stale = fenced(e);
+  if (stale) return refuse(stale.code, stale.error);
   settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'merge', prepared: M, dispatchedAt: new Date().toISOString() });
   checkpoint('after_merge_dispatch');
+  const mergeFence = fenced(e);
+  if (mergeFence) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: mergeFence.code, error: mergeFence.error });
   try { g(['-c', 'core.logAllRefUpdates=always', 'update-ref', '-m', `openduet-broker ${e.id}`, ref, M, e.baseSha]); } catch {
     return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: 'cas_failed', error: 'nhánh đích không còn ở commit gốc (CAS từ chối); không đổi gì' });
   }
@@ -313,28 +324,47 @@ async function runMerge(e, store) {
   if (!bare) { try { g(['read-tree', '-m', '-u', e.baseSha, M]); } catch { synced = false; } }
   settle(e, 'DISPATCHED', { state: 'CONFIRMED', result: { commit: M, worktreeSynced: synced } });
 }
+// A new permit cannot resurrect a prior PARTIAL receipt after this logical
+// PR was already dispatched. This check is across all historical effects,
+// not just the carriedFrom row; UNKNOWN is also protected by target locks.
+function prAlreadyDispatched(e) {
+  return Object.values(L.effects).some((o) => o.id !== e.id &&
+    o.target?.id === e.target?.id && o.branch === e.branch &&
+    o.baseBranch === e.baseBranch && o.head === e.head &&
+    (o.prCreate === 'dispatched' || Boolean(o.receipts?.pr) ||
+      (o.prCreate !== 'not_dispatched' && o.phase === 'pr' && ['DISPATCHED','UNKNOWN','CONFIRMED'].includes(o.state))));
+}
 async function runPr(e, store) {
   const t = e.target; const ref = `refs/heads/${e.branch}`;
   setDest(store, t.url);
   let remoteBase;
   try { remoteBase = await lsRemote(e, store, `refs/heads/${e.baseBranch}`); } catch (err) { return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'pr_base_unverified', error: `không đọc được remote đã duyệt: ${err.message}` }); }
   if (remoteBase !== e.baseSha) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'pr_base_unverified', error: `nhánh ${e.baseBranch} trên remote khác commit gốc đã duyệt; không push` });
+  if (prAlreadyDispatched(e)) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'pr_already_dispatched', error: 'sổ broker đã ghi một lần tạo PR cho đúng đích/nhánh/commit; không gửi lại' });
   if (e.action === 'pr_only') {
     // Tiếp tục từ PARTIAL: chỉ dựa receipt push TRONG SỔ BROKER (đích + head + nhánh + repo), không dựa dữ liệu controller gửi.
     const src = L.effects[e.carriedFrom];
     const rc = src && src.receipts && src.receipts.push;
-    if (!rc || rc.target !== t.id || rc.sha !== e.head || rc.branch !== e.branch || !sameRepo(rc.repo, t.repo)) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'partial_receipt_mismatch', error: 'receipt push không khớp đích/commit/nhánh/repo đã duyệt; không push lại' });
+    if (!src || src.state !== 'PARTIAL' || !rc || rc.target !== t.id || rc.sha !== e.head || rc.branch !== e.branch || !sameRepo(rc.repo, t.repo) || src.baseBranch !== e.baseBranch || src.baseSha !== e.baseSha || src.tree !== e.tree) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'partial_receipt_mismatch', error: 'receipt push không khớp đích/commit/nhánh/repo đã duyệt; không push lại' });
     let cur; try { cur = await lsRemote(e, store, ref); } catch { cur = undefined; }
     if (cur !== e.head) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'partial_ref_changed', error: 'nhánh đã push trước đó không còn đúng trên remote; không push lại (push lại cần duyệt riêng)' });
-    settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'pr', dispatchedAt: new Date().toISOString(), receipts: { ...e.receipts, push: { ...rc, carried: true, reused: true, effectId: e.carriedFrom } } });
+    // v5.5.1: chỉ tạo lại PR khi sổ CHỨNG MINH lần trước chưa hề gọi `gh pr create` (sổ cũ không có dấu này: từ chối).
+    if (src.prCreate !== 'not_dispatched') return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: 'pr_unproven', error: 'lần trước đã (hoặc có thể đã) gọi tạo PR; không tạo lại' });
+    const stale = fenced(e);
+    if (stale) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: stale.code, error: stale.error });
+    settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'pr', prCreate: 'not_dispatched', dispatchedAt: new Date().toISOString(), receipts: { ...e.receipts, push: { ...rc, carried: true, reused: true, effectId: e.carriedFrom } } });
   } else {
     checkpoint('before_push_dispatch');
-    settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'push', dispatchedAt: new Date().toISOString() });
+    const stale = fenced(e);
+    if (stale) return settle(e, 'INTENT', { state: 'NOT_APPLIED', code: stale.code, error: stale.error });
+    settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'push', prCreate: 'not_dispatched', dispatchedAt: new Date().toISOString() });
     checkpoint('after_push_dispatch');
+    const pushFence = fenced(e);
+    if (pushFence) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: pushFence.code, error: pushFence.error });
     const r = await tracked(e, BIN.git, [...FLAGS, `--git-dir=${store}`, 'push', '--porcelain', 'dest', `${e.head}:${ref}`], { cwd: store, envv: env() });
     checkpoint('after_push');
     const line = r.stdout.split('\n').find((l) => l.includes(`\t${e.head}:${ref}\t`) || l.includes(`:${ref}\t`));
-    if (r.code !== 0 && line && line.startsWith('!')) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: 'push_rejected', error: `remote từ chối push: ${scrub(line)}` });
+    if (r.code !== 0 && line && line.startsWith('!') && line.includes('[remote rejected]')) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: 'push_rejected', error: `remote từ chối push: ${scrub(line)}` });
     let now; try { now = await lsRemote(e, store, ref); } catch { now = undefined; }
     if (now !== e.head) return settle(e, 'DISPATCHED', { state: 'UNKNOWN', code: 'push_unknown', error: `push ${r.code === 0 ? 'báo xong' : 'lỗi'} nhưng nhánh trên remote ${now === undefined ? 'không đọc được' : 'không trỏ đúng commit'}; không tự làm lại` });
     const receipt = { target: t.id, repo: t.repo, branch: e.branch, sha: e.head, effectId: e.id, at: new Date().toISOString() };
@@ -345,6 +375,13 @@ async function runPr(e, store) {
     checkpoint('after_push_receipt');
   }
   const body = e.body || ''; let out;
+  // v5.5.1: thu hồi/hết hạn giữa push và tạo PR: không gọi gh. Push đã xảy ra -> PARTIAL, giữ receipt; tạo PR cần duyệt mới.
+  const stale = fenced(e);
+  if (stale) return settle(e, 'DISPATCHED', { state: 'PARTIAL', code: stale.code, error: `đã push, chưa tạo PR: ${stale.error}` });
+  // Ghi bền TRƯỚC khi gọi: từ đây danh sách PR rỗng không còn chứng minh được là chưa tạo PR.
+  settle(e, 'DISPATCHED', { prCreate: 'dispatched' });
+  const prFence = fenced(e);
+  if (prFence) return settle(e, 'DISPATCHED', { state: 'PARTIAL', prCreate: 'not_dispatched', code: prFence.code, error: prFence.error });
   // gh tạo PR lỗi: PR có thể đã được tạo phía remote (danh sách PR có thể trễ) -> UNKNOWN, giữ receipt push; Đối soát đo sau.
   try { out = await gh(e, ['pr', 'create', '--repo', t.repo, '--head', e.branch, '--base', e.baseBranch, '--title', e.title || e.branch, '--body', body], t); } catch (err) {
     return settle(e, 'DISPATCHED', { state: 'UNKNOWN', code: 'pr_unknown', error: `đã push; tạo PR lỗi, kết quả không rõ: ${err.message}` });
@@ -394,8 +431,10 @@ async function reconcile(e) {
     const f = await findPr(e);
     facts.pr = f.pr ? 'found' : f.pr === '' ? 'none' : f.mismatch ? 'mismatch' : 'unknown';
     if (f.pr) return settle(e, 'UNKNOWN', { state: 'CONFIRMED', receipts: { ...e.receipts, pr: f.pr }, result: { url: f.pr.url }, facts });
-    if (f.pr === '') return settle(e, 'UNKNOWN', { state: 'PARTIAL', receipts: e.receipts, facts });
-    return settle(e, 'UNKNOWN', { receipts: e.receipts, facts, code: f.mismatch ? 'pr_identity_mismatch' : 'pr_unknown' });
+    // v5.5.1: PARTIAL (được phép tạo PR lại) chỉ khi sổ chứng minh chưa gọi `gh pr create`. Đã gọi mà danh sách rỗng có thể chỉ là
+    // chưa thấy (nhất quán cuối cùng): giữ UNKNOWN, giữ khoá đích; đối soát lại sau.
+    if (f.pr === '' && e.prCreate === 'not_dispatched') return settle(e, 'UNKNOWN', { state: 'PARTIAL', receipts: e.receipts, facts });
+    return settle(e, 'UNKNOWN', { receipts: e.receipts, facts, code: f.mismatch ? 'pr_identity_mismatch' : f.pr === '' ? 'pr_unproven' : 'pr_unknown' });
   } finally { fs.rmSync(store, { recursive: true, force: true }); }
 }
 
@@ -462,7 +501,9 @@ function dispatchOp(req, send, setSession) {
   }
   if (req.op === 'epoch') {
     if (!Number.isSafeInteger(b.min) || b.min < 0) return send({ ok: false, code: 'bad_request' });
-    if (b.min > L.minEpoch) { const prev = L.minEpoch; L.minEpoch = b.min; try { save(); } catch (err) { L.minEpoch = prev; return send({ ok: false, code: 'broker_ledger_write_failed', error: err.message }); } }
+    // v5.5.1: luôn ghi đĩa trước khi báo xong; ghi lỗi thì VẪN giữ mức mới trong bộ nhớ (chặt hơn) và báo lỗi (chưa bền).
+    if (b.min > L.minEpoch) L.minEpoch = b.min;
+    try { save(); } catch (err) { return send({ ok: false, code: 'broker_ledger_write_failed', error: err.message }); }
     return send({ ok: true, minEpoch: L.minEpoch });
   }
   if (req.op === 'reconcile') {
@@ -475,7 +516,7 @@ function dispatchOp(req, send, setSession) {
     const p = b.permit;
     const a = admit(p, req);
     if (a.code) return send({ ok: false, code: a.code, error: a.error });
-    const e = { id: p.effectId, permitId: p.id, action: p.action, target: a.target, baseBranch: p.baseBranch, baseSha: p.baseSha, branch: p.branch || null, head: p.head, tree: p.tree, evidenceId: p.evidenceId || null, epoch: p.epoch, carriedFrom: p.carriedFrom || null, title: p.title || null, body: p.body || null, message: p.message || null, state: 'INTENT', receipts: {}, at: new Date().toISOString() };
+    const e = { id: p.effectId, permitId: p.id, action: p.action, target: a.target, baseBranch: p.baseBranch, baseSha: p.baseSha, branch: p.branch || null, head: p.head, tree: p.tree, evidenceId: p.evidenceId || null, epoch: p.epoch, exp: p.exp, carriedFrom: p.carriedFrom || null, title: p.title || null, body: p.body || null, message: p.message || null, state: 'INTENT', receipts: {}, at: new Date().toISOString() };
     if (TEST && b.devGh) e.devGh = b.devGh;
     // Dùng permit: ghi bền TRƯỚC mọi thứ khác (đồng bộ: không xen với cancel/execute khác).
     L.consumed[p.id] = p.effectId; L.effects[e.id] = e;

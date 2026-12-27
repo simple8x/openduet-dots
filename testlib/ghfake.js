@@ -48,7 +48,8 @@ const oid = (repo, head) => (sh(['ls-remote', urlOf(repo), 'refs/heads/' + head]
 const view = (c) => ({ url: c.url, number: c.number, state: 'OPEN', baseRefName: mode === 'wrongbase' ? 'other' : c.base, headRefName: c.head, headRefOid: mode === 'wronghead' ? '0'.repeat(40) : oid(c.repo, c.head), isCrossRepository: false, headRepository: { name: c.repo.split('/').slice(-1)[0] }, headRepositoryOwner: { login: c.repo.split('/').slice(-2)[0] } });
 if (a[0] === 'pr' && a[1] === 'list') {
   if (fs.existsSync(path.join(D, 'listfail'))) { console.error('gh: list lỗi giả'); process.exit(1); }
-  process.stdout.write(JSON.stringify(prs.filter((p) => same(p.repo, target) && p.head === opt('--head')).map(view))); process.exit(0);
+  const hidden = fs.existsSync(path.join(D, 'listhide')); // PR đã tạo nhưng danh sách chưa thấy (nhất quán cuối cùng)
+  process.stdout.write(JSON.stringify(prs.filter((p) => !hidden && same(p.repo, target) && p.head === opt('--head')).map(view))); process.exit(0);
 }
 if (a[0] === 'pr' && a[1] === 'view') {
   const p = prs.find((x) => same(x.repo, target) && (x.url === a[2] || String(x.number) === a[2]));
@@ -84,6 +85,7 @@ function fakeGh(prefix = 'od-gh-') {
     waiting: () => fs.existsSync(f('waiting')),
     grandchild: () => { try { return Number(fs.readFileSync(f('grandchild'), 'utf8')); } catch { return 0; } },
     listFail: (on) => (on ? fs.writeFileSync(f('listfail'), '1') : fs.rmSync(f('listfail'), { force: true })),
+    listHide: (on) => (on ? fs.writeFileSync(f('listhide'), '1') : fs.rmSync(f('listhide'), { force: true })),
     calls, creates: () => calls().split('ARGS: ').filter((b) => b.startsWith('pr create')),
     prs: () => (fs.existsSync(f('prs.json')) ? JSON.parse(fs.readFileSync(f('prs.json'), 'utf8')) : []),
     // Thêm sẵn một PR (vd PR đã được tạo dù gh báo lỗi). repo: "owner/name" như gh dùng.

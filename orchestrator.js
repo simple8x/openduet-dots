@@ -388,40 +388,87 @@ function makeTestSnapshot(run) {
   const { entries, blobs } = gitObjects(run, commit);
   const root = fs.mkdtempSync(path.join(path.dirname(run.worktreePath), `.test-${run.id}-`));
   const src = path.join(root, 'src'); const build = path.join(root, 'build');
+  try {
   fs.mkdirSync(src, { mode: 0o755 }); fs.mkdirSync(build); fs.chmodSync(build, 0o777); fs.chmodSync(root, 0o755);
   for (const e of entries) {
     if (e.path.split('/').some((x) => x === '..' || x === '.git' || !x)) throw new Error(`Đường dẫn lạ trong cây: ${e.path}`);
     const dest = path.join(src, e.path);
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o755 });
-    if (e.type === 'commit') { fs.mkdirSync(dest, { recursive: true }); continue; } // submodule: thư mục rỗng
+    if (e.type === 'commit') throw new Error('submodule chưa có snapshot bất biến: ' + e.path);
     const data = blobs.get(e.sha);
     if (e.mode === '120000') fs.symlinkSync(data.toString('utf8'), dest);
     else fs.writeFileSync(dest, data, { mode: e.mode === '100755' ? 0o555 : 0o444 });
   }
-  const ignored = (tryGit(run.worktreePath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']) || '').split('\0').filter(Boolean);
-  for (const raw of ignored) {
-    const rel = raw.replace(/\/+$/, '');
-    if (!rel || rel.split('/').includes('..') || path.isAbsolute(rel)) continue;
-    const link = path.join(src, rel);
-    if (!fs.existsSync(path.dirname(link)) || fs.existsSync(link)) continue;
-    try { fs.symlinkSync(path.join(run.worktreePath, rel), link); } catch { /* không nối được: test thiếu phụ thuộc thì tự lỗi */ }
-  }
+  // v5.5.1: input bị ignore được SAO CHÉP (không nối symlink sống), byte sao chép cũng là byte được băm (deps).
+  const copied = new Map();
+  const deps = copyDependencies(run, src, copied);
+  assertLinksInside(src);
   chmodTree(src, (m) => m & ~0o222); // phòng thủ thêm; cưỡng chế thật là mount chỉ đọc trong sandbox
   const algo = String(tree).length === 64 ? 'sha256' : 'sha1';
   const prefix = path.relative(run.worktreePath, run.workCwd || run.worktreePath);
-  return { root, src, build, cwd: prefix && !prefix.startsWith('..') ? path.join(src, prefix) : src, tree, commit, entries, algo };
+  return { root, src, build, cwd: prefix && !prefix.startsWith('..') ? path.join(src, prefix) : src, tree, commit, entries, algo, deps, copied };
+  } catch (err) { dropTestSnapshot({ root }); throw err; }
+}
+// Sao chép mọi input bị ignore vào snapshot; trả về digest CÙNG ĐỊNH DẠNG với dependencyDigest, tính trên đúng byte đã ghi.
+// Lỗi bất kỳ (đọc không được, loại file lạ, symlink hỏng hay ra ngoài worktree) -> ném: không dựng snapshot.
+function snapshotPlainParent(src, rel) {
+  let current = src;
+  for (const component of path.posix.dirname(rel).split('/').filter((v) => v !== '.')) {
+    current = path.join(current, component);
+    try { fs.mkdirSync(current, { mode: 0o755 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    const st = fs.lstatSync(current);
+    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('snapshot parent không phải thư mục thật: ' + rel);
+  }
+}
+function copyDependencies(run, src, copied) {
+  const root = fs.realpathSync(run.worktreePath);
+  const h = crypto.createHash('sha256');
+  const ignored = ignoredInputs(run);
+  for (const rel of ignored) {
+    if (rel.split('/').includes('..') || path.isAbsolute(rel)) throw new Error(`đường dẫn lạ: ${rel}`);
+    snapshotPlainParent(src, rel);
+    hashEntry(h, path.join(run.worktreePath, rel), rel, root, new Set(), 0, { src, copied });
+  }
+  return ignored.length ? h.digest('hex') : 'none';
+}
+// Mọi symlink trong snapshot (đã track hay sao chép) phải là liên kết tương đối và giải ra một đích CÓ THẬT bên trong snapshot.
+function assertLinksInside(src) {
+  const top = fs.realpathSync(src);
+  const walk = (dir) => {
+    for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, d.name);
+      if (d.isDirectory()) { walk(p); continue; }
+      if (!d.isSymbolicLink()) continue;
+      let real = null;
+      try { if (!path.isAbsolute(fs.readlinkSync(p))) real = fs.realpathSync(p); } catch { /* hỏng/vòng lặp */ }
+      if (real !== top && !(real && real.startsWith(`${top}${path.sep}`))) throw new Error(`symlink ra ngoài snapshot không được hỗ trợ: ${path.relative(src, p)}`);
+    }
+  };
+  walk(top);
 }
 // Snapshot y hệt cây đã test: đúng tập đường dẫn của cây (cộng symlink phụ thuộc bị ignore), đúng nội dung và kiểu file.
 function snapshotUnchanged(run, snap) {
   try {
     const want = new Map(snap.entries.map((e) => [e.path, e]));
     const seen = new Set();
+    const dirs = new Set();
+    for (const r of [...want.keys(), ...snap.copied.keys()]) {
+      for (let parent = path.posix.dirname(r); parent !== '.'; parent = path.posix.dirname(parent)) dirs.add(parent);
+    }
+    for (const [r, c] of snap.copied) if (c.dir) dirs.add(r);
     const walk = (dir, rel) => {
       for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
         const r = rel ? `${rel}/${d.name}` : d.name; const p = path.join(dir, d.name);
         const e = want.get(r);
-        if (d.isDirectory()) { if (e && e.type !== 'commit') return false; if (!e && walk(p, r) === false) return false; continue; }
-        if (!e) { if (d.isSymbolicLink() && fs.readlinkSync(p).startsWith(run.worktreePath + path.sep)) continue; return false; }
+        const c = snap.copied.get(r);
+        if (d.isDirectory()) { if (e || !dirs.has(r) || (c && !c.dir)) return false; if (c) seen.add(r); if (walk(p, r) === false) return false; continue; }
+        if (!e) {
+          if (!c) return false;
+          seen.add(r);
+          if (c.link !== undefined) { if (!d.isSymbolicLink() || fs.readlinkSync(p) !== c.link) return false; continue; }
+          if (!d.isFile() || crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') !== c.sha || ((fs.statSync(p).mode & 0o111) !== 0) !== c.exec) return false;
+          continue;
+        }
         seen.add(r);
         if (e.mode === '120000') { if (!d.isSymbolicLink() || blobHash(snap.algo, Buffer.from(fs.readlinkSync(p))) !== e.sha) return false; continue; }
         if (!d.isFile() || blobHash(snap.algo, fs.readFileSync(p)) !== e.sha) return false;
@@ -430,7 +477,7 @@ function snapshotUnchanged(run, snap) {
       return true;
     };
     if (walk(snap.src, '') === false) return false;
-    return snap.entries.every((e) => e.type === 'commit' || seen.has(e.path));
+    return snap.entries.every((e) => seen.has(e.path)) && [...snap.copied.keys()].every((r) => seen.has(r));
   } catch { return false; }
 }
 function dropTestSnapshot(snap) {
@@ -622,6 +669,12 @@ function brokerOutcome(res) {
   throw effErr(e.error || 'Kết quả tác động không rõ.', e.code || 'effect_unknown', 'unknown', { receipts, phase: e.phase || null });
 }
 async function sendPermit(bc, permit, pack) {
+  // v5.5.1: broker có thể đã lỡ lần Dừng tất cả (khởi động lại, mất kết nối): đẩy mức bền trước mỗi permit; không được thì không gửi.
+  const min = stopEpochSource();
+  if (min > 0) {
+    const r = await revokeBrokerPermits(min);
+    if (!r.ok) throw effErr(`Không xác nhận được broker đã nhận lần Dừng tất cả (${r.code}); không gửi permit.`, 'broker_epoch_unconfirmed', false);
+  }
   try { return await bc.execute(permit, pack); } catch (err) {
     if (err.code === 'broker_unreachable' || err.code === 'pack_send_failed') throw effErr(err.message, err.code, false);
     throw effErr(`${err.message}; tác động có thể đang chạy ở broker`, 'broker_disconnected', 'unknown');
@@ -629,7 +682,24 @@ async function sendPermit(bc, permit, pack) {
 }
 function pendingOf(run) {
   const p = run.pendingEffect || {};
-  return { effectId: p.id || `eff_${crypto.randomBytes(6).toString('hex')}`, permitId: p.permitId || crypto.randomBytes(12).toString('hex') };
+  // v5.5.1: permit mang epoch của LẦN DUYỆT. Không có epoch -> 0: bị từ chối ngay khi đã từng Dừng tất cả (fail closed).
+  return { effectId: p.id || `eff_${crypto.randomBytes(6).toString('hex')}`, permitId: p.permitId || crypto.randomBytes(12).toString('hex'), epoch: Number.isSafeInteger(p.epoch) ? p.epoch : 0 };
+}
+// v5.5.1: Dừng tất cả -> broker. Server khai nguồn epoch bền (state.stopGen).
+let stopEpochSource = () => 0;
+const setStopEpochSource = (fn) => { stopEpochSource = fn; };
+// Mức thu hồi broker đang giữ; null khi không hỏi được (khi đó permit cũ vẫn bị broker từ chối: fail closed).
+async function brokerStopFloor() {
+  try { const h = await BC.client().hello(); return h.ok && Number.isSafeInteger(h.minEpoch) ? h.minEpoch : null; } catch { return null; }
+}
+// Đẩy mức thu hồi tới broker. ok chỉ khi broker xác nhận đã ghi bền, hoặc không hề cấu hình broker (không permit nào gửi được).
+async function revokeBrokerPermits(epoch) {
+  let bc;
+  try { bc = BC.client(); } catch (err) {
+    const none = err.code === 'broker_dev_refused' || (err.code === 'broker_unconfigured' && !(process.env.OPENDUET_BROKER_SOCKET && process.env.OPENDUET_BROKER_KEY_FILE));
+    return none ? { ok: true } : { ok: false, code: err.code || 'broker_unreachable' };
+  }
+  try { const r = await bc.raiseEpoch(epoch); return r.ok && r.minEpoch >= epoch ? { ok: true } : { ok: false, code: r.code || 'broker_error' }; } catch (err) { return { ok: false, code: err.code || 'broker_unreachable' }; }
 }
 // Sau merge vào đích riêng của broker: đưa nhánh đích của repo làm việc lên commit merge (chỉ khi còn ở commit gốc).
 function syncFromTarget(run, target, m) {
@@ -655,10 +725,10 @@ async function mergeRun(run, binding = null) {
   let sha;
   try { sha = verifyPinned(run); } catch (err) { throw Object.assign(err, { applied: false }); }
   const bc = await brokerReady(run);
-  const { effectId, permitId } = pendingOf(run);
+  const { effectId, permitId, epoch } = pendingOf(run);
   let permit;
   try {
-    permit = { ...bc.permit({ effectId, action: 'merge', target: { kind: 'local', path: bind.target }, baseBranch: run.baseBranch, baseSha: run.baseSha, head: sha, tree: run.reviewedTree, evidenceId: run.evidence?.id || null, message: `Merge ${branchName} @ ${sha.slice(0, 12)}: ${String(title || '').slice(0, 200)}` }), id: permitId };
+    permit = { ...bc.permit({ effectId, epoch, action: 'merge', target: { kind: 'local', path: bind.target }, baseBranch: run.baseBranch, baseSha: run.baseSha, head: sha, tree: run.reviewedTree, evidenceId: run.evidence?.id || null, message: `Merge ${branchName} @ ${sha.slice(0, 12)}: ${String(title || '').slice(0, 200)}` }), id: permitId };
   } catch (err) { throw effErr(err.message, err.code || 'permit_failed', false); }
   const e = brokerOutcome(await sendPermit(bc, permit, packStream(run, sha)));
   const m = e.result?.commit || e.receipts?.merge?.commit;
@@ -880,7 +950,7 @@ function sandboxFacts() { return { active: SANDBOX.active === true, profile: STR
 // v5.5: manifest bất biến của input ngoài cây git (deps bị ignore) + đích của symlink. Symlink trỏ ra ngoài worktree: GHIM nội
 // dung đích (băm theo đường dẫn thật, đệ quy); đích hỏng / vòng lặp / không đọc được -> ném (người gọi trả "unreadable", evidence
 // không hợp lệ: fail closed). Symlink trong worktree: băm chuỗi liên kết (nội dung đích đã nằm trong cây git hoặc trong manifest).
-function hashEntry(h, abs, rel, root, seen = new Set(), depth = 0) {
+function hashEntry(h, abs, rel, root, seen = new Set(), depth = 0, copy = null) {
   if (depth > 64) throw new Error(`manifest quá sâu: ${rel}`);
   const st = fs.lstatSync(abs);
   if (st.isSymbolicLink()) {
@@ -888,6 +958,12 @@ function hashEntry(h, abs, rel, root, seen = new Set(), depth = 0) {
     h.update(`L\0${rel}\0${link}\0`);
     const real = fs.realpathSync(abs); // đích hỏng -> ném
     const inside = real === root || real.startsWith(`${root}${path.sep}`);
+    // v5.5.1: đích ngoài worktree không đóng băng được theo đường dẫn mà test đọc -> không dựng snapshot.
+    if (copy) {
+      if (!inside) throw new Error(`symlink ra ngoài worktree không được hỗ trợ: ${rel}`);
+      fs.symlinkSync(link, path.join(copy.src, rel)); copy.copied.set(rel, { link });
+      return;
+    }
     if (!inside) {
       if (seen.has(real)) throw new Error(`symlink vòng lặp: ${rel}`);
       seen.add(real);
@@ -898,12 +974,33 @@ function hashEntry(h, abs, rel, root, seen = new Set(), depth = 0) {
   }
   if (st.isDirectory()) {
     h.update(`D\0${rel}\0${st.mode & 0o7777}\0`);
-    for (const n of fs.readdirSync(abs).sort()) hashEntry(h, path.join(abs, n), `${rel}/${n}`, root, seen, depth + 1);
+    if (copy) {
+      snapshotPlainParent(copy.src, rel);
+      const dest = path.join(copy.src, rel);
+      try { fs.mkdirSync(dest, { mode: 0o755 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+      const ds = fs.lstatSync(dest);
+      if (!ds.isDirectory() || ds.isSymbolicLink()) throw new Error('snapshot dir không phải thư mục thật: ' + rel);
+      copy.copied.set(rel, { dir: true });
+    }
+    for (const n of fs.readdirSync(abs).sort()) hashEntry(h, path.join(abs, n), `${rel}/${n}`, root, seen, depth + 1, copy);
     return;
   }
-  if (st.isFile()) { h.update(`F\0${rel}\0${st.mode & 0o7777}\0${st.size}\0`); h.update(fs.readFileSync(abs)); h.update('\0'); return; }
+  if (st.isFile()) {
+    const data = fs.readFileSync(abs);
+    h.update(`F\0${rel}\0${st.mode & 0o7777}\0${st.size}\0`); h.update(data); h.update('\0');
+    if (copy) {
+      const dest = path.join(copy.src, rel);
+      // Quyền đọc/chạy giữ như bản gốc (file 0600 không bị nới ra); 'wx': không ghi đè file của cây đã review.
+      fs.writeFileSync(dest, data, { flag: 'wx', mode: 0o600 });
+      fs.chmodSync(dest, (st.mode & 0o555) | 0o400);
+      copy.copied.set(rel, { sha: crypto.createHash('sha256').update(data).digest('hex'), exec: (st.mode & 0o111) !== 0 });
+    }
+    return;
+  }
   throw new Error(`loại file không hỗ trợ trong manifest: ${rel}`); // socket/FIFO/thiết bị: không ghim được -> fail closed
 }
+// Input bị ignore của worktree (kiểm kê lỗi thì ném, không bao giờ coi là "không có input").
+const ignoredInputs = (run) => runGit(run.worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).split('\0').filter(Boolean).map((r) => r.replace(/\/+$/, '')).filter((r) => r !== '.git');
 function dependencyDigest(run) {
   if (!run.worktreePath || !fs.existsSync(run.worktreePath)) return null;
   const root = fs.realpathSync(run.worktreePath);
@@ -911,7 +1008,7 @@ function dependencyDigest(run) {
   let n = 0;
   try {
     // Kiểm kê lỗi (git lỗi, không đọc được) -> fail closed, không bao giờ coi là "không có input".
-    const ignored = runGit(run.worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).split('\0').filter(Boolean).map((r) => r.replace(/\/+$/, '')).filter((r) => r !== '.git');
+    const ignored = ignoredInputs(run);
     for (const rel of ignored) { hashEntry(h, path.join(run.worktreePath, rel), rel, root); n++; }
     // Symlink ĐÃ TRACK trỏ ra ngoài worktree: nội dung đích là input không nằm trong cây git -> ghim.
     const staged = runGit(run.worktreePath, ['ls-files', '-s', '-z']).split('\0').filter(Boolean);
@@ -934,8 +1031,8 @@ function reviewerRoBinds(run) {
   if (run.worktreePath && fs.existsSync(run.worktreePath)) out.push(run.worktreePath);
   return out;
 }
-function testConfigDigest(run) {
-  return crypto.createHash('sha256').update(JSON.stringify({ command: run.testCmd || null, setup: run.setupCmd || null, profile: sandboxFacts().profile, deps: dependencyDigest(run) })).digest('hex');
+function testConfigDigest(run, deps = dependencyDigest(run)) {
+  return crypto.createHash('sha256').update(JSON.stringify({ command: run.testCmd || null, setup: run.setupCmd || null, profile: sandboxFacts().profile, deps })).digest('hex');
 }
 
 function scratchDir() {
@@ -1386,7 +1483,7 @@ class Orchestrator {
       const body = `${run.goal}\n\n---\nReview tự động:\n${run.summary || '(không có)'}`;
       let permit;
       try {
-        permit = { ...bc.permit({ effectId: effectId || pend.effectId, action: pushed ? 'pr_only' : 'push_pr', target: { kind: now.transport, url: now.dest }, repo: rb.repo, host: rb.host || null, baseBranch: binding.baseBranch, baseSha: binding.baseSha, branch, head: sha, tree: binding.tree, evidenceId: binding.evidenceId || null, ...(pushed ? { carriedFrom: pushed.effectId } : {}), title: String(run.title || branch).slice(0, 300), body: body.slice(0, 19000) }), id: pend.permitId };
+        permit = { ...bc.permit({ effectId: effectId || pend.effectId, epoch: pend.epoch, action: pushed ? 'pr_only' : 'push_pr', target: { kind: now.transport, url: now.dest }, repo: rb.repo, host: rb.host || null, baseBranch: binding.baseBranch, baseSha: binding.baseSha, branch, head: sha, tree: binding.tree, evidenceId: binding.evidenceId || null, ...(pushed ? { carriedFrom: pushed.effectId } : {}), title: String(run.title || branch).slice(0, 300), body: body.slice(0, 19000) }), id: pend.permitId };
       } catch (err) { throw effErr(err.message, err.code || 'permit_failed', false); }
       if (pushed && !pushed.effectId) throw effErr('Receipt push không có effectId của broker; không tiếp tục.', 'partial_receipt_mismatch', false);
       const e = brokerOutcome(await sendPermit(bc, permit, pushed ? null : packStream(run, sha)));
@@ -1571,9 +1668,9 @@ class Orchestrator {
     // v5.4.3: nội dung được review là MỘT commit đã pin (cùng commit đã test nếu không có gì đổi giữa test và review).
     // v5.4.4 (GAP-B2): reviewer xem snapshot CHỈ ĐỌC của commit đã pin (như bước test), không xem worktree writer ghi được.
     // Snapshot đổi, worktree đổi hay HEAD đổi trong lúc review -> không có commit đã review -> kết luận UNKNOWN.
-    let preCommit = null; let rsnap = null;
+    let preCommit = null; let rsnap = null; let noSnapshot = false;
     if (run.worktreePath && !isMock) {
-      try { rsnap = makeTestSnapshot(run); preCommit = rsnap.commit; } catch (err) { rsnap = null; preCommit = null; logSafe('[review snapshot]', err); }
+      try { rsnap = makeTestSnapshot(run); preCommit = rsnap.commit; } catch (err) { rsnap = null; preCommit = null; noSnapshot = true; logSafe('[review snapshot]', err); }
     }
     const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer, rsnap ? { cwd: rsnap.cwd, roBinds: SANDBOX.active && !STRICT ? [rsnap.src, ...reviewerRoBinds(run)] : [] } : {});
@@ -1590,7 +1687,8 @@ class Orchestrator {
     run.reviewReadOnly = Boolean(rsnap) && SANDBOX.active; // chỉ đọc được cưỡng chế khi sandbox chạy
     // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
     // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
-    const verdict = rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout, run.contract?.criteria?.length || 0) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
+    // v5.5.1: không dựng được snapshot (vd symlink không được hỗ trợ) -> review trên cây sống không thành kết luận.
+    const verdict = noSnapshot ? { verdict: 'UNKNOWN', reasons: ['không dựng được snapshot để review'] } : rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout, run.contract?.criteria?.length || 0) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
     run.evidence = sealEvidence({ // v5.4.1: niêm phong (mã băm nội dung), đóng băng trong bộ nhớ
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
@@ -1634,7 +1732,8 @@ class Orchestrator {
       // test. Bằng chứng ghi "tree X đã test" chỉ khi trước == sau; test làm đổi tree thì không tree nào được coi là đã test.
       const treeBefore = snap ? snap.tree : treeOf();
       const baseBefore = run.baseSha || null;
-      const cfgBefore = snap ? testConfigDigest(run) : null; // v5.4.6: input ngoài cây (deps) phải y hệt trước và sau test
+      // v5.4.6/v5.5.1: cấu hình test tính trên deps ĐÃ ĐÓNG BĂNG trong snapshot; worktree sau test phải còn y hệt bản đó.
+      const cfgBefore = snap ? testConfigDigest(run, snap.deps) : null;
       let res;
       try { res = await this.runStep(run, test); } finally {
         if (snap && res && res.code === 0 && run.status !== 'stopped') {
@@ -1702,6 +1801,9 @@ module.exports = {
   isGitRepo,
   mergeRun,
   brokerBoundary, // v5.5
+  setStopEpochSource, // v5.5.1
+  revokeBrokerPermits, // v5.5.1
+  brokerStopFloor, // v5.5.1
   sandboxProbe, // v5.5
   worktreeTree,
   cleanupWorktree,

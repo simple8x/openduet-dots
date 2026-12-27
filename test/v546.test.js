@@ -294,11 +294,12 @@ test('v5.5 P1 controller chết sau khi ghi DISPATCHED nhưng trước khi gửi
 // ---------------- P1: PARTIAL, huỷ nhánh, mục tiêu ----------------
 async function partial(w, gh) {
   const { A, B } = twoRemotes(w); git(w.repo, 'remote', 'add', 'origin', A);
-  gh.mode('fail');
   const q = prQuestion(w);
-  await w.worker.answer(w.task, { questionId: q.id, choice: 'pr' });
-  // v5.5: broker: tạo PR lỗi, danh sách PR đọc được và rỗng -> PARTIAL ngay (receipt push); đọc không được -> UNKNOWN -> đối soát.
-  if (w.task.effect.state === 'UNKNOWN') { gh.mode('ok'); assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL'); }
+  // v5.5.1: PARTIAL chỉ khi CHỨNG MINH chưa gọi gh pr create: broker chết ngay sau receipt push (gh lỗi nay là UNKNOWN).
+  const dev = require('../core/broker-client').client().dev;
+  dev.setFault({ crashAt: 'after_push_receipt' });
+  try { await w.worker.answer(w.task, { questionId: q.id, choice: 'pr' }); } finally { dev.setFault({}); dev.restart(); }
+  assert.equal((await w.worker.reconcile(w.task)).state, 'PARTIAL');
   assert.equal(w.task.effect.state, 'PARTIAL', JSON.stringify(w.task.effect));
   gh.mode('ok');
   return { A, B };

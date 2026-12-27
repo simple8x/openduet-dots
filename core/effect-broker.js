@@ -118,7 +118,7 @@ class EffectBroker {
     const permitId = crypto.randomBytes(12).toString('hex');
     this.settle(task, entry, 'APPROVED', { state: 'DISPATCHED', permitId, owner: { boot: BOOT, pid: process.pid, start: SELF_START, token }, dispatchedAt: T.nowIso() });
     this.live.set(entry.id, token);
-    if (run) run.pendingEffect = { id: entry.id, permitId };
+    if (run) run.pendingEffect = { id: entry.id, permitId, epoch: entry.epoch };
     let patch;
     try {
       if (action === 'merge') patch = { result: { commit: (await this.engine.mergeRun(run, bind)) || null } };

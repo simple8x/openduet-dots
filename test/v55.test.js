@@ -116,7 +116,7 @@ test('v5.5 PARTIAL: tiếp tục PR chỉ dựa receipt trong sổ broker; đíc
   assert.equal(gh.creates().length, 1, 'chỉ lần tạo PR lỗi ban đầu');
 });
 
-test('v5.5 broker chết khi gh đang chạy: tiến trình con bị giết theo broker (pdeathsig), khởi động lại -> UNKNOWN (không chạy lại); đối soát -> PARTIAL theo receipt', async () => {
+test('v5.5 broker chết khi gh đang chạy: tiến trình con bị giết theo broker (pdeathsig), khởi động lại -> UNKNOWN (không chạy lại); đối soát -> vẫn UNKNOWN (gh pr create đã gọi)', async () => {
   const gh = GF.fakeGh('od55-gh-'); gh.mode('wait');
   const f = fixture(); const A = GF.ghBare(f.repo, git, { owner: 'acme' });
   const p = bc.permit({ effectId: eid(), action: 'push_pr', target: { kind: 'file', url: A }, repo: GF.slugOf(A), baseBranch: 'main', baseSha: f.base, branch: f.run.branchName, head: f.sha, tree: f.tree });
@@ -138,7 +138,8 @@ test('v5.5 broker chết khi gh đang chạy: tiến trình con bị giết theo
   gh.mode('ok'); gh.go();
   const creates0 = gh.creates().length; // lần gọi "pr create" của gh đã bị giết vẫn được gh giả ghi lại
   const rec = await bc.reconcile(p.effectId);
-  assert.equal(rec.entry.state, 'PARTIAL', JSON.stringify(rec.entry));
+  assert.equal(rec.entry.state, 'UNKNOWN', JSON.stringify(rec.entry)); // v5.5.1: danh sách PR rỗng không phải bằng chứng
+  assert.equal(rec.entry.receipts.push.sha, f.sha);
   assert.equal(gh.creates().length, creates0, 'đối soát không tạo PR');
   assert.equal(gh.prs().length, 0, 'không có PR nào được tạo');
 });
@@ -164,12 +165,14 @@ test('v5.5 pack giả: commit đã duyệt (đúng cây) nhưng commit gốc kh�
 });
 
 test('v5.5 UNKNOWN khoá đích: không mở tác động mới khi việc cũ có thể còn chạy; PARTIAL mà ref trên remote đã đổi -> pr_only không push lại, không tạo PR', async () => {
-  const gh = GF.fakeGh('od55-gh-'); gh.mode('fail');
+  const gh = GF.fakeGh('od55-gh-'); gh.mode('ok');
   const f = fixture(); const A = GF.ghBare(f.repo, git, { owner: 'acme' });
   const base = { repo: GF.slugOf(A), baseBranch: 'main', baseSha: f.base, branch: f.run.branchName, head: f.sha, tree: f.tree };
   const p1 = bc.permit({ effectId: eid(), action: 'push_pr', target: { kind: 'file', url: A }, ...base });
-  const r1 = await bc.execute(p1, packOf(f.repo, f.sha));
-  assert.equal(r1.entry.state, 'UNKNOWN', JSON.stringify(r1.entry));
+  dev.setFault({ crashAt: 'after_push_receipt' }); // v5.5.1: chết TRƯỚC khi gọi gh -> đối soát ra được PARTIAL
+  await bc.execute(p1, packOf(f.repo, f.sha)).catch(() => {});
+  dev.setFault({}); dev.restart();
+  assert.equal((await bc.status(p1.effectId)).entry.state, 'UNKNOWN');
   const again = await bc.execute(bc.permit({ effectId: eid(), action: 'push_pr', target: { kind: 'file', url: A }, ...base }), packOf(f.repo, f.sha));
   assert.equal(again.code, 'effect_in_flight', JSON.stringify(again));
   gh.mode('ok');

@@ -191,10 +191,12 @@ test('ATK-REC-3 reconcile PR when gh list fails and remote changed -> stays UNKN
   assert.equal((await w.worker.reconcile(w.task)).state, 'UNKNOWN');
   gh.listFail(false);
   // v5.5: broker đo trên ĐÍCH ĐÃ GHI TRONG SỔ CỦA BROKER, không đọc lại cấu hình repo. Đổi remote của repo không đổi được nơi đo:
-  // đích đã duyệt (A) có nhánh đã push, chưa có PR -> PARTIAL giữ receipt; B không bị đụng; không tạo PR.
+  // đích đã duyệt (A) có nhánh đã push; B không bị đụng; không tạo PR.
+  // v5.5.1: gh pr create đã được gọi (lỗi) -> danh sách rỗng không chứng minh chưa tạo: giữ UNKNOWN, không PARTIAL.
   const B = bare(w.repo); git(w.repo, 'remote', 'set-url', 'origin', B);
   const r3 = await w.worker.reconcile(w.task);
-  assert.equal(r3.state, 'PARTIAL', JSON.stringify(r3));
+  assert.equal(r3.state, 'UNKNOWN', JSON.stringify(r3));
+  assert.equal(r3.facts.pr, 'none');
   assert.equal(w.task.effect.receipts?.push?.sha, w.run.reviewedCommit);
   assert.equal(remoteRef(B, `refs/heads/${w.run.branchName}`), null);
   assert.equal(gh.creates().length, 1, 'chỉ lần tạo PR lỗi ban đầu');
@@ -306,8 +308,8 @@ test('ATK-RACE-3 reconcile called twice concurrently on a PR UNKNOWN -> single o
   await w.worker.answer(w.task, { questionId: w.task.question.id, choice: 'pr' });
   const [a, b] = await Promise.all([w.worker.reconcile(w.task), w.worker.reconcile(w.task)]);
   assert.equal(gh.creates().length, 1, 'only the original failing create');
-  // v5.4.5: push thật đã xảy ra (gh lỗi) -> PARTIAL, không NOT_APPLIED (xem ATK-CRASH-3). Cả hai lời gọi đồng thời cùng một kết quả.
-  assert.ok([a.state, b.state].every((s) => s === 'PARTIAL'), JSON.stringify([a.state, b.state]));
+  // v5.5.1: đã gọi gh pr create (lỗi) -> UNKNOWN (không PARTIAL, không NOT_APPLIED). Cả hai lời gọi đồng thời cùng một kết quả.
+  assert.ok([a.state, b.state].every((s) => s === 'UNKNOWN'), JSON.stringify([a.state, b.state]));
   assert.equal(w.task.effects.length, 1, 'no extra ledger entries');
 });
 
