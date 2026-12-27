@@ -266,7 +266,10 @@ class GitWorkspace:
         """
         path = self.workspace_dir(ticket_id)
         self._git(path, ["read-tree", "--empty"])
-        res = self._git(path, ["update-index", "--index-info"], stdin=tree.index_info(manifest))
+        # The records are separated by NUL, so git has to read them that way.
+        res = self._git(
+            path, ["update-index", "-z", "--index-info"], stdin=tree.index_info(manifest)
+        )
         if not res["ok"]:
             raise GitError("could not write the index: " + res["stderr"][-300:])
         written = self._git(path, ["write-tree"])
@@ -330,19 +333,38 @@ class GitWorkspace:
             return {"ok": False, "error": (res["stderr"] or res["stdout"])[-800:]}
         return {"ok": True, "branch": branch, "sha": sha, "ref": ref}
 
-    def remote_sha(self, ticket_id: str, branch: str) -> str:
-        """The current sha of a remote branch, empty when it does not exist."""
+    def remote_ref(self, ticket_id: str, branch: str) -> Dict[str, Any]:
+        """Ask the remote for a branch.
+
+        The answer says whether the remote answered at all: a remote
+        that does not answer is not a remote that says no, and the two
+        lead to different states of the ledger.
+        """
         path = self.workspace_dir(ticket_id)
         if not os.path.isdir(os.path.join(path, ".git")):
-            return ""
+            return {
+                "answered": False,
+                "sha": "",
+                "error": "the workspace has no git metadata",
+            }
         res = self._git(
             path,
             ["ls-remote", "origin", "refs/heads/" + branch],
             timeout=60,
             env=self.git_env(with_token=True),
         )
+        if not res["ok"]:
+            return {
+                "answered": False,
+                "sha": "",
+                "error": (res["stderr"] or res["stdout"])[-400:],
+            }
         parts = res["stdout"].split()
-        return parts[0] if parts else ""
+        return {"answered": True, "sha": parts[0] if parts else "", "error": ""}
+
+    def remote_sha(self, ticket_id: str, branch: str) -> str:
+        """The current sha of a remote branch, empty when it does not exist."""
+        return self.remote_ref(ticket_id, branch).get("sha", "")
 
     def remote_base_sha(self, ticket_id: str, base: str = "") -> str:
         base = base or self.repo.get("base_ref") or self.repo.get("default_branch") or "main"
@@ -383,7 +405,15 @@ class GitWorkspace:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 out = json.loads(resp.read().decode("utf-8"))
-            return {"ok": True, "url": out.get("html_url", ""), "number": out.get("number")}
+            head = out.get("head") or {}
+            base = out.get("base") or {}
+            return {
+                "ok": True,
+                "url": out.get("html_url", ""),
+                "number": out.get("number"),
+                "head_sha": head.get("sha", ""),
+                "base_sha": base.get("sha", ""),
+            }
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
             return {"ok": False, "error": f"HTTP {exc.code}: {detail}"}

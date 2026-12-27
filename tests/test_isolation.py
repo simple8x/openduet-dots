@@ -50,6 +50,42 @@ class TestKernelSandbox(Base):
                 output += message.get("content", "")
         return output
 
+    def test_no_capability_survives_in_the_sandbox(self):
+        """The worker keeps no capability at all.
+
+        The bounding set has to be empty as well: a capability that may
+        be regained is a capability the worker still has.
+        """
+        runner = SandboxRunner(self.system.settings(), os.path.join(self.tmp, "bundle"))
+        workspace = os.path.join(self.tmp, "caps-ws")
+        os.makedirs(workspace, exist_ok=True)
+        out = os.path.join(self.tmp, "caps-out")
+        os.makedirs(out, exist_ok=True)
+        run = runner.run(
+            phase="caps",
+            workspace=workspace,
+            command=[
+                "/bin/sh",
+                "-lc",
+                'grep -E "^Cap(Eff|Prm|Bnd)" /proc/self/status || echo NO-PROC',
+            ],
+            out_dir=out,
+            timeout=60,
+        )
+        self.assertEqual(run.exit_code, 0, run.stdout[-300:])
+        text = run.stdout or ""
+        if "NO-PROC" in text:
+            # without /proc the capabilities cannot be read; the run has
+            # to work anyway
+            return
+        seen = 0
+        for line in text.splitlines():
+            if line.startswith(("CapEff:", "CapPrm:", "CapBnd:")):
+                seen += 1
+                value = line.split(":", 1)[1].strip()
+                self.assertEqual(int(value, 16), 0, "the sandbox still holds a capability: " + line)
+        self.assertGreaterEqual(seen, 3, "the capabilities could not be read: " + text[:200])
+
     def test_the_run_uses_the_kernel_sandbox(self):
         runner = SandboxRunner(self.system.settings(), os.path.join(self.tmp, "bundle"))
         self.assertTrue(runner.will_sandbox())

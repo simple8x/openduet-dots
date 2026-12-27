@@ -295,5 +295,86 @@ class TestResumeScope(LedgerBase):
         self.assertEqual(self.effects_of()[0]["status"], effects.UNKNOWN)
 
 
+class TestTheLedgerIsTheTruth(LedgerBase):
+    """What the ledger says decides the task, not the other way round."""
+
+    class SilentRemote:
+        """A remote that does not answer."""
+
+        def __init__(self, sha: str = "", answered: bool = True):
+            self.sha = sha
+            self.answered = answered
+
+        def remote_ref(self, ticket_id: str, branch: str) -> dict:
+            return {
+                "answered": self.answered,
+                "sha": self.sha,
+                "error": "" if self.answered else "the remote could not be reached",
+            }
+
+    def _unknown_push(self):
+        begun = self.system.effects.begin(
+            self.ticket_id, "push", self.intent, owner="wrk_1", consume_approval=False
+        )
+        self.assertTrue(begun["ok"], begun)
+        self.system.effects.mark_unknown(
+            begun["id"], "the remote did not answer", fencing=begun["fencing"]
+        )
+        return begun
+
+    def test_a_silent_remote_leaves_the_effect_unknown(self):
+        begun = self._unknown_push()
+        remote = self.SilentRemote(answered=False)
+        self.system.effects.reconcile(self.ticket_id, remote)
+        rows = self.effects_of()
+        self.assertEqual(rows[0]["status"], effects.UNKNOWN)
+        self.assertNotEqual(rows[0]["status"], effects.NOT_APPLIED)
+        # the effect is not executed again
+        self.assertEqual(len(rows), 1)
+
+    def test_a_remote_that_answers_without_the_sha_is_not_applied(self):
+        begun = self._unknown_push()
+        remote = self.SilentRemote(sha="d" * 40, answered=True)
+        self.system.effects.reconcile(self.ticket_id, remote)
+        rows = self.effects_of()
+        self.assertEqual(rows[0]["status"], effects.NOT_APPLIED)
+
+    def test_a_remote_that_answers_with_the_sha_confirms_the_effect(self):
+        begun = self._unknown_push()
+        remote = self.SilentRemote(sha="c" * 40, answered=True)
+        self.system.effects.reconcile(self.ticket_id, remote)
+        rows = self.effects_of()
+        self.assertEqual(rows[0]["status"], effects.CONFIRMED)
+
+    def test_a_new_attempt_takes_the_old_one_over(self):
+        first = self._unknown_push()
+        # the owner of the first attempt is still alive and tries to
+        # settle it after a newer attempt started
+        second = self.system.effects.begin(
+            self.ticket_id, "push", self.intent, owner="wrk_2", consume_approval=False
+        )
+        self.assertTrue(second["ok"], second)
+        settled = self.system.effects.confirm(
+            first["id"], {"sha": "c" * 40}, fencing=first["fencing"]
+        )
+        self.assertFalse(settled, "the stale owner settled the effect it lost")
+        rows = self.effects_of()
+        self.assertEqual(rows[0]["status"], effects.UNKNOWN)
+        self.assertEqual(rows[1]["status"], effects.DISPATCHED)
+
+    def test_a_task_that_needs_a_pull_request_is_not_done_without_one(self):
+        intent = dict(self.intent)
+        intent["action"] = "push_and_pull_request"
+        begun = self.system.effects.begin(
+            self.ticket_id, "push", intent, owner="wrk_1", consume_approval=False
+        )
+        self.assertTrue(begun["ok"], begun)
+        self.system.effects.confirm(begun["id"], {"sha": "c" * 40})
+        view = self.system.effects.view(self.ticket_id)
+        self.assertNotEqual(view["status"], effects.CONFIRMED)
+        kinds = [m.get("kind") for m in view["missing"]]
+        self.assertIn("pr", kinds)
+
+
 if __name__ == "__main__":
     unittest.main()

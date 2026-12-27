@@ -76,9 +76,33 @@ class Effects:
         """
         effect_id = uid("eff")
         expires = now() + lease_s
+        token = {"attempt": 0}
 
         def _w(conn):
             attempt = self._next_attempt(conn, ticket_id, kind)
+            token["attempt"] = attempt
+            # An attempt of the same effect that is still running is
+            # taken over by this one.  Nobody can say what it did, so it
+            # becomes unknown, and the owner that is still alive cannot
+            # settle it any more.
+            for old in conn.execute(
+                "SELECT id FROM effects WHERE ticket_id=? AND kind=? AND status=?",
+                (ticket_id, kind, DISPATCHED),
+            ).fetchall():
+                conn.execute(
+                    "UPDATE effects SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
+                    (
+                        UNKNOWN,
+                        "the attempt was taken over by a newer one",
+                        now(),
+                        old[0],
+                        DISPATCHED,
+                    ),
+                )
+                self.engine.log(
+                    conn, owner or "core", "effect.superseded",
+                    {"effect": old[0], "kind": kind},
+                )
             if approval_id and consume_approval and self.approvals is not None:
                 consumed = self.approvals.consume_in(
                     conn,
@@ -110,7 +134,9 @@ class Effects:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:
             return {"ok": False, "error": "the effect could not be recorded: " + str(exc)[:200]}
-        return {"ok": True, "id": effect_id, "kind": kind}
+        # The token of the attempt: the owner has to show it when it
+        # settles the effect.
+        return {"ok": True, "id": effect_id, "kind": kind, "fencing": token["attempt"]}
 
     def record_unknown(
         self,
@@ -198,9 +224,13 @@ class Effects:
             return False
 
     def confirm(
-        self, effect_id: str, receipt: Dict[str, Any], from_statuses: Any = (DISPATCHED,)
+        self,
+        effect_id: str,
+        receipt: Dict[str, Any],
+        from_statuses: Any = (DISPATCHED,),
+        fencing: Optional[int] = None,
     ) -> bool:
-        return self._settle(effect_id, CONFIRMED, receipt, "", None, from_statuses)
+        return self._settle(effect_id, CONFIRMED, receipt, "", fencing, from_statuses)
 
     def not_applied(
         self,
@@ -208,8 +238,9 @@ class Effects:
         error: str,
         receipt: Optional[Dict[str, Any]] = None,
         from_statuses: Any = (DISPATCHED,),
+        fencing: Optional[int] = None,
     ) -> bool:
-        return self._settle(effect_id, NOT_APPLIED, receipt or {}, error, None, from_statuses)
+        return self._settle(effect_id, NOT_APPLIED, receipt or {}, error, fencing, from_statuses)
 
     def mark_unknown(
         self,
@@ -217,8 +248,9 @@ class Effects:
         error: str,
         receipt: Optional[Dict[str, Any]] = None,
         from_statuses: Any = (DISPATCHED,),
+        fencing: Optional[int] = None,
     ) -> bool:
-        return self._settle(effect_id, UNKNOWN, receipt or {}, error, None, from_statuses)
+        return self._settle(effect_id, UNKNOWN, receipt or {}, error, fencing, from_statuses)
 
     # -------------------------------------------------------------- lease
     def renew(self, effect_id: str, owner: str, lease_s: int = 900) -> bool:
@@ -306,13 +338,23 @@ class Effects:
             branch = intent.get("branch", "")
             head = intent.get("head_sha", "")
             try:
-                remote = git.remote_sha(ticket_id, branch)
-            except Exception:
-                remote = ""
+                answer = git.remote_ref(ticket_id, branch)
+            except Exception as exc:
+                answer = {
+                    "answered": False,
+                    "sha": "",
+                    "error": "the remote could not be reached: " + str(exc)[:200],
+                }
+            remote = answer.get("sha", "")
             proof = {"sha": head, "remote_sha": remote, "branch": branch}
             if remote and remote == head:
                 proof["verified"] = True
                 self.confirm(effect["id"], proof, from_statuses=(UNKNOWN,))
+            elif not answer.get("answered"):
+                # The remote did not answer.  Nobody can say what happened
+                # there, so the effect stays unknown and is reconciled
+                # later, never replayed.
+                continue
             else:
                 proof["verified"] = False
                 self.not_applied(
@@ -343,9 +385,32 @@ class Effects:
         if not effects:
             return {"status": "none", "effects": [], "missing": []}
         confirmed = [e for e in effects if e["status"] == CONFIRMED]
-        unknown = [e for e in effects if e["status"] == UNKNOWN]
-        not_applied = [e for e in effects if e["status"] == NOT_APPLIED]
-        missing = [e for e in effects if e["status"] not in (CONFIRMED,)]
+        # Only the latest attempt of every kind counts: an attempt that was
+        # taken over says nothing about the task any more.
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in effects:
+            kind = row["kind"]
+            current = latest.get(kind)
+            if current is None or int(row.get("attempt", 0)) >= int(current.get("attempt", 0)):
+                latest[kind] = row
+        # A task that was approved for a push and a pull request needs both
+        # of them confirmed before it may be done.
+        actions = set()
+        for row in effects:
+            action = (row.get("intent") or {}).get("action", "")
+            if action:
+                actions.add(action)
+        needed = ["push", "pr"] if "push_and_pull_request" in actions else sorted(latest.keys())
+        missing = []
+        for kind in needed:
+            row = latest.get(kind)
+            if row is None:
+                missing.append({"kind": kind, "status": "missing", "id": ""})
+            elif row["status"] != CONFIRMED:
+                missing.append({"kind": kind, "status": row["status"], "id": row["id"]})
+        unknown = [e for e in latest.values() if e["status"] == UNKNOWN]
+        not_applied = [e for e in latest.values() if e["status"] == NOT_APPLIED]
+        confirmed = [e for e in latest.values() if e["status"] == CONFIRMED]
         if not missing:
             status = CONFIRMED
         elif unknown:

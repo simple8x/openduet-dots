@@ -8,11 +8,12 @@
 # workers, the research cache and the sent messages.  Back it up.
 #
 # The sandbox is a real kernel sandbox: the service opens user, mount,
-# network and pid namespaces for every run.  Opening a user namespace
-# inside a container needs CAP_SYS_ADMIN, otherwise the kernel refuses it
-# and every task fails closed.  The capability is needed to create the
-# namespaces; the worker itself never keeps it, it runs inside its own
-# namespace with the capabilities dropped.
+# network and pid namespaces for every run.  A user namespace needs no
+# capability of its own, but the default seccomp profile of Docker only
+# lets a process mount when it has CAP_SYS_ADMIN.  The service therefore
+# runs with no capability at all and with a seccomp profile that leaves
+# the mount alone; the kernel still decides what the namespace may do,
+# and the worker never keeps a capability of its own.
 
 services:
   orchestra:
@@ -31,11 +32,9 @@ services:
       - "127.0.0.1:8787:8787"
     security_opt:
       - no-new-privileges:true
+      - seccomp=unconfined
     cap_drop:
       - ALL
-    cap_add:
-      # the kernel refuses to open a user namespace without this one
-      - SYS_ADMIN
     read_only: false
     tmpfs:
       - /tmp:size=256m

@@ -605,7 +605,14 @@ class WorkerRuntime:
             "base_sha": base_sha,
             "candidate_sha": candidate_sha,
             "evidence_id": evidence["id"],
-            "action": "push_and_pull_request",
+            # A provider without a review interface gets a push only:
+            # asking for a pull request that cannot exist would leave the
+            # task half finished for ever.
+            "action": (
+                "push_and_pull_request"
+                if repo.get("provider", "git") in ("github", "gitlab")
+                else "push"
+            ),
             "policy_revision": policy_revision,
             "epoch": epoch,
         }
@@ -716,7 +723,8 @@ class WorkerRuntime:
             # The exact tested sha is pushed, never the name of a branch
             # that could have moved in the meantime.
             push = git.push_exact(ticket_id, candidate_sha, branch)
-            remote = git.remote_sha(ticket_id, branch)
+            answer = git.remote_ref(ticket_id, branch)
+            remote = answer.get("sha", "")
             proof = {
                 "sha": candidate_sha,
                 "remote_sha": remote,
@@ -724,10 +732,28 @@ class WorkerRuntime:
                 "error": push.get("error", "") if not push.get("ok") else "",
             }
             push_confirmed = False
-            if remote == candidate_sha:
+            timed_out = push.get("code") == 124 or "timeout" in (
+                (push.get("error") or "").lower()
+            )
+            if remote and remote == candidate_sha:
                 proof["verified"] = True
-                self.system_ref.effects.confirm(effect_id, proof)
-                push_confirmed = True
+                # The ledger has to accept the confirmation: only then
+                # is the push really confirmed.
+                push_confirmed = self.system_ref.effects.confirm(
+                    effect_id, proof, fencing=begun.get("fencing")
+                )
+            elif timed_out or not answer.get("answered"):
+                # Nobody can say what happened on the remote: a timeout
+                # and a silent remote are not a failure that may be
+                # retried, they are an unknown outcome.
+                proof["verified"] = False
+                self.system_ref.effects.mark_unknown(
+                    effect_id,
+                    "the remote did not answer: " + str(answer.get("error", ""))
+                    + (push.get("error", "") if timed_out else ""),
+                    proof,
+                    fencing=begun.get("fencing"),
+                )
             elif push.get("ok"):
                 # The push said it worked but the remote does not show
                 # it: nobody can say what happened on the remote.
@@ -779,19 +805,45 @@ class WorkerRuntime:
         proof = {
             "url": pr.get("url", ""),
             "branch": branch,
+            "repo": intent.get("repo", ""),
+            "remote": intent.get("remote", ""),
             "base_sha": ticket.get("base_sha", ""),
             "head_sha": candidate_sha,
             "error": pr.get("error", ""),
         }
-        if pr.get("ok"):
+        # The pull request has to be about the commit that was tested and
+        # against the base of the task, and the provider has to say which
+        # commit it is about.
+        if pr.get("ok") and pr.get("url"):
+            if pr.get("head_sha") and pr.get("head_sha") != candidate_sha:
+                proof["verified"] = False
+                self.system_ref.effects.not_applied(
+                    effect_id,
+                    "the pull request is about another commit: " + str(pr.get("head_sha")),
+                    proof,
+                    fencing=begun.get("fencing"),
+                )
+                return self._settle_from_ledger(ticket_id)
+            if pr.get("base_sha") and pr.get("base_sha") != ticket.get("base_sha"):
+                proof["verified"] = False
+                self.system_ref.effects.not_applied(
+                    effect_id,
+                    "the pull request is against another base: " + str(pr.get("base_sha")),
+                    proof,
+                    fencing=begun.get("fencing"),
+                )
+                return self._settle_from_ledger(ticket_id)
             proof["verified"] = True
-            self.system_ref.effects.confirm(effect_id, proof)
+            self.system_ref.effects.confirm(
+                effect_id, proof, fencing=begun.get("fencing")
+            )
         else:
             proof["verified"] = False
             self.system_ref.effects.not_applied(
                 effect_id,
-                "the pull request failed: " + str(pr.get("error", "")),
+                "the pull request failed: " + str(pr.get("error", "") or "no url"),
                 proof,
+                fencing=begun.get("fencing"),
             )
         return self._settle_from_ledger(ticket_id)
 

@@ -304,6 +304,9 @@ class SandboxRunner:
             # No namespaces: the paths of the sandbox do not exist, so the
             # real paths are used.  This is the mode the legacy switch uses.
             command = [str(arg).replace("/out/", out_dir + "/") for arg in command]
+            # The environment points at the sandbox paths as well.
+            for key, value in list(env.items()):
+                env[key] = str(value).replace("/out/", out_dir + "/")
             env["PYTHONPATH"] = self.build_bundle()
             env["HOME"] = workspace
             env["TMPDIR"] = workspace

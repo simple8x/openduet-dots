@@ -166,10 +166,10 @@ class Base(unittest.TestCase):
         self.system.close()
 
     # ------------------------------------------------------------- helpers
-    def add_repo(self, name: str = "demo") -> str:
+    def add_repo(self, name: str = "demo", provider: str = "git") -> str:
         self.remote = make_remote(self.tmp)
         self.repo = self.system.repos.add(
-            name=name, url=self.remote, provider="git", default_branch="main"
+            name=name, url=self.remote, provider=provider, default_branch="main"
         )
         return self.remote
 

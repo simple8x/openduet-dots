@@ -172,7 +172,9 @@ class TestACancelDuringThePullRequest(Base):
     """A cancel while an effect runs is a request, never a cancellation."""
 
     def test_the_task_is_not_cancelled_while_the_effect_runs(self):
-        self.add_repo()
+        # A provider with a review interface: the pull request is a real
+        # effect of this task.
+        self.add_repo(provider="github")
         self.harness("true")
         self.use_model(
             [

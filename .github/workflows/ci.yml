@@ -13,6 +13,10 @@ on:
 # A job that cannot get the namespaces fails; it never runs the suite
 # without them.
 
+# The checks below are strict on purpose: a job that runs nothing has to
+# fail, and a group that is skipped has to fail.  A green job has to
+# mean that the tests really ran.
+
 jobs:
   capability:
     name: the kernel sandbox and the unix socket are really there
@@ -68,44 +72,58 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The whole suite
         run: |
+          set -o pipefail
           set +e
           docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
             orchestra:ci python3 -m unittest discover -s tests -v 2>&1 | tee suite.log
+          status=${PIPESTATUS[0]}
           set -e
+          if [ "$status" -ne 0 ]; then
+            echo "the suite failed"
+            exit 1
+          fi
           python3 - <<'PY'
-          import re
+          import re, sys
           text = open("suite.log").read()
           ran = re.search(r"Ran (\d+) tests", text)
+          if not ran:
+              print("the suite never ran a test")
+              sys.exit(1)
+          if int(ran.group(1)) <= 0:
+              print("the suite ran no test")
+              sys.exit(1)
+          failures = len(re.findall(r"^FAIL: ", text, re.M))
+          errors = len(re.findall(r"^ERROR: ", text, re.M))
           skipped = re.search(r"skipped=(\d+)", text)
-          print("ran:", ran.group(1) if ran else "?")
-          print("failures:", len(re.findall(r"^FAIL: ", text, re.M)))
-          print("errors:", len(re.findall(r"^ERROR: ", text, re.M)))
-          print("skipped:", skipped.group(1) if skipped else "0")
-          if re.search(r"^(FAIL|ERROR): ", text, re.M):
-              raise SystemExit(1)
+          skipped = int(skipped.group(1)) if skipped else 0
+          print("ran:", ran.group(1), "failures:", failures, "errors:", errors, "skipped:", skipped)
+          if failures or errors:
+              sys.exit(1)
+          if skipped:
+              print("a test was skipped, the suite has to run everything")
+              sys.exit(1)
           PY
-      - name: Every important group runs and none of them is skipped
+      - name: Every group runs and none of them is skipped
         run: |
-          for group in \
-            tests.test_tree \
-            tests.test_verification \
-            tests.test_effects \
-            tests.test_faults \
-            tests.test_variants \
-            tests.test_regressions \
-            tests.test_round3 \
-            tests.test_round4 \
-            tests.test_isolation
-          do
-            echo "== $group"
+          set -o pipefail
+          for module in $(ls tests/test_*.py | sed 's#/#.#; s#\.py$##'); do
+            echo "== $module"
+            set +e
             docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
-              orchestra:ci python3 -m unittest "$group" -v 2>&1 | tee "$group.log" | tail -3
-            if grep -qE "^(FAIL|ERROR):" "$group.log"; then
-              echo "BROKEN GROUP: $group"
+              orchestra:ci python3 -m unittest "$module" -v 2>&1 | tee "$module.log" >/dev/null
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -ne 0 ]; then
+              echo "BROKEN GROUP: $module"
+              tail -20 "$module.log"
               exit 1
             fi
-            if grep -qE "skipped=[1-9]" "$group.log"; then
-              echo "SKIPPED GROUP: $group"
+            if ! grep -qE "Ran [0-9]+ tests" "$module.log"; then
+              echo "THE GROUP NEVER RAN: $module"
+              exit 1
+            fi
+            if grep -qE "skipped=[1-9]" "$module.log"; then
+              echo "SKIPPED GROUP: $module"
               exit 1
             fi
           done
@@ -119,10 +137,16 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The old behaviour must fail the regression tests
         run: |
+          set -o pipefail
           set +e
           docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
             orchestra:ci env ORCHESTRA_LEGACY=1 python3 -m unittest tests.test_regressions -v 2>&1 | tee legacy.log
+          status=${PIPESTATUS[0]}
           set -e
+          if [ "$status" -eq 0 ]; then
+            echo "the legacy behaviour did not reproduce"
+            exit 1
+          fi
           for name in \
             test_shell_cannot_read_a_file_outside_the_workspace \
             test_a_skipped_harness_test_blocks_the_push \
@@ -144,6 +168,7 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The commit before the fix must fail them
         run: |
+          set -o pipefail
           set +e
           ROUND3=$(git log --diff-filter=A --format=%H -1 -- tests/test_round3.py)
           BEFORE="${ROUND3}^"
@@ -152,7 +177,12 @@ jobs:
           cp tests/test_round3.py ../before/tests/test_round3.py
           docker run --rm --privileged --user root -v "$PWD:/src" -v "$PWD/../before:/before" -w /before \
             orchestra:ci python3 -m unittest tests.test_round3 -v 2>&1 | tee before.log
+          status=${PIPESTATUS[0]}
           set -e
+          if [ "$status" -eq 0 ]; then
+            echo "the old behaviour did not reproduce"
+            exit 1
+          fi
           for name in \
             test_a_symlink_to_a_host_file_is_not_copied_into_the_repository \
             test_auto_refuses_to_run_when_the_kernel_sandbox_is_missing \
@@ -166,6 +196,7 @@ jobs:
           echo "all six round three regressions reproduce before the fix"
       - name: The fix must make them pass
         run: |
+          set -o pipefail
           docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
             orchestra:ci python3 -m unittest tests.test_round3 -v
 
@@ -180,6 +211,7 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The commit before the fix must fail them
         run: |
+          set -o pipefail
           set +e
           ROUND4=$(git log --diff-filter=A --format=%H -1 -- tests/test_round4.py)
           BEFORE="${ROUND4}^"
@@ -188,7 +220,12 @@ jobs:
           cp tests/test_round4.py ../before/tests/test_round4.py
           docker run --rm --privileged --user root -v "$PWD:/src" -v "$PWD/../before:/before" -w /before \
             orchestra:ci python3 -m unittest tests.test_round4 -v 2>&1 | tee before.log
+          status=${PIPESTATUS[0]}
           set -e
+          if [ "$status" -eq 0 ]; then
+            echo "the old behaviour did not reproduce"
+            exit 1
+          fi
           for name in \
             test_a_nested_directory_survives_the_copy_in_and_out \
             test_a_command_cannot_rewrite_the_source_and_then_pass \
@@ -199,6 +236,7 @@ jobs:
           echo "all three round four regressions reproduce before the fix"
       - name: The fix must make them pass
         run: |
+          set -o pipefail
           docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
             orchestra:ci python3 -m unittest tests.test_round4 -v
 
@@ -211,8 +249,11 @@ jobs:
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
       - name: The image as it is deployed must open the namespaces
         run: |
-          docker run --rm --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
-            -v "$PWD:/src" -w /src orchestra:ci python3 - <<'PY'
+          # The posture is the one of deploy/docker-compose.yml: no
+          # capability at all, no new privileges and a seccomp profile
+          # that lets the sandbox mount inside its own namespace.
+          docker run --rm -i --cap-drop ALL --security-opt no-new-privileges:true \
+            --security-opt seccomp=unconfined orchestra:ci python3 - <<'PY'
           import shutil, subprocess, sys
 
           print("unshare:", "present" if shutil.which("unshare") else "MISSING")

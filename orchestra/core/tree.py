@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 from typing import Any, Dict, List, Optional
 
@@ -128,6 +129,17 @@ def _hash_paths(repo_path: str, paths: List[str]) -> Dict[str, str]:
     """The blob hash of many files, ignoring the clean filters."""
     if not paths:
         return {}
+    # git reads the paths of --stdin-paths separated by a newline, so a
+    # path that holds a newline is hashed on its own, with the path on
+    # the command line where a newline is nothing special.
+    if any("\n" in path for path in paths):
+        out: Dict[str, str] = {}
+        for path in paths:
+            res = _git(repo_path, ["hash-object", "-w", "--no-filters", "--", path])
+            if not res["ok"]:
+                raise RuntimeError("could not hash the files: " + res["stderr"][:200])
+            out[path] = res["stdout"].decode("utf-8", "replace").strip()
+        return out
     res = _git(repo_path, ["hash-object", "-w", "--no-filters", "--stdin-paths"],
                stdin=("\n".join(paths) + "\n").encode("utf-8", "surrogateescape"))
     if not res["ok"]:
@@ -245,7 +257,9 @@ def scan(repo_path: str, root: str) -> Dict[str, Dict[str, str]]:
     hashes = _hash_paths(repo_path, regular)
     for full in regular:
         rel = os.path.relpath(full, root)
-        mode = MODE_EXEC if os.access(full, os.X_OK) else MODE_REGULAR
+        # Git gives the executable bit when the owner may execute the
+        # file; a group that may execute it does not make it a script.
+        mode = MODE_EXEC if (os.stat(full).st_mode & stat.S_IXUSR) else MODE_REGULAR
         manifest[rel] = {"mode": mode, "type": "blob", "hash": hashes.get(full, "")}
     for full in links:
         rel = os.path.relpath(full, root)
@@ -306,7 +320,11 @@ def diff(
 
 
 def index_info(manifest: Dict[str, Dict[str, str]]) -> bytes:
-    """The lines that build an index from a manifest."""
+    """The records that build an index from a manifest.
+
+    The records are separated by NUL, not by a newline: a path may hold
+    a newline and git would read it as two paths.
+    """
     lines = []
     for name in sorted(manifest):
         entry = manifest[name]
@@ -316,4 +334,4 @@ def index_info(manifest: Dict[str, Dict[str, str]]) -> bytes:
         lines.append(
             "%s %s %s\t%s" % (entry.get("mode", MODE_REGULAR), kind, entry.get("hash", ""), name)
         )
-    return ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape")
+    return ("\0".join(lines) + "\0").encode("utf-8", "surrogateescape")

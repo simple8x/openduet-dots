@@ -138,7 +138,9 @@ class TestAFailedPullRequestIsNotDone(Base):
     def test_a_failed_pull_request_leaves_the_task_partial(self):
         from orchestra.core.git import GitWorkspace
 
-        self.add_repo()
+        # A provider with a review interface: the pull request is a real
+        # effect of this task.
+        self.add_repo(provider="github")
         self.harness("true")
         self.use_model(
             [

@@ -100,13 +100,22 @@ class Verifier:
         except OSError:
             pass
 
-    def _freeze(self, path: str) -> None:
+    def _freeze(self, path: str, manifest: Dict[str, Dict[str, str]]) -> None:
         """The candidate snapshot is read only on the host too: nothing
-        may change the reference of the evidence."""
+        may change the reference of the evidence.
+
+        The mode of every file stays the mode of the manifest: a file
+        that may be executed keeps that bit, otherwise the source under
+        test would look changed to the scan that follows.
+        """
         for root, dirs, files in os.walk(path, topdown=False):
             for name in files:
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, path)
+                mode = (manifest.get(rel) or {}).get("mode", "")
+                executable = mode == tree.MODE_EXEC
                 try:
-                    os.chmod(os.path.join(root, name), 0o444)
+                    os.chmod(full, 0o555 if executable else 0o444)
                 except OSError:
                     pass
             try:
@@ -115,12 +124,24 @@ class Verifier:
                 pass
 
     def _read_report(self, path: str) -> Dict[str, Any]:
-        """The report of the harness, read from the output directory."""
+        """The report of the harness, read from the output directory.
+
+        The file is opened without following a link: the worker may write
+        in the output area of the run, so the file it leaves there can be
+        a link to something else on the host.
+        """
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            handle = os.open(path, flags)
         except FileNotFoundError:
             return {"ok": False, "error": "the harness wrote no report"}
+        except OSError as exc:
+            return {"ok": False, "error": "the report of the harness cannot be read: " + str(exc)[:200]}
+        try:
+            with os.fdopen(handle, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
         except Exception as exc:
             return {"ok": False, "error": "the report of the harness is corrupt: " + str(exc)[:200]}
         if not isinstance(data, dict):
@@ -182,7 +203,7 @@ class Verifier:
                         "the materialised candidate does not match the tree: " + dumps(delta)[:400]
                     )
                 else:
-                    self._freeze(candidate_dir)
+                    self._freeze(candidate_dir, expected)
                     source_read_only = True
                     out_dir = os.path.join(run_root, "verify")
                     os.makedirs(out_dir, exist_ok=True)
@@ -253,9 +274,14 @@ class Verifier:
                                 verdict = HOLD
                                 detail = "the report of the harness does not belong to this test"
                                 break
-                            tests = int(rep.get("tests", 0))
-                            failed = int(rep.get("failed", 0))
-                            skipped = int(rep.get("skipped", 0))
+                            try:
+                                tests = int(rep.get("tests", 0))
+                                failed = int(rep.get("failed", 0))
+                                skipped = int(rep.get("skipped", 0))
+                            except (TypeError, ValueError):
+                                verdict = HOLD
+                                detail = "the report of the harness is malformed"
+                                break
                             report = {
                                 "tests": tests,
                                 "failed": failed,

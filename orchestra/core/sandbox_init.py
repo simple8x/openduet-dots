@@ -52,17 +52,57 @@ def mount(source, target, fstype, flags, data=None):
 
 
 def drop_capabilities() -> None:
-    """Drop every capability and forbid regaining them.
+    """Empty the bounding set and forbid regaining a capability.
 
     Inside a user namespace the process may hold capabilities in that
     namespace.  We do not need any of them: the sandbox is built by now.
+
+    This has to happen while the process still holds CAP_SETPCAP.  After
+    the uid was changed the call would fail with EPERM and the bounding
+    set would stay intact, which is exactly what must not happen.
     """
     libc = _libc()
     PR_CAPBSET_DROP = 24
     PR_SET_NO_NEW_PRIVS = 38
-    for cap in range(1, 41):
-        libc.prctl(PR_CAPBSET_DROP, ctypes.c_ulong(cap), 0, 0, 0)
-    libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    for cap in range(0, 41):
+        if libc.prctl(PR_CAPBSET_DROP, ctypes.c_ulong(cap), 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            print(
+                "the capability " + str(cap) + " could not be dropped: " + str(err),
+                file=sys.stderr,
+            )
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        print("no_new_privs could not be set", file=sys.stderr)
+
+
+def clear_capabilities() -> None:
+    """Empty the effective and the permitted set.
+
+    The uid of the worker may still be 0 inside the namespace, so the
+    effective set has to be cleared explicitly.
+    """
+    libc = _libc()
+
+    class CapHeader(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+    class CapData(ctypes.Structure):
+        _fields_ = [
+            ("effective", ctypes.c_uint32),
+            ("permitted", ctypes.c_uint32),
+            ("inheritable", ctypes.c_uint32),
+        ]
+
+    header = CapHeader(0x20080522, 0)
+    data = (CapData * 2)()
+    for index in range(2):
+        data[index] = CapData(0, 0, 0)
+    libc.capset.argtypes = [ctypes.POINTER(CapHeader), ctypes.POINTER(CapData)]
+    libc.capset.restype = ctypes.c_int
+    if libc.capset(ctypes.byref(header), data) != 0:
+        err = ctypes.get_errno()
+        if err not in (1,):
+            print("the capabilities could not be cleared: " + str(err), file=sys.stderr)
 
 
 def main(argv):
@@ -122,6 +162,11 @@ def main(argv):
 
     uid = int(plan.get("uid", 0))
     gid = int(plan.get("gid", 0))
+    # The capabilities go first: the bounding set has to be emptied while
+    # the process still holds CAP_SETPCAP, and the uid can only be changed
+    # while the process still holds CAP_SETUID.
+    if plan.get("drop_capabilities", True):
+        drop_capabilities()
     if uid:
         try:
             os.setgroups([])
@@ -134,7 +179,7 @@ def main(argv):
             print("could not drop the uid: " + str(exc), file=sys.stderr)
 
     if plan.get("drop_capabilities", True):
-        drop_capabilities()
+        clear_capabilities()
 
     env = dict(plan.get("env", {}))
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")

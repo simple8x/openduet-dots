@@ -127,6 +127,12 @@ PASS chỉ khi **tất cả** đúng:
 Exit 0 của một lệnh không khai báo, hoặc 0 test, hoặc skip, hoặc lệch manifest
 → **HOLD** (không phải FAIL đơn thuần: evidence không đủ).
 
+**Còn mở (finding 42):** report do chính cây ứng viên ghi ra được — `conftest.py` của cây
+ghi thẳng `verdict.json` và ép exit code 0 nên verdict là PASS cho một cây có test đang
+fail. Muốn đóng được thì report phải do harness **ngoài cây ứng viên** sinh ra và test của
+cây phải chạy trong tiến trình con, để cây không chạm được kênh báo cáo. Chưa làm trong
+vòng này; đã ghi vào `docs/SECURITY.md`.
+
     Điểm cưỡng chế: verification.py::verify (báo cáo + manifest re-check)
     Nghiệm thu:      tests/test_verification.py::TestAcceptance
 

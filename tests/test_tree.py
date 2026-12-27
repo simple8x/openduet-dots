@@ -53,7 +53,7 @@ def stage_from_manifest(repo: str, manifest: dict) -> str:
     """The tree the manifest describes, written the way the core does."""
     git(repo, "read-tree", "--empty")
     res = subprocess.run(
-        ["git", "-C", repo, "update-index", "--index-info"],
+        ["git", "-C", repo, "update-index", "-z", "--index-info"],
         input=tree.index_info(manifest),
         capture_output=True,
     )
