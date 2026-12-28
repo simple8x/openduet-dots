@@ -129,11 +129,18 @@ vẫn chưa đóng cho đến khi có CI và kiểm tra môi trường thật.
 ### B4. Commit đúng tree đã test
 
 Commit được tạo từ **tree SHA đã verify**, không phải từ HEAD hay từ một cây
-mutable lấy lại ở bước sau. Kiểm tra bằng assertion: tree lúc commit == tree
-đã verify, và evidence trỏ đúng tree đó.
+mutable lấy lại ở bước sau. Verifier chỉ nhận object ID đầy đủ và phân biệt
+commit với tree Git thực tế; metadata tree cũ trên ticket không được ghi đè
+tree đã materialize. Git replacement ref không được đổi object đã ghim.
+Bind commit chỉ thành công khi commit thật có đúng tree, đúng parent base và
+đúng ticket/evidence PASS; không cho gắn sang commit khác sau lần bind đầu.
 
-    Điểm cưỡng chế: worker.py::_stage_verify_dispatch (assert tree bất biến)
-    Nghiệm thu:      tests/test_verification.py::TestCommitExactTree
+Oracle PASS chứng minh kết quả của suite đã ghim, **không đồng nghĩa với**
+reviewer độc lập ACCEPT hoặc phê duyệt effect; reviewer_verdict vẫn pending.
+Hệ thống hiện yêu cầu approval để push, chưa tự động có reviewer độc lập.
+
+    Điểm cưỡng chế: tree.py::exact_object_identity + verification.py::verify/bind_commit
+    Nghiệm thu:      tests/test_verification.py::TestCommitExactTree + tests/test_trusted.py
 
 ---
 

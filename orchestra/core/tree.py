@@ -73,9 +73,43 @@ def _git(repo_path: str, args: List[str], stdin: bytes = b"") -> Dict[str, Any]:
     }
 
 
+def exact_object_identity(repo_path: str, oid: str) -> Dict[str, Any]:
+    """Resolve only a full immutable tree or commit OID, never a moving ref.
+
+    Keep the resolved tree and, for commits, its original parent list
+    distinct. A stale ticket label or replacement ref cannot supply either.
+    """
+    if (not isinstance(oid, str) or len(oid) not in (40, 64)
+            or any(c not in "0123456789abcdef" for c in oid)):
+        raise ValueError("verification requires a full Git object ID")
+    kind = _git(repo_path, ["--no-replace-objects", "cat-file", "-t", oid])
+    if not kind["ok"]:
+        raise ValueError("the candidate Git object does not exist")
+    kind_name = kind["stdout"].decode("ascii").strip()
+    if kind_name == "tree":
+        return {"kind": "tree", "tree": oid, "parents": []}
+    if kind_name != "commit":
+        raise ValueError("the candidate object must be a tree or commit")
+    raw = _git(repo_path, ["--no-replace-objects", "cat-file", "commit", oid])
+    if not raw["ok"]:
+        raise ValueError("the candidate commit cannot be read")
+    header = raw["stdout"].split(b"\n\n", 1)[0].splitlines()
+    trees = [line[5:].decode("ascii") for line in header if line.startswith(b"tree ")]
+    parents = [line[7:].decode("ascii") for line in header if line.startswith(b"parent ")]
+    if len(trees) != 1:
+        raise ValueError("the candidate commit does not identify one tree")
+    tree_oid = trees[0]
+    if len(tree_oid) != len(oid) or any(c not in "0123456789abcdef" for c in tree_oid):
+        raise ValueError("the candidate commit contains an invalid tree ID")
+    object_type = _git(repo_path, ["--no-replace-objects", "cat-file", "-t", tree_oid])
+    if not object_type["ok"] or object_type["stdout"].strip() != b"tree":
+        raise ValueError("the candidate commit does not identify a tree")
+    return {"kind": "commit", "tree": tree_oid, "parents": parents}
+
+
 def read_manifest(repo_path: str, tree_sha: str) -> Dict[str, Dict[str, str]]:
     """The manifest of a tree, read from the Git object tree."""
-    res = _git(repo_path, ["ls-tree", "-r", "-z", tree_sha])
+    res = _git(repo_path, ["--no-replace-objects", "ls-tree", "-r", "-z", tree_sha])
     if not res["ok"]:
         raise RuntimeError("could not read the tree " + tree_sha + ": " + res["stderr"][:200])
     manifest: Dict[str, Dict[str, str]] = {}
@@ -99,7 +133,7 @@ def _batch_blobs(repo_path: str, hashes: List[str]) -> Dict[str, bytes]:
     if not hashes:
         return {}
     proc = subprocess.Popen(
-        ["git", "-C", repo_path, "cat-file", "--batch"],
+        ["git", "-C", repo_path, "--no-replace-objects", "cat-file", "--batch"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

@@ -184,6 +184,12 @@ class Verifier:
         manifest_digest = ""
         report: Dict[str, Any] = {}
         source_read_only = False
+        verified_tree = ""
+        identity_error = ""
+        try:
+            verified_tree = tree.exact_object_identity(workspace, candidate_sha)["tree"]
+        except (ValueError, UnicodeError) as exc:
+            identity_error = str(exc)
 
         suite = None
         suite_error = ""
@@ -192,7 +198,9 @@ class Verifier:
         except trusted.SuiteError as exc:
             suite_error = str(exc)
         source_unchanged = False
-        if not commands and suite is None:
+        if identity_error:
+            verdict, detail = HOLD, identity_error
+        elif not commands and suite is None:
             verdict = HOLD
             detail = suite_error or "the harness has no verification command configured"
         else:
@@ -202,7 +210,7 @@ class Verifier:
                 os.path.dirname(os.path.dirname(run_root)), "candidates", ticket["id"]
             )
             shutil.rmtree(candidate_dir, ignore_errors=True)
-            snapshot = self.snapshot(git, ticket["id"], candidate_sha, candidate_dir)
+            snapshot = self.snapshot(git, ticket["id"], verified_tree, candidate_dir)
             if not snapshot.get("ok"):
                 verdict = HOLD
                 detail = snapshot.get("error", "the snapshot failed")
@@ -235,10 +243,10 @@ class Verifier:
                             timeout=timeout,
                             env_extra={
                                 "TEST_COMMAND": command,
-                                "TEST_TREE": candidate_sha,
+                                "TEST_TREE": verified_tree,
                                 "TEST_INDEX": str(index),
                                 "ORCHESTRA_REPORT": "/out/" + report_file,
-                                "ORCHESTRA_TREE": candidate_sha,
+                                "ORCHESTRA_TREE": verified_tree,
                                 "ORCHESTRA_COMMAND": command_id(command),
                                 "ORCHESTRA_INDEX": str(index),
                                 "TMPDIR": "/tmp",
@@ -287,7 +295,7 @@ class Verifier:
                                 break
                             rep = read["report"]
                             if (
-                                str(rep.get("tree", "")) != candidate_sha
+                                str(rep.get("tree", "")) != verified_tree
                                 or str(rep.get("command", "")) != command_id(command)
                                 or type(rep.get("index")) is not int or rep.get("index") != index
                             ):
@@ -346,7 +354,7 @@ class Verifier:
             "ticket_id": ticket["id"],
             "verdict": verdict,
             "candidate_sha": candidate_sha,
-            "tree_sha": ticket.get("tree_sha", "") or candidate_sha,
+            "tree_sha": verified_tree,
             "base_sha": base_sha,
             "branch": branch,
             "repo": repo_name,
@@ -399,14 +407,31 @@ class Verifier:
             row["report"] = loads(row.get("report"), {})
         return row
 
-    def bind_commit(self, evidence_id: str, commit_sha: str) -> None:
-        """The commit that carries the verified tree.
+    def bind_commit(self, evidence_id: str, commit_sha: str, *, git: Any, ticket_id: str) -> bool:
+        """Bind a PASS to the exact commit carrying the verified tree and base.
 
-        The evidence was created for a tree; the commit is created from that
-        exact tree afterwards.  Binding the two makes the chain
-        tree -> commit -> approval -> push verifiable.
+        Do not relabel an old evidence row, a failed test, or a different
+        already-bound candidate; approval must rely on the same identity.
         """
-        def _w(conn):
-            conn.execute("UPDATE evidence SET candidate_sha=? WHERE id=?", (commit_sha, evidence_id))
+        try:
+            obj = tree.exact_object_identity(git.workspace_dir(ticket_id), commit_sha)
+        except (ValueError, UnicodeError):
+            return False
+        if obj["kind"] != "commit":
+            return False
 
-        self.engine.write(_w)
+        def _w(conn):
+            row = conn.execute("SELECT * FROM evidence WHERE id=? AND ticket_id=?",
+                               (evidence_id, ticket_id)).fetchone()
+            if (not row or row["verdict"] != PASS or row["tree_sha"] != obj["tree"]
+                    or obj["parents"] != [row["base_sha"]]
+                    or row["candidate_sha"] not in (row["tree_sha"], commit_sha)):
+                return False
+            updated = conn.execute(
+                "UPDATE evidence SET candidate_sha=? WHERE id=? AND ticket_id=? "
+                "AND candidate_sha=? AND tree_sha=? AND verdict=?",
+                (commit_sha, evidence_id, ticket_id, row["candidate_sha"], obj["tree"], PASS),
+            )
+            return updated.rowcount == 1
+
+        return self.engine.write(_w)

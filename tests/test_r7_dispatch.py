@@ -1,4 +1,5 @@
 """Real local Git effect plus mocked PR transport; no AF_UNIX worker required."""
+import json
 import os
 import pathlib
 import subprocess
@@ -40,7 +41,7 @@ class TestR7Dispatch(unittest.TestCase):
         ev = self.s.verifier.verify({"id":self.tid,"tree_sha":tree},self.g,tree,self.base,self.branch,str(run),1,rev,repo_name="demo")
         self.assertEqual(ev["verdict"],"PASS",ev)
         self.commit = self.g.commit_tree(self.tid,tree,self.base,"fixture")["sha"]
-        self.s.verifier.bind_commit(ev["id"],self.commit)
+        self.assertTrue(self.s.verifier.bind_commit(ev["id"], self.commit, git=self.g, ticket_id=self.tid))
         self.g.point_branch(self.tid,self.branch,self.commit)
         self.s.engine.write(lambda c:c.execute(
             "UPDATE tickets SET candidate_sha=?,evidence_id=? WHERE id=?",(self.commit,ev["id"],self.tid)))
@@ -80,6 +81,16 @@ class TestR7Dispatch(unittest.TestCase):
         with patch.object(GitWorkspace,"open_pull_request",return_value={"ok":False,"error":"not sent","not_applied_proof":"not_dispatched"}):
             self.s.approvals.decide(self.approval,True)
         self.assertEqual(self.s.effects.view(self.tid)["status"],"partial")
+        rows = self.s.effects.for_ticket(self.tid)
+        self.assertEqual([row["status"] for row in rows], ["confirmed", "not_applied"])
+        ticket = self.s.engine.row("SELECT * FROM tickets WHERE id=?", (self.tid,))
+        receipt = json.loads(ticket["effect_receipt"])
+        self.assertTrue(receipt["push"]["verified"])
+        self.assertEqual(receipt["push"]["sha"], self.commit)
+        self.assertFalse(receipt["pull_request"]["ok"])
+        self.assertEqual(receipt["pull_request"]["status"], "not_applied")
+        self.assertIn("pull request", receipt["pull_request"]["error"].lower())
+        self.assertIn("pull request", ticket["error"].lower())
         retry=self.s.workers.resume_effects(self.tid)
         self.assertTrue(retry["ok"],retry)
         self.assertEqual(retry["kind"],"pr")

@@ -588,7 +588,11 @@ class WorkerRuntime:
             self._fail(ticket, worker_id, "could not create the commit: " + commit.get("error", ""))
             return {"ok": False, "error": "commit failed"}
         candidate_sha = commit["sha"]
-        self.system_ref.verifier.bind_commit(evidence["id"], candidate_sha)
+        if not self.system_ref.verifier.bind_commit(
+            evidence["id"], candidate_sha, git=git, ticket_id=ticket["id"]
+        ):
+            self._fail(ticket, worker_id, "the candidate commit does not match verified evidence")
+            return {"ok": False, "error": "commit evidence binding failed"}
         git.point_branch(ticket["id"], branch, candidate_sha)
         self.engine.write(
             lambda conn: conn.execute(
@@ -846,10 +850,10 @@ class WorkerRuntime:
             self.system_ref.effects.confirm(effect_id, proof, fencing=begun["fencing"])
         elif pr.get("not_applied_proof") == "not_dispatched":
             proof["not_applied_proof"] = "not_dispatched"
-            self.system_ref.effects.not_applied(effect_id, "PR was not dispatched", proof,
+            self.system_ref.effects.not_applied(effect_id, "the pull request was not dispatched", proof,
                                                 fencing=begun["fencing"])
         else:
-            self.system_ref.effects.mark_unknown(effect_id, "PR outcome or identity is unproven",
+            self.system_ref.effects.mark_unknown(effect_id, "the pull request outcome or identity is unproven",
                                                 proof, fencing=begun["fencing"])
         return self._settle_from_ledger(ticket_id)
 
