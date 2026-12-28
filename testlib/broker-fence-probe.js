@@ -72,6 +72,19 @@ if (scenario === 'contender') {
     fs.writeFileSync(wrapper,scenario==='status-unreadable'?'#!/bin/sh\ncase " $* " in *" status --porcelain "*) exit 77;; esac\nexec /usr/bin/git "$@"\n':'#!/bin/sh\ncase " $* " in *" update-ref -m openduet-broker "*) /usr/bin/git "$@" || exit $?; exit 77;; esac\nexec /usr/bin/git "$@"\n',{mode:0o755});
     cfg.bin={git:wrapper};
   }
+  if (scenario === 'cas-moved-base') {
+    const wrapper=path.join(root,'fakegit'), marker=path.join(root,'race-fired');
+    fs.writeFileSync(wrapper, `#!/bin/sh
+case " $* " in *" commit-tree "*)
+  if [ ! -e "${marker}" ]; then
+    /usr/bin/git -C "${repo}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m concurrent || exit $?
+    touch "${marker}"
+  fi;;
+esac
+exec /usr/bin/git "$@"
+`,{mode:0o755});
+    cfg.bin={git:wrapper};
+  }
   if (scenario === 'child-record-write-fail') fs.writeFileSync(faultFile,JSON.stringify({saveFailAt:4}));
   if (scenario === 'erased-reflog') fs.writeFileSync(faultFile,JSON.stringify({failSavesAfter:'after_update_ref'}));
   fs.writeFileSync(config,JSON.stringify(cfg));
@@ -119,6 +132,21 @@ if (scenario === 'contender') {
         const rec=await reconcile(p.effectId);
         assert.equal(rec.entry.state,'UNKNOWN','missing history cannot prove negative');
       } else {const rec=await reconcile(p.effectId); assert.equal(rec.entry.state,'CONFIRMED'); assert.equal(rec.entry.result.commit,landed);}
+    } else if (scenario === 'cas-moved-base') {
+      const p=permit('merge'), r=await execute(p);
+      const current=git(repo,'rev-parse','main');
+      assert.ok(fs.existsSync(path.join(root,'race-fired')),'competing base update occurred');
+      assert.notEqual(current,base);
+      assert.equal(git(repo,'log','-1','--format=%s','main'),'concurrent');
+      assert.equal(r.entry.state,'UNKNOWN');
+      assert.equal(r.entry.code,'merge_unknown');
+      const rec=await reconcile(p.effectId);
+      assert.equal(rec.entry.state,'UNKNOWN');
+      assert.equal(rec.entry.code,'merge_unproven');
+      assert.equal(git(repo,'rev-parse','main'),current,'reconcile never replays');
+      const next=await execute(permit('merge',{baseSha:current}));
+      assert.equal(next.code,'effect_in_flight','uncertain merge locks same ref even on a fresh permit');
+      assert.equal(git(repo,'rev-parse','main'),current);
     } else if (scenario === 'status-unreadable') {
       const r=await execute(permit('merge'));
       console.log('unreadable status',r.entry?.state,r.entry?.code,'head',git(repo,'rev-parse','main'));

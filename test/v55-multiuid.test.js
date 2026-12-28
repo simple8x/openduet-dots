@@ -133,8 +133,14 @@ test('v5.5 3 UID thật: broker (odbroker) tách khỏi controller (odctl) và a
     const lst = fs.statSync(path.join(cfg.stateDir, 'ledger.json'));
     assert.equal(lst.uid, B.uid); assert.equal(lst.mode & 0o077, 0, 'sổ chỉ broker đọc được');
     // Một broker duy nhất trên một sổ: phiên bản thứ hai từ chối.
+    const ledgerBefore = fs.readFileSync(path.join(cfg.stateDir, 'ledger.json'));
+    const socketBefore = fs.statSync(cfg.socketPath);
     const second = startAs(B);
-    assert.equal(second.status, 2); assert.match(second.stderr, /broker khác đang chạy/);
+    assert.equal(second.status, 2, second.stderr);
+    assert.match(second.stderr, /không khoá được sổ hiệu ứng/);
+    assert.equal(fs.statSync(cfg.socketPath).ino, socketBefore.ino, 'contender cannot replace the IPC socket');
+    assert.deepEqual(fs.readFileSync(path.join(cfg.stateDir, 'ledger.json')), ledgerBefore, 'contender cannot overwrite the durable ledger');
+    assert.equal(tgit('rev-parse', 'main'), cr.commit, 'contender cannot change the confirmed target');
   } finally {
     if (broker) { try { broker.kill('SIGKILL'); } catch { /* */ } }
     fs.rmSync(base, { recursive: true, force: true });

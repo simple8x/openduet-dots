@@ -229,7 +229,7 @@ test('ATK-CAS-1 git without merge-tree --write-tree (old git) -> refuse, NOT_APP
   } finally { shim.remove(); }
 });
 
-test('ATK-CAS-2 target branch moves between pre-check and update-ref -> CAS refuses, concurrent commit kept, NOT_APPLIED', async (t) => {
+test('ATK-CAS-2 target branch moves between pre-check and update-ref -> CAS refuses, concurrent commit kept; released command without receipt stays UNKNOWN', async (t) => {
   const shim = gitShim();
   try {
     const w = world();
@@ -240,7 +240,23 @@ test('ATK-CAS-2 target branch moves between pre-check and update-ref -> CAS refu
     const lost = !git(w.repo, 'log', '--format=%s', 'main').split('\n').includes('concurrent');
     assert.ok(!lost, `concurrent commit lost from main (top: ${msg}, status ${r.status})`);
     assert.ok(!isAnc(w.repo, w.run.reviewedCommit, 'main') || L.IS_NEW === false, 'merged over a moved base');
-    if (L.IS_NEW) assert.equal(w.task.effect.state, 'NOT_APPLIED');
+    if (L.IS_NEW) {
+      // The fixture knows it raced CAS, but the broker only has a nonzero
+      // response after releasing update-ref. That is not durable negative
+      // evidence: a command may have changed the ref before losing its reply.
+      assert.equal(msg, 'concurrent', 'the competing update really ran and remains the head');
+      assert.equal(w.task.effect.state, 'UNKNOWN');
+      assert.equal(w.task.effect.code, 'merge_unknown');
+      const after = git(w.repo, 'rev-parse', 'main');
+      const effectId = w.task.effect.id;
+      assert.equal(w.task.question, null, 'no new approval while outcome is uncertain');
+      assert.throws(() => w.worker.resume(w.task));
+      const rec = await w.worker.reconcile(w.task);
+      assert.equal(rec.state, 'UNKNOWN', 'absence of a positive receipt does not prove no effect');
+      assert.equal(w.task.effect.id, effectId, 'reconciliation does not replay');
+      assert.equal(w.task.question, null, 'uncertain effect remains locked');
+      assert.equal(git(w.repo, 'rev-parse', 'main'), after, 'read-only reconciliation preserves the concurrent commit');
+    }
   } finally { shim.remove(); }
 });
 
