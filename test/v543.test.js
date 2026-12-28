@@ -110,7 +110,7 @@ test('v5.4.3 bằng chứng: test sửa nguồn rồi khôi phục không đư�
 });
 
 test('v5.4.3 bằng chứng bắt buộc: thiếu hay hỏng bất kỳ phần nào (chưa test, mock, lệnh, kết quả, tree, commit gốc, commit, không cưỡng chế chỉ đọc) thì không có Merge/PR và effect bị chặn', async () => {
-  const full = { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' };
+  const full = { tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TREE', commit: 'C' };
   const bad = {
     'không có bằng chứng': null,
     'bằng chứng cũ không có verdict': { tested: true, reviewOk: true, mock: false },
@@ -209,7 +209,7 @@ test('v5.4.3 git effect: merge không xác nhận được (merge_unknown) -> d�
   const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: (c, b) => (b === 'main' ? 'B' : 'C') };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1', grant: { edit: true, by: 'user_command' } });
-  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' });
+  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TREE', commit: 'C' });
   task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: ev, reviewedTree: 'TREE', reviewedCommit: 'C' };
   const journal = []; const worker = new Worker({ orchestrator, engine, git: gitx, getRepo: () => repo, getRules: () => [{ class: 'shared', mode: 'allow' }], getTask: () => task, journal: { append: (e) => journal.push(e) }, onChange() {}, trustOk: () => true });
   worker.askMerge(task);

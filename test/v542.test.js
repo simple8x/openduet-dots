@@ -123,7 +123,7 @@ test('v5.4.2 tree đã test (bất biến, nhiều kiểu thay đổi trong lúc
     const unchanged = name === 'none' || name === 'ignored file only';
     assert.equal(run.testEvidence.tree, unchanged ? before : null, name);
     // Bằng chứng dựng từ kết quả này: cây đổi trong lúc test -> không merge được (stale_evidence), kể cả reviewedTree = cây sau test.
-    const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: run.testEvidence.tree, base: run.baseSha, commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: run.testEvidence.treeAfter, commit: 'C' }); // v5.4.3: phần chỉ đọc/commit giả lập, test này kiểm ràng buộc cây
+    const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: run.testEvidence.tree, base: run.baseSha, commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: run.testEvidence.treeAfter, commit: 'C' }); // v5.4.3: phần chỉ đọc/commit giả lập, test này kiểm ràng buộc cây
     const blk = T.evidenceBlock({ evidence: ev, reviewedTree: run.testEvidence.treeAfter, reviewedCommit: 'C', baseSha: run.baseSha });
     assert.equal(blk === null, unchanged, `${name}: ${blk && blk.code}`); // cây đổi trong lúc test: luôn bị chặn (thiếu cây đã test)
   }
@@ -139,7 +139,7 @@ function mworld(heads) {
   const gitx = { inspect: (cwd) => ({ cwd, identity: 'ID1', branch: 'main' }), headOf: (c, b) => heads[b] };
   const repo = { id: 'repo_a', name: 'a', cwd: dir, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'x', repoId: 'repo_a', baseBranch: 'main' }), { repoCwd: dir, repoIdentity: 'ID1' });
-  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C' });
+  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TREE', commit: 'C' });
   task.run = { id: 'run_1', taskId: task.id, status: 'await_merge', repoCwd: dir, baseBranch: 'main', baseSha: 'B', branchName: 'od/x', worktreePath: dir, useWorktree: true, steps: [], notes: [], evidence: ev, reviewedTree: 'TREE', reviewedCommit: 'C' };
   w.worker = new Worker({ orchestrator, engine, git: gitx, getRepo: () => repo, getRules: () => [{ class: 'shared', mode: 'allow' }], getTask: () => task, journal: { append() {} }, onChange() {}, trustOk: () => true });
   w.task = task;

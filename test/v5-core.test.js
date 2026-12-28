@@ -103,7 +103,7 @@ test('v5 idempotency: khoá mới, phát lại, xung đột, khoá sai định d
 test('v5 đề xuất: chỉ từ sự thật đo được, không từ lời agent', () => {
   const run = (ev, tree = 'abc') => ({ branchName: 'openduet/x', baseBranch: 'main', evidence: ev, reviewedTree: tree, reviewedCommit: 'c0', baseSha: 'b0' });
   // v5.4.3 (bạn chốt: thiếu bằng chứng thì chặn merge/PR): đề xuất merge chỉ khi bằng chứng đủ; mọi bằng chứng thiếu/cũ/mock: không có Merge/PR.
-  const full = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'abc', base: 'b0', commit: 'c0', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'abc', commit: 'c0', ...o });
+  const full = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'abc', base: 'b0', commit: 'c0', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'abc', commit: 'c0', ...o });
   assert.equal(T.mergeQuestion(run(full())).recommend, 'merge');
   const noMerge = (q) => !q.options.some((o) => ['merge', 'pr'].includes(o.id));
   assert.ok(noMerge(T.mergeQuestion(run(full({ mock: true })))), 'mock: không merge');
@@ -117,7 +117,7 @@ test('v5 đề xuất: chỉ từ sự thật đo được, không từ lời ag
   assert.equal(T.failedQuestion({ summary: 'x', noProgress: true }).recommend, 'revise');
   // v5.4 (hợp đồng bằng chứng): bằng chứng cũ không gắn tree/lệnh và không có kết luận reviewer KHÔNG đủ để tự merge.
   assert.equal(autoMergeOk({ evidence: { tested: true, reviewOk: true, mock: false }, reviewedTree: 't' }), false);
-  const fullW = (o = {}) => ({ evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 't', base: 'b', commit: 'c', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 't', commit: 'c', ...o }), reviewedTree: 't', reviewedCommit: 'c', baseSha: 'b' }); // v5.4.1: bằng chứng niêm phong
+  const fullW = (o = {}) => ({ evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', test: { command: 'npm test', exit: 0, tree: 't', base: 'b', commit: 'c', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 't', commit: 'c', ...o }), reviewedTree: 't', reviewedCommit: 'c', baseSha: 'b' }); // v5.4.1: bằng chứng niêm phong
   assert.equal(autoMergeOk(fullW()), true);
   for (const [k, o] of [['REJECT', { verdict: 'REJECT' }], ['UNKNOWN', { verdict: 'UNKNOWN' }], ['mock', { mock: true }], ['test tree khác', { test: { command: 'npm test', exit: 0, tree: 'x', base: 'b' } }], ['commit gốc khác', { test: { command: 'npm test', exit: 0, tree: 't', base: 'z' } }], ['không có lệnh', { test: { command: null, exit: 0, tree: 't', base: 'b' } }], ['review tree khác', { reviewTree: 'x' }]]) assert.equal(autoMergeOk(fullW(o)), false, k);
   assert.equal(autoMergeOk({ evidence: { tested: false, reviewOk: true, mock: false }, reviewedTree: 't' }), false);
@@ -131,7 +131,7 @@ test('v5 trạng thái: run v4 -> task; brief liệt kê việc cần bạn kèm
   assert.equal(T.stateOfRun('failed'), 'needs_you');
   assert.equal(T.stateOfRun('merged'), 'done');
   const a = T.newTask({ objective: 'Sửa đăng nhập', repoId: 'r' });
-  T.setQuestion(a, T.mergeQuestion({ branchName: 'b', baseBranch: 'main', evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 't', base: 'b0', commit: 'c0', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 't', commit: 'c0' }), reviewedTree: 't', reviewedCommit: 'c0', baseSha: 'b0' })); // v5.4.3: bằng chứng đủ
+  T.setQuestion(a, T.mergeQuestion({ branchName: 'b', baseBranch: 'main', evidence: T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 't', base: 'b0', commit: 'c0', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 't', commit: 'c0' }), reviewedTree: 't', reviewedCommit: 'c0', baseSha: 'b0' })); // v5.4.3: bằng chứng đủ
   const b = T.newTask({ objective: 'Gợi ý X', repoId: 'r', state: 'proposed', origin: 'checkin' });
   const text = T.brief([a, b]);
   assert.match(text, /1 việc cần bạn/);

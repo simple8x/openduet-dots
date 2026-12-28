@@ -34,6 +34,7 @@ function sealedEvidence(run) {
   return T.sealEvidence({
     tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [],
     test: { command: run.testCmd, exit: 0, tree: run.reviewedTree, base: run.baseSha, commit: run.reviewedCommit, readOnly: true, sandbox: { active: true, profile: 'engine', failClosed: false }, config: IS_NEW ? E.testConfigDigest(run) : undefined },
+    reviewReadOnly: true, reviewConfig: IS_NEW ? E.testConfigDigest(run) : undefined,
     reviewTree: run.reviewedTree, commit: run.reviewedCommit, base: run.baseSha, reviewer: 'codex', writer: 'codex',
   });
 }

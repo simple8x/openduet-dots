@@ -14,7 +14,7 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo "Cần chạy bằng root (admin)." >&2; exit 1; }
 id openduet >/dev/null 2>&1 || { echo "Chưa có tài khoản openduet: chạy deploy/setup-layout.sh trước." >&2; exit 1; }
 NODE=${OPENDUET_NODE:-/usr/bin/node}; GIT=/usr/bin/git; SETPRIV=/usr/bin/setpriv  # node ở nơi khác: OPENDUET_NODE=... và sửa ExecStart của unit
-for b in "$NODE" "$GIT" "$SETPRIV"; do [ -x "$b" ] || { echo "Thiếu $b (đường dẫn tuyệt đối, root sở hữu)." >&2; exit 1; }; done
+for b in "$NODE" "$GIT" "$SETPRIV" /usr/bin/flock /bin/sh; do [ -x "$b" ] || { echo "Thiếu $b (đường dẫn tuyệt đối, root sở hữu)." >&2; exit 1; }; done
 if ! getent group openduet-broker >/dev/null; then groupadd --system openduet-broker; fi
 if ! id openduet-broker >/dev/null 2>&1; then useradd --system --gid openduet-broker --home-dir /var/lib/openduet-broker/home --no-create-home --shell /usr/sbin/nologin openduet-broker; fi
 CU=$(id -u openduet); BU=$(id -u openduet-broker)

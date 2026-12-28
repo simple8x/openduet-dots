@@ -148,7 +148,7 @@ function mworld(evidence) {
   w.tasks.push(t);
   return { ...w, t };
 }
-const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TREE', commit: 'C', ...o }); // v5.4.3: đủ phần
+const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'npm test', exit: 0, tree: 'TREE', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TREE', commit: 'C', ...o }); // v5.4.3: đủ phần
 
 test('v5.4.1 P1 UNKNOWN: không có Merge/PR; chọn ép bị từ chối (review_unknown)', async () => {
   const m = mworld(ev({ verdict: 'UNKNOWN' }));

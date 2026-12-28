@@ -37,6 +37,7 @@ function shapeError(p) {
   if (!BRANCH.test(String(p.baseBranch || ''))) return 'baseBranch';
   if (!HEX.test(String(p.baseSha || '')) || !HEX.test(String(p.head || '')) || !HEX.test(String(p.tree || ''))) return 'commit/tree';
   if (p.action !== 'merge' && (!BRANCH.test(String(p.branch || '')) || !SLUG.test(String(p.repo || '')))) return 'branch/repo';
+  if (p.action !== 'merge' && p.branch === p.baseBranch) return 'head bằng base';
   if (p.action === 'pr_only' && !/^eff_[0-9a-f]{8,32}$/.test(String(p.carriedFrom || ''))) return 'carriedFrom';
   if (!Number.isSafeInteger(p.epoch) || p.epoch < 0) return 'epoch';
   if (!Number.isSafeInteger(p.exp)) return 'exp';

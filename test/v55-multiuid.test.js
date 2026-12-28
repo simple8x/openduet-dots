@@ -67,6 +67,13 @@ test('v5.5 3 UID thật: broker (odbroker) tách khỏi controller (odctl) và a
     assert.ok(await wait(cfg.socketPath), `broker không khởi động: ${blog}`);
     const sst = fs.statSync(cfg.socketPath);
     assert.equal(sst.uid, B.uid); assert.equal(sst.gid, C.gid); assert.equal(sst.mode & 0o777, 0o660);
+    // A second real process with the same broker UID/config cannot open the
+    // same ledger or unlink the live socket. Later controller IPC still works.
+    const contender = startAs(B);
+    assert.equal(contender.status, 2, contender.stderr);
+    assert.match(contender.stderr, /không khoá được sổ hiệu ứng/);
+    assert.equal(fs.statSync(cfg.socketPath).ino, sst.ino);
+
 
     // 3) Agent (odagent): không đọc khoá / sổ / home broker, không kết nối socket, không ghi đích.
     const atk = as(A, `

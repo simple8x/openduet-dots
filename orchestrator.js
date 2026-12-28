@@ -1672,6 +1672,10 @@ class Orchestrator {
     if (run.worktreePath && !isMock) {
       try { rsnap = makeTestSnapshot(run); preCommit = rsnap.commit; } catch (err) { rsnap = null; preCommit = null; noSnapshot = true; logSafe('[review snapshot]', err); }
     }
+    // Bind the reviewer's ACTUAL immutable dependency snapshot to the test
+    // evidence, not the live tree after review (which may have undergone ABA).
+    const reviewConfig = rsnap ? testConfigDigest(run, rsnap.deps) : null;
+    const reviewConfigMatches = !ev0 || ev0.mock || (reviewConfig !== null && ev0.config === reviewConfig);
     const preTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const review = this.addStep(run, 'reviewer', 'Review diff & an toàn thay đổi', run.agents.reviewer, rsnap ? { cwd: rsnap.cwd, roBinds: SANDBOX.active && !STRICT ? [rsnap.src, ...reviewerRoBinds(run)] : [] } : {});
     let rev;
@@ -1683,19 +1687,19 @@ class Orchestrator {
     run.reviewedTree = run.worktreePath ? tryWorktreeTree(run) : null;
     const postCommit = preCommit ? tryGit(run.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']) : null;
     const clean = preCommit ? tryGit(run.worktreePath, ['status', '--porcelain']) === '' : false;
-    run.reviewedCommit = preCommit && rsnapOk && postCommit === preCommit && clean ? preCommit : null;
+    run.reviewedCommit = preCommit && rsnapOk && reviewConfigMatches && postCommit === preCommit && clean ? preCommit : null;
     run.reviewReadOnly = Boolean(rsnap) && SANDBOX.active; // chỉ đọc được cưỡng chế khi sandbox chạy
     // Bằng chứng cho đề xuất và cho luật tự merge: chỉ là sự thật đo được. Kết luận của reviewer chỉ tính khi bước review
     // thoát 0, có dòng VERDICT hợp lệ, và tree không đổi trong lúc review.
     // v5.5.1: không dựng được snapshot (vd symlink không được hỗ trợ) -> review trên cây sống không thành kết luận.
-    const verdict = noSnapshot ? { verdict: 'UNKNOWN', reasons: ['không dựng được snapshot để review'] } : rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout, run.contract?.criteria?.length || 0) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
+    const verdict = noSnapshot ? { verdict: 'UNKNOWN', reasons: ['không dựng được snapshot để review'] } : !reviewConfigMatches ? { verdict: 'UNKNOWN', reasons: ['snapshot của reviewer khác cấu hình/deps đã test'] } : rev.code === 0 && preTree === run.reviewedTree && (!preCommit || run.reviewedCommit) ? parseVerdict(rev.stdout, run.contract?.criteria?.length || 0) : { verdict: 'UNKNOWN', reasons: [rev.code === 0 ? 'tree đổi trong lúc review' : 'bước review lỗi'] };
     run.evidence = sealEvidence({ // v5.4.1: niêm phong (mã băm nội dung), đóng băng trong bộ nhớ
       tested: Boolean(run.testCmd) && !isMock && Boolean(ev0 && !ev0.mock && ev0.exit === 0),
       reviewOk: rev.code === 0, mock: isMock,
       verdict: verdict.verdict, reasons: verdict.reasons,
       test: ev0 ? { command: ev0.command, exit: ev0.exit, tree: ev0.tree, treeBefore: ev0.treeBefore || null, treeAfter: ev0.treeAfter || null, base: ev0.base, commit: ev0.commit || null, readOnly: ev0.readOnly === true, sandbox: ev0.sandbox || null, config: ev0.config || null } : null,
       reviewTree: run.reviewedTree, commit: run.reviewedCommit || null, base: run.baseSha || null, reviewer: run.agents.reviewer, writer: run.agents.coder,
-      contract: run.contract?.hash || null, reviewReadOnly: run.reviewReadOnly === true, // v5.4.4 (GAP-A1, GAP-B2)
+      contract: run.contract?.hash || null, reviewReadOnly: run.reviewReadOnly === true, reviewConfig, // v5.4.4 (GAP-A1, GAP-B2)
     });
     run.staleTree = false;
 

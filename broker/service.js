@@ -44,8 +44,9 @@ function boundaryChecks() {
     for (const a of cfg.agentUids || []) if (UID === a) bad.push('broker cùng uid với agent');
     if (!Array.isArray(cfg.agentUids) || !cfg.agentUids.length) bad.push('thiếu agentUids');
     const t = C.trustedPath(cfgPath, OWN); if (t) bad.push(`cấu hình: ${t}`);
-    for (const d of [cfg.stateDir, cfg.home]) { const e = C.privateDir(d, UID); if (e) bad.push(e); }
-    const sd = C.groupDir(path.dirname(cfg.socketPath), UID); if (sd) bad.push(`thư mục socket: ${sd}`);
+    for (const d of [cfg.stateDir, cfg.home]) { const e = C.privateDir(d, UID) || C.trustedPath(d, OWN); if (e) bad.push(e); }
+    const sd = C.groupDir(path.dirname(cfg.socketPath), UID) || C.trustedPath(path.dirname(cfg.socketPath), OWN); if (sd) bad.push(`thư mục socket: ${sd}`);
+    const kp = C.trustedPath(cfg.keyFile, OWN); if (kp) bad.push(`khoá permit: ${kp}`);
     try { const st = fs.statSync(cfg.keyFile); if (st.uid !== UID && st.uid !== 0) bad.push('khoá permit không thuộc broker/root'); if (st.mode & 0o027) bad.push('khoá permit: nhóm ghi được hoặc người khác đọc được'); } catch { bad.push('không đọc được khoá permit'); }
     for (const t2 of cfg.targets || []) {
       if (t2.kind === 'local') { const e = C.trustedPath(t2.path, OWN); if (e) bad.push(`đích local: ${e}`); }
@@ -57,7 +58,7 @@ function boundaryChecks() {
 const bad = boundaryChecks();
 if (bad.length) die(bad.join('; '));
 const BIN = {};
-for (const [k, cands] of Object.entries({ git: [cfg.bin?.git, '/usr/bin/git'], gh: [cfg.bin?.gh, '/usr/bin/gh'], setpriv: [cfg.bin?.setpriv, '/usr/bin/setpriv'] })) {
+for (const [k, cands] of Object.entries({ git: [cfg.bin?.git, '/usr/bin/git'], gh: [cfg.bin?.gh, '/usr/bin/gh'], setpriv: [cfg.bin?.setpriv, '/usr/bin/setpriv'], flock: ['/usr/bin/flock', '/bin/flock'], sh: ['/bin/sh'] })) {
   // Binary do chủ hệ thống chỉ định mà không tin cậy -> từ chối (không âm thầm rơi về binary khác).
   if (!INSECURE && cands[0]) { const own = C.pinBin([cands[0]], OWN); if (!own.bin) die(`${k} chỉ định không tin cậy: ${own.tried.join('; ')}`); }
   const r = C.pinBin(cands, OWN, { check: !INSECURE });
@@ -70,7 +71,8 @@ const HOME = cfg.home;
 const STORES = path.join(cfg.stateDir, 'stores');
 fs.mkdirSync(STORES, { recursive: true, mode: 0o700 });
 const TRANSPORTS = TEST ? ['https', 'file'] : ['https'];
-const CHILD_PATH = typeof cfg.childPath === 'string' && cfg.childPath.split(':').every((d) => path.isAbsolute(d)) ? cfg.childPath : '/usr/bin:/bin';
+const CHILD_PATH = cfg.childPath === undefined ? '/usr/bin:/bin' : cfg.childPath;
+if (typeof CHILD_PATH !== 'string' || !CHILD_PATH.split(':').every((d) => path.isAbsolute(d) && (INSECURE || C.trustedPath(d, OWN) === null))) die('childPath không tin cậy');
 const prefixes = TEST ? (cfg.testPrefixes || []).map((p) => { try { return fs.realpathSync(p); } catch { return null; } }).filter(Boolean) : [];
 const under = (p, base) => p === base || p.startsWith(base.endsWith('/') ? base : `${base}/`);
 
@@ -82,6 +84,19 @@ function checkpoint(name) {
   if (f.failSavesAfter === name) failing = true; // đĩa đầy từ điểm này (tới khi bỏ tiêm lỗi)
   if (f.crashAt === name) { process.stderr.write(`[fault] crash tại ${name}\n`); process.kill(process.pid, 'SIGKILL'); }
 }
+
+// Linux kernel flock, not a read/check/write PID file. The fd stays open in THIS
+// process: flock(1) inherits the same open file description as fd 3. It is
+// acquired before loading the ledger or unlinking any IPC endpoint and falls
+// away automatically on death. Never unlink/replace the lock inode.
+const lockPath = path.join(cfg.stateDir, 'broker.lock');
+let ledgerLock;
+try {
+  ledgerLock = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+  const st = fs.fstatSync(ledgerLock);
+  if (!st.isFile() || st.uid !== UID || (st.mode & 0o077)) throw new Error('lock không tin cậy');
+  execFileSync(BIN.flock, ['-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', ledgerLock], env: { PATH: '/usr/bin:/bin' } });
+} catch (err) { die(`không khoá được sổ hiệu ứng (broker khác hoặc lỗi lock): ${err.message}`); }
 
 // ---------- sổ bền ----------
 const LEDGER = path.join(cfg.stateDir, 'ledger.json');
@@ -109,9 +124,10 @@ function settle(e, expected, patch) {
 
 // ---------- khoá một phiên bản + khôi phục ----------
 const PIDF = path.join(cfg.stateDir, 'broker.pid');
-try { const o = JSON.parse(fs.readFileSync(PIDF, 'utf8')); if (o.pid !== process.pid && C.procStart(o.pid) && C.procStart(o.pid) === o.start) die(`một broker khác đang chạy (pid ${o.pid})`); } catch { /* không có */ }
+// PID file is diagnostic only; ledgerLock is the exclusive authority.
 writeFileAtomic(PIDF, JSON.stringify({ pid: process.pid, start: C.procStart(process.pid) }));
 const live = new Set();
+const reconciling = new Set();
 (function recover() {
   let changed = false;
   for (const e of Object.values(L.effects)) {
@@ -152,17 +168,36 @@ function gitSync(args, { cwd = STORES, input, gitDir } = {}) {
 const gitTry = (args, o) => { try { return gitSync(args, o); } catch { return null; } };
 // Tiến trình con có tác động mạng: nhóm tiến trình riêng, chết theo broker (setpriv --pdeathsig KILL), pid + thời điểm khởi
 // động ghi vào sổ TRƯỚC khi chờ (khởi động lại thì cách ly).
-function tracked(e, bin, args, { cwd, envv }) {
+function tracked(e, bin, args, { cwd, envv, effect = false }) {
   return new Promise((resolve) => {
-    const argv = BIN.setpriv ? [BIN.setpriv, ['--pdeathsig', 'KILL', '--', bin, ...args]] : [bin, args];
+    // The trusted wrapper cannot exec Git/gh until the broker writes one
+    // token to its pipe. EOF (including broker death before pdeathsig is
+    // installed), failed tracking or revoked/expired permit leaves it gated.
+    const gate = 'IFS= read -r token && [ "$token" = OD_DISPATCH ] || exit 125; exec "$@"';
+    const argv = [BIN.setpriv, ['--pdeathsig', 'KILL', '--', BIN.sh, '-c', gate, 'od-gate', bin, ...args]];
     let child;
-    try { child = spawn(argv[0], argv[1], { cwd, env: envv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { resolve({ code: -1, stdout: '', stderr: err.message, spawnError: true }); return; }
-    let out = ''; let errs = '';
+    try { child = spawn(argv[0], argv[1], { cwd, env: envv, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (err) { resolve({ code: -1, stdout: '', stderr: err.message, spawnError: true, notReleased: true }); return; }
+    let out = ''; let errs = ''; let released = false; let reason = null;
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { errs += d; });
-    child.on('error', (err) => resolve({ code: -1, stdout: out, stderr: `${errs}${err.message}`, spawnError: true }));
-    child.on('close', (code) => resolve({ code, stdout: out, stderr: errs }));
-    if (child.pid) { e.child = { pid: child.pid, start: C.procStart(child.pid) }; try { save(); } catch { /* ghi pid lỗi: khởi động lại vẫn UNKNOWN */ } }
+    child.stdin.on('error', () => {}); // child may die before receiving the gate
+    child.on('error', (err) => resolve({ code: -1, stdout: out, stderr: `${errs}${err.message}`, spawnError: true, notReleased: !released, reason }));
+    child.on('close', (code) => resolve({ code, stdout: out, stderr: errs, notReleased: !released, reason }));
+    try {
+      if (!child.pid) throw new Error('không có pid con');
+      const start = C.procStart(child.pid);
+      if (!start) throw new Error('không đo được định danh tiến trình con');
+      e.child = { pid: child.pid, start };
+      save(); // must succeed DURABLY before the irreversible command can run
+      reason = effect ? fenced(e) : null;
+      if (reason) { child.stdin.end(); return; }
+      released = true;
+      child.stdin.end('OD_DISPATCH\n');
+    } catch (err) {
+      reason = { code: 'broker_child_tracking_failed', error: scrub(err.message) };
+      child.stdin.end(); // no token: no effect, even if the child outlives us
+      // The wrapper is still gated; wait for close, and never authorize it.
+    }
   });
 }
 
@@ -257,7 +292,8 @@ async function gh(e, args, { repo, host }) {
   const cwd = path.join(STORES, `${e.id}.gh`); fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const envv = { ...env({ gh: true, devGh: e.devGh }), GH_REPO: repo };
   if (host && host !== 'github.com' && host !== 'local') envv.GH_HOST = host;
-  const r = await tracked(e, bin, args, { cwd, envv });
+  const r = await tracked(e, bin, args, { cwd, envv, effect: args[0] === 'pr' && args[1] === 'create' });
+  if (r.notReleased && args[0] === 'pr' && args[1] === 'create') throw Object.assign(new Error(r.reason?.error || 'lệnh tạo PR chưa mở gate'), { code: r.reason?.code || 'pr_not_released', notReleased: true });
   if (r.code !== 0) throw new Error(`gh ${args[0]} ${args[1] || ''}: ${scrub(r.stderr || r.stdout)}`);
   return r.stdout.trim();
 }
@@ -291,7 +327,8 @@ async function runMerge(e, store) {
   if (!bare) {
     if (gitTry(['symbolic-ref', '-q', 'HEAD'], { cwd: T }) !== ref) return refuse('stale_base', `repo đích không ở nhánh ${e.baseBranch}`);
     if (gitTry(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { cwd: T })) return refuse('repo_busy', 'repo đích có merge dở dang');
-    if (gitTry(['status', '--porcelain', '--untracked-files=no'], { cwd: T })) return refuse('repo_dirty', 'repo đích có thay đổi chưa commit');
+    const dirty = gitTry(['status', '--porcelain', '--untracked-files=no'], { cwd: T });
+    if (dirty === null || dirty) return refuse('repo_dirty', 'không xác minh được repo đích sạch hoặc repo có thay đổi chưa commit');
   }
   // Chép pack ĐÃ KIỂM từ kho broker sang kho object của đích (tmp + rename).
   const objs = path.resolve(T, gitSync(['rev-parse', '--git-path', 'objects'], { cwd: T }), 'pack');
@@ -308,13 +345,15 @@ async function runMerge(e, store) {
   checkpoint('before_merge_dispatch');
   const stale = fenced(e);
   if (stale) return refuse(stale.code, stale.error);
-  settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'merge', prepared: M, dispatchedAt: new Date().toISOString() });
+  settle(e, 'INTENT', { state: 'DISPATCHED', phase: 'merge', prepared: M, dispatchGate: 'pid-fsynced-v1', child: null, dispatchedAt: new Date().toISOString() });
   checkpoint('after_merge_dispatch');
   const mergeFence = fenced(e);
   if (mergeFence) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: mergeFence.code, error: mergeFence.error });
-  try { g(['-c', 'core.logAllRefUpdates=always', 'update-ref', '-m', `openduet-broker ${e.id}`, ref, M, e.baseSha]); } catch {
-    return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: 'cas_failed', error: 'nhánh đích không còn ở commit gốc (CAS từ chối); không đổi gì' });
-  }
+  const r = await tracked(e, BIN.git, [...FLAGS, '-c', 'core.logAllRefUpdates=always', 'update-ref', '-m', `openduet-broker ${e.id}`, ref, M, e.baseSha], { cwd: T, envv: env(), effect: true });
+  if (r.notReleased) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: r.reason?.code || 'merge_not_released', error: r.reason?.error || 'lệnh merge chưa mở gate' });
+  // A lost response (signal, IO error after CAS) is not a failed CAS.
+  // Only positive receipt evidence can promote a released effect out of UNKNOWN.
+  if (r.code !== 0) return settle(e, 'DISPATCHED', { state: 'UNKNOWN', code: 'merge_unknown', error: `update-ref đã gửi nhưng không xác nhận được: ${scrub(r.stderr)}` });
   checkpoint('after_update_ref');
   try { settle(e, 'DISPATCHED', { receipts: { ...e.receipts, merge: { commit: M, base: e.baseSha, sha: e.head, at: new Date().toISOString() } } }); } catch (err) {
     e.receipts = { ...e.receipts, merge: { commit: M, base: e.baseSha, sha: e.head, unpersisted: true } };
@@ -361,7 +400,8 @@ async function runPr(e, store) {
     checkpoint('after_push_dispatch');
     const pushFence = fenced(e);
     if (pushFence) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: pushFence.code, error: pushFence.error });
-    const r = await tracked(e, BIN.git, [...FLAGS, `--git-dir=${store}`, 'push', '--porcelain', 'dest', `${e.head}:${ref}`], { cwd: store, envv: env() });
+    const r = await tracked(e, BIN.git, [...FLAGS, `--git-dir=${store}`, 'push', '--porcelain', 'dest', `${e.head}:${ref}`], { cwd: store, envv: env(), effect: true });
+    if (r.notReleased) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: r.reason?.code || 'push_not_released', error: r.reason?.error || 'lệnh push chưa mở gate' });
     checkpoint('after_push');
     const line = r.stdout.split('\n').find((l) => l.includes(`\t${e.head}:${ref}\t`) || l.includes(`:${ref}\t`));
     if (r.code !== 0 && line && line.startsWith('!') && line.includes('[remote rejected]')) return settle(e, 'DISPATCHED', { state: 'NOT_APPLIED', code: 'push_rejected', error: `remote từ chối push: ${scrub(line)}` });
@@ -374,6 +414,20 @@ async function runPr(e, store) {
     }
     checkpoint('after_push_receipt');
   }
+  // Re-read both refs after the last push (or carried receipt), in one
+  // observation immediately before dispatch. A move already visible at this
+  // boundary requires a new approval; never call create on a stale base/head.
+  // GitHub's create-by-ref API itself has no expected-OID CAS; external
+  // concurrent changes after observation remain a documented external race.
+  const bRef = `refs/heads/${e.baseBranch}`;
+  const rr = await tracked(e, BIN.git, [...FLAGS, `--git-dir=${store}`, 'ls-remote', 'dest', bRef, ref], { cwd: store, envv: env() });
+  const lines = rr.stdout.trim().split('\n').map((l) => l.split('\t'));
+  const exactRef = (name, sha) => {
+    const hits = lines.filter((parts) => parts[1] === name);
+    return hits.length === 1 && hits[0].length === 2 && hits[0][0] === sha;
+  };
+  if (rr.code !== 0 || !exactRef(bRef, e.baseSha) || !exactRef(ref, e.head))
+    return settle(e, 'DISPATCHED', { state: 'PARTIAL', code: 'pr_refs_stale', prCreate: 'not_dispatched', error: 'đã push nhưng không xác nhận được cả base/head đã duyệt trước tạo PR' });
   const body = e.body || ''; let out;
   // v5.5.1: thu hồi/hết hạn giữa push và tạo PR: không gọi gh. Push đã xảy ra -> PARTIAL, giữ receipt; tạo PR cần duyệt mới.
   const stale = fenced(e);
@@ -384,6 +438,7 @@ async function runPr(e, store) {
   if (prFence) return settle(e, 'DISPATCHED', { state: 'PARTIAL', prCreate: 'not_dispatched', code: prFence.code, error: prFence.error });
   // gh tạo PR lỗi: PR có thể đã được tạo phía remote (danh sách PR có thể trễ) -> UNKNOWN, giữ receipt push; Đối soát đo sau.
   try { out = await gh(e, ['pr', 'create', '--repo', t.repo, '--head', e.branch, '--base', e.baseBranch, '--title', e.title || e.branch, '--body', body], t); } catch (err) {
+    if (err.notReleased) return settle(e, 'DISPATCHED', { state: 'PARTIAL', prCreate: 'not_dispatched', code: err.code, error: `đã push; chưa tạo PR: ${err.message}` });
     return settle(e, 'DISPATCHED', { state: 'UNKNOWN', code: 'pr_unknown', error: `đã push; tạo PR lỗi, kết quả không rõ: ${err.message}` });
   }
   checkpoint('after_pr_create');
@@ -406,6 +461,9 @@ async function reconcile(e) {
     const T = e.target.path; const ref = `refs/heads/${e.baseBranch}`;
     const now = gitTry(['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd: T });
     facts.refNow = now;
+    if (e.receipts?.merge && !e.receipts.merge.unpersisted && e.receipts.merge.commit === e.prepared) {
+      return settle(e, 'UNKNOWN', { state: 'CONFIRMED', result: { commit: e.prepared }, facts });
+    }
     if (e.prepared && now && (now === e.prepared || gitTry(['merge-base', '--is-ancestor', e.prepared, now], { cwd: T }) === '')) {
       return settle(e, 'UNKNOWN', { state: 'CONFIRMED', result: { commit: e.prepared }, receipts: { ...e.receipts, merge: e.receipts?.merge || { commit: e.prepared, base: e.baseSha, sha: e.head, reconciled: true } }, facts });
     }
@@ -415,8 +473,13 @@ async function reconcile(e) {
       facts.reverted = true; // đã merge (reflog của đích, do broker sở hữu), sau đó bị đổi lại
       return settle(e, 'UNKNOWN', { state: 'CONFIRMED', result: { commit: e.prepared, reverted: true }, receipts: { ...e.receipts, merge: e.receipts?.merge || { commit: e.prepared, base: e.baseSha, sha: e.head, reconciled: true } }, facts });
     }
-    // Chưa từng tới update-ref (không có commit đã chuẩn bị) hoặc reflog (broker ghi khi update-ref) không có commit đó.
-    return settle(e, 'UNKNOWN', { state: 'NOT_APPLIED', code: e.prepared ? 'reflog_proves_not_applied' : 'not_dispatched', facts });
+    // Only the NEW durable gate protocol can prove no release: the child
+    // identity has to be persisted before the command receives its token.
+    if (e.dispatchGate === 'pid-fsynced-v1' && !e.child)
+      return settle(e, 'UNKNOWN', { state: 'NOT_APPLIED', code: 'merge_not_released', facts });
+    // History absence may be retention, deletion or read failure. Keep the
+    // target locked after any possible release; it is not proof of no effect.
+    return settle(e, 'UNKNOWN', { code: 'merge_unproven', facts });
   }
   const store = newStore(`${e.id}-rec`);
   try {
@@ -453,8 +516,10 @@ function admit(p, req) {
   if (p.epoch < L.minEpoch) return { code: 'permit_revoked', error: 'permit thuộc epoch đã thu hồi' };
   const t = allowTarget(p.target, p.repo);
   if (t.why) return { code: 'target_denied', error: t.why };
+  const wanted = new Set([p.baseBranch, ...(p.action === 'merge' ? [] : [p.branch])]);
   for (const o of Object.values(L.effects)) {
-    if (LOCKS.has(o.state) && o.target?.id === t.id && (o.baseBranch === p.baseBranch || (o.branch && o.branch === p.branch))) return { code: 'effect_in_flight', error: `tác động ${o.id} trên cùng đích chưa kết thúc` };
+    const held = [o.baseBranch, ...(o.action === 'merge' ? [] : [o.branch])];
+    if (LOCKS.has(o.state) && o.target?.id === t.id && held.some((r) => wanted.has(r))) return { code: 'effect_in_flight', error: `tác động ${o.id} trên cùng đích chưa kết thúc` };
   }
   if (p.action === 'pr_only' && (!L.effects[p.carriedFrom] || !L.effects[p.carriedFrom].receipts?.push)) return { code: 'partial_receipt_mismatch', error: 'không có receipt push trong sổ broker' };
   if (req.body.devGh !== undefined && !(TEST && typeof req.body.devGh === 'string' && path.isAbsolute(req.body.devGh))) return { code: 'permit_invalid', error: 'devGh chỉ dùng ở mode test' };
@@ -509,7 +574,9 @@ function dispatchOp(req, send, setSession) {
   if (req.op === 'reconcile') {
     const e = L.effects[b.effectId];
     if (!e) return send({ ok: true, entry: null });
-    reconcile(e).then((r) => send({ ok: true, entry: view(e), inFlight: Boolean(r && r.inFlight) }), (err) => send({ ok: true, entry: view(e), code: err.code || 'reconcile_failed', error: err.message }));
+    if (reconciling.has(e.id)) return send({ ok: true, entry: view(e), inFlight: true });
+    reconciling.add(e.id);
+    reconcile(e).then((r) => send({ ok: true, entry: view(e), inFlight: Boolean(r && r.inFlight) }), (err) => send({ ok: true, entry: view(e), code: err.code || 'reconcile_failed', error: err.message })).finally(() => reconciling.delete(e.id));
     return undefined;
   }
   if (req.op === 'execute') {

@@ -74,6 +74,10 @@ function evidenceBlock(run) {
   // v5.4.4 (GAP-P1): cấu hình thực thi do harness đo phải có trong bằng chứng (sandbox chạy, hồ sơ, mã băm cấu hình test).
   if (!t.sandbox || t.sandbox.active !== true || !t.sandbox.profile || !t.config) return none('Bằng chứng test thiếu cấu hình thực thi do harness đo (sandbox, hồ sơ, cấu hình test).');
   if (!t.tree || !t.base || !t.commit) return none('Bằng chứng test thiếu cây, commit gốc hoặc commit đã test (test đã làm đổi nguồn, hay không dựng được snapshot).');
+  // Legacy evidence omits the actual reviewer dependency snapshot hash. Do
+  // not migrate by copying the test hash: only a new real review can measure it.
+  if (ev.reviewReadOnly !== true || !ev.reviewConfig) return none('Bằng chứng review thiếu snapshot chỉ đọc hoặc mã băm cấu hình đã review; cần test và review lại.');
+  if (ev.reviewConfig !== t.config) return { code: 'stale_evidence', why: 'Snapshot cấu hình/deps đã review khác snapshot đã test.' };
   if (t.tree !== run.reviewedTree || t.base !== (run.baseSha || null)) return { code: 'stale_evidence', why: 'Kết quả test không gắn với đúng nội dung được review (tree hoặc commit gốc khác).' };
   // v5.4.4: bằng chứng review gắn đúng hợp đồng nghiệm thu đã chốt lúc tạo run (run cũ không có hợp đồng: bỏ qua kiểm này).
   if (run.contract && (!contractIntact(run.contract) || ev.contract !== run.contract.hash)) return { code: 'stale_evidence', why: 'Hợp đồng nghiệm thu đã đổi sau khi chốt, hoặc review không chấm theo hợp đồng đó.' };

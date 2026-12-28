@@ -38,7 +38,7 @@ function world({ engineWrap = (e) => e, tasksIn = null } = {}) {
   fs.writeFileSync(path.join(wt.worktreePath, 'work.js'), 'module.exports = 1;\n');
   const run = { id: runId, repoCwd: repo, ...wt, title: 'việc thử', goal: 'việc thử', agents: { coder: 'codex', reviewer: 'codex' }, agentLabels: {}, models: {}, testCmd: 'true', maxRetries: 0, steps: [], notes: [], status: 'await_merge', useWorktree: true, summary: 'ok' };
   E.pinReviewed(run);
-  run.evidence = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'true', exit: 0, tree: run.reviewedTree, base: run.baseSha, commit: run.reviewedCommit, readOnly: true, sandbox: { active: true, profile: 'engine' }, config: E.testConfigDigest(run) }, reviewTree: run.reviewedTree, commit: run.reviewedCommit });
+  run.evidence = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'true', exit: 0, tree: run.reviewedTree, base: run.baseSha, commit: run.reviewedCommit, readOnly: true, sandbox: { active: true, profile: 'engine' }, config: E.testConfigDigest(run) }, reviewReadOnly: true, reviewConfig: E.testConfigDigest(run), reviewTree: run.reviewedTree, commit: run.reviewedCommit });
   const task = Object.assign(T.newTask({ objective: 'việc thử', repoId: 'repo_a', baseBranch: 'main' }), { kind: 'work', state: 'working', repoCwd: repo, repoIdentity: G.identity(repo), grant: { edit: true, by: 'user_command' } });
   task.run = run; run.taskId = task.id;
   const w = { repo, run, task, tasks: new Map([[task.id, task]]), counts: { merge: 0, pr: 0 }, snaps: [] };

@@ -33,7 +33,7 @@ function world({ engineWrap = (e) => e, rules = [{ class: 'shared', mode: 'allow
   fs.writeFileSync(path.join(wt.worktreePath, 'work.js'), 'module.exports = 1;\n');
   const run = { id: runId, repoCwd: repo, ...wt, title: 'việc thử', goal: 'việc thử', agents: { coder: 'codex', reviewer: 'codex' }, agentLabels: {}, models: {}, testCmd: 'true', maxRetries: 0, steps: [], notes: [], status: 'await_merge', useWorktree: true, summary: 'ok' };
   E.pinReviewed(run);
-  run.evidence = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'true', exit: 0, tree: run.reviewedTree, base: run.baseSha, commit: run.reviewedCommit, readOnly: true, sandbox: { active: true, profile: 'engine' }, config: E.testConfigDigest(run) }, reviewTree: run.reviewedTree, commit: run.reviewedCommit });
+  run.evidence = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 'true', exit: 0, tree: run.reviewedTree, base: run.baseSha, commit: run.reviewedCommit, readOnly: true, sandbox: { active: true, profile: 'engine' }, config: E.testConfigDigest(run) }, reviewReadOnly: true, reviewConfig: E.testConfigDigest(run), reviewTree: run.reviewedTree, commit: run.reviewedCommit });
   const tasks = new Map();
   const repoCfg = { id: 'repo_a', name: 'a', cwd: repo, trust: 'trusted' };
   const task = Object.assign(T.newTask({ objective: 'việc thử', repoId: 'repo_a', baseBranch: 'main' }), { kind: 'work', state: 'working', repoCwd: repo, repoIdentity: G.identity(repo), grant: { edit: true, by: 'user_command' } });
@@ -201,7 +201,7 @@ test('v5.4.4 CAS ref nguyên tử (v5.5: trong broker): nhánh đích lệch com
 
 // ---------- 6 gap trong ARCHITECTURE-MAP-v5.4.3.md ----------
 test('v5.4.4 GAP-S1 vòng đời: một trạng thái duy nhất suy ra từ sự thật đo được (không từ lời agent)', () => {
-  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 't', exit: 0, tree: 'TR', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TR', commit: 'C' });
+  const ev = T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 't', exit: 0, tree: 'TR', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TR', commit: 'C' });
   const run = (o = {}) => ({ status: 'await_merge', evidence: ev, reviewedTree: 'TR', reviewedCommit: 'C', baseSha: 'B', branchName: 'b', baseBranch: 'main', ...o });
   const cases = [
     [{ state: 'queued' }, 'QUEUED'],
@@ -228,7 +228,7 @@ test('v5.4.4 GAP-S1 vòng đời: một trạng thái duy nhất suy ra từ s�
 test('v5.4.4 GAP-A1 hợp đồng nghiệm thu: chốt trước khi code; review chấm từng tiêu chí; hợp đồng đổi sau đó thì không merge', () => {
   const c = T.contractOf({ criteria: ['API trả 200 cho /health', 'Không đổi schema DB'], constraints: ['Không thêm dependency'] });
   assert.equal(c.criteria.length, 2); assert.ok(T.contractIntact(c));
-  const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 't', exit: 0, tree: 'TR', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewTree: 'TR', commit: 'C', contract: c.hash, ...o });
+  const ev = (o = {}) => T.sealEvidence({ tested: true, reviewOk: true, mock: false, verdict: 'ACCEPT', reasons: [], test: { command: 't', exit: 0, tree: 'TR', base: 'B', commit: 'C', readOnly: true, sandbox: { active: true, profile: 'engine' }, config: 'CFG' }, reviewReadOnly: true, reviewConfig: 'CFG', reviewTree: 'TR', commit: 'C', contract: c.hash, ...o });
   const run = (o = {}) => ({ evidence: ev(), reviewedTree: 'TR', reviewedCommit: 'C', baseSha: 'B', branchName: 'b', baseBranch: 'main', contract: c, ...o });
   assert.equal(T.evidenceBlock(run()), null);
   assert.equal(T.evidenceBlock(run({ evidence: ev({ contract: null }) }))?.code, 'stale_evidence', 'review không gắn hợp đồng');
