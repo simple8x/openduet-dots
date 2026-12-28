@@ -76,57 +76,51 @@ jobs:
           set +e
           docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
             orchestra:ci python3 -m unittest discover -s tests -v 2>&1 | tee suite.log
-          status=${PIPESTATUS[0]}
+          statuses=("${PIPESTATUS[@]}")
           set -e
-          if [ "$status" -ne 0 ]; then
-            echo "the suite failed"
+          if [ "${statuses[0]}" -ne 0 ] || [ "${statuses[1]}" -ne 0 ]; then
+            echo "the suite or log capture failed"
             exit 1
           fi
-          python3 - <<'PY'
-          import re, sys
-          text = open("suite.log").read()
-          ran = re.search(r"Ran (\d+) tests", text)
-          if not ran:
-              print("the suite never ran a test")
-              sys.exit(1)
-          if int(ran.group(1)) <= 0:
-              print("the suite ran no test")
-              sys.exit(1)
-          failures = len(re.findall(r"^FAIL: ", text, re.M))
-          errors = len(re.findall(r"^ERROR: ", text, re.M))
-          skipped = re.search(r"skipped=(\d+)", text)
-          skipped = int(skipped.group(1)) if skipped else 0
-          print("ran:", ran.group(1), "failures:", failures, "errors:", errors, "skipped:", skipped)
-          if failures or errors:
-              sys.exit(1)
-          if skipped:
-              print("a test was skipped, the suite has to run everything")
-              sys.exit(1)
-          PY
+          python3 -m tests.ci_summary suite.log
       - name: Every group runs and none of them is skipped
         run: |
           set -o pipefail
-          for module in $(ls tests/test_*.py | sed 's#/#.#; s#\.py$##'); do
+          shopt -s nullglob
+          files=(tests/test_*.py)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "NO TEST GROUPS FOUND"
+            exit 1
+          fi
+          total=0
+          for file in "${files[@]}"; do
+            module="${file%.py}"
+            module="${module//\//.}"
             echo "== $module"
             set +e
             docker run --rm --privileged --user root -v "$PWD:/src" -w /src -e PYTHONPATH=/src \
               orchestra:ci python3 -m unittest "$module" -v 2>&1 | tee "$module.log" >/dev/null
-            status=${PIPESTATUS[0]}
+            statuses=("${PIPESTATUS[@]}")
             set -e
-            if [ "$status" -ne 0 ]; then
-              echo "BROKEN GROUP: $module"
+            if [ "${statuses[0]}" -ne 0 ] || [ "${statuses[1]}" -ne 0 ]; then
+              echo "BROKEN GROUP OR LOG CAPTURE: $module"
               tail -20 "$module.log"
               exit 1
             fi
-            if ! grep -qE "Ran [0-9]+ tests" "$module.log"; then
-              echo "THE GROUP NEVER RAN: $module"
+            if ! count=$(python3 -m tests.ci_summary "$module.log" --count-only); then
+              echo "GROUP DID NOT PASS EVERY TEST: $module"
+              tail -20 "$module.log"
               exit 1
             fi
-            if grep -qE "skipped=[1-9]" "$module.log"; then
-              echo "SKIPPED GROUP: $module"
-              exit 1
-            fi
+            echo "ran: $count failures: 0 errors: 0 skipped: 0"
+            total=$((total + count))
           done
+          expected=$(python3 -m tests.ci_summary suite.log --count-only)
+          if [ "$total" -ne "$expected" ]; then
+            echo "GROUP TOTAL $total DOES NOT MATCH SUITE TOTAL $expected"
+            exit 1
+          fi
+          echo "all ${#files[@]} groups ran all $total tests"
 
   regressions-are-red-before-the-fix:
     name: the first four defects fail without the fix
