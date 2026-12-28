@@ -14,7 +14,7 @@ import unittest
 from orchestra.core.sandbox import WorkerSandbox
 from orchestra.core.system import System
 from orchestra.core.tools import ToolExecutor
-from tests.helpers import harness_script, make_remote, remote_branches, remote_sha
+from tests.helpers import harness_script, make_remote, remote_branches, remote_sha, configure_trusted_fixture
 
 
 class TestGitWorkflow(unittest.TestCase):
@@ -32,6 +32,7 @@ class TestGitWorkflow(unittest.TestCase):
         self.repo = self.system.repos.add(
             name="demo", url=self.remote, provider="git", default_branch="main"
         )
+        configure_trusted_fixture(self.system, self.tmp)
 
     def tearDown(self):
         self.system.close()

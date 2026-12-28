@@ -198,7 +198,7 @@ class TestACancelDuringThePullRequest(Base):
 
         def pr_and_cancel(self_git, tid, branch, title, body):
             cancel_results.append(self.system.cancel_task(tid, "stop it"))
-            return {"ok": False, "error": "the provider refused the pull request"}
+            return {"ok": False, "error": "the provider refused the pull request", "not_applied_proof": "not_dispatched"}
 
         GitWorkspace.open_pull_request = pr_and_cancel
         try:

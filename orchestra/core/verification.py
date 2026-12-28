@@ -24,9 +24,10 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 from typing import Any, Dict, List, Optional
 
-from . import tree
+from . import tree, trusted
 from .store import Engine, dumps, loads, now, uid
 
 PASS = "PASS"
@@ -130,7 +131,7 @@ class Verifier:
         in the output area of the run, so the file it leaves there can be
         a link to something else on the host.
         """
-        flags = os.O_RDONLY
+        flags = os.O_RDONLY | os.O_NONBLOCK
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
@@ -140,8 +141,14 @@ class Verifier:
         except OSError as exc:
             return {"ok": False, "error": "the report of the harness cannot be read: " + str(exc)[:200]}
         try:
-            with os.fdopen(handle, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            with os.fdopen(handle, "rb") as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 1048576:
+                    return {"ok": False, "error": "the harness report is not a bounded regular file"}
+                raw = fh.read(1048577)
+                if len(raw) > 1048576:
+                    return {"ok": False, "error": "the harness report exceeds limit"}
+                data = json.loads(raw)
         except Exception as exc:
             return {"ok": False, "error": "the report of the harness is corrupt: " + str(exc)[:200]}
         if not isinstance(data, dict):
@@ -178,9 +185,16 @@ class Verifier:
         report: Dict[str, Any] = {}
         source_read_only = False
 
-        if not commands:
+        suite = None
+        suite_error = ""
+        try:
+            suite = trusted.resolve_suite(settings, repo_name)
+        except trusted.SuiteError as exc:
+            suite_error = str(exc)
+        source_unchanged = False
+        if not commands and suite is None:
             verdict = HOLD
-            detail = "the harness has no verification command configured"
+            detail = suite_error or "the harness has no verification command configured"
         else:
             # The candidate lives outside of the run directory, so the
             # output of a run can never be mistaken for it.
@@ -205,6 +219,7 @@ class Verifier:
                 else:
                     self._freeze(candidate_dir, expected)
                     source_read_only = True
+                    source_unchanged = True
                     out_dir = os.path.join(run_root, "verify")
                     os.makedirs(out_dir, exist_ok=True)
                     verdict = PASS
@@ -233,6 +248,10 @@ class Verifier:
                         logs_path = os.path.join(out_dir, "verify-" + str(index), "run.log")
                         code = run.exit_code if run.exit_code is not None else -1
                         exit_codes.append(code)
+                        if not run.sandboxed:
+                            source_read_only = False
+                            verdict, detail = HOLD, "the candidate harness was not sandboxed"
+                            break
                         if run.timed_out:
                             verdict = TIMEOUT
                             detail = "the test timed out: " + command
@@ -241,6 +260,7 @@ class Verifier:
                         after = tree.scan(workspace, candidate_dir)
                         changed = tree.diff(expected, after)
                         if any(changed.values()):
+                            source_unchanged = False
                             verdict = HOLD
                             detail = (
                                 "the test changed the source it was testing: " + command
@@ -269,7 +289,7 @@ class Verifier:
                             if (
                                 str(rep.get("tree", "")) != candidate_sha
                                 or str(rep.get("command", "")) != command_id(command)
-                                or int(rep.get("index", -1)) != index
+                                or type(rep.get("index")) is not int or rep.get("index") != index
                             ):
                                 verdict = HOLD
                                 detail = "the report of the harness does not belong to this test"
@@ -289,7 +309,7 @@ class Verifier:
                                 "command": command,
                                 "index": index,
                             }
-                            if tests <= 0:
+                            if tests <= 0 or failed < 0 or skipped < 0:
                                 verdict = HOLD
                                 detail = "the harness ran no test: " + command
                                 break
@@ -301,6 +321,25 @@ class Verifier:
                                 verdict = SKIP
                                 detail = "the harness skipped a test: " + command
                                 break
+
+        # Candidate-generated reports above may lower verdict, never raise it.
+        # Only the control-plane oracle decides PASS from observed behavior.
+        if verdict == PASS:
+            if suite is None:
+                verdict, detail = HOLD, suite_error
+            else:
+                def unchanged():
+                    nonlocal source_unchanged
+                    source_unchanged = not any(tree.diff(expected, tree.scan(workspace, candidate_dir)).values())
+                    return source_unchanged
+                try:
+                    verdict, detail, cases = trusted.evaluate(
+                        self.runner, suite, candidate_dir, out_dir, unchanged
+                    )
+                    report["trusted"] = {"version": 1, "suite_sha256": suite[0], "oracle_sha256": trusted.ORACLE_DIGEST,
+                                         "cases": cases, "verdict": verdict}
+                except Exception as exc:
+                    verdict, detail = HOLD, "trusted oracle could not run: " + str(exc)[:200]
 
         evidence = {
             "id": uid("ev"),
@@ -319,7 +358,7 @@ class Verifier:
             "reviewer_verdict": "pending",
             "detail": detail,
             "snapshot_digest": manifest_digest,
-            "source_unchanged": True,
+            "source_unchanged": source_unchanged,
             "source_read_only": source_read_only,
             "report": report,
             "immutable": source_read_only,

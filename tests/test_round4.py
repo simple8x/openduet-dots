@@ -164,7 +164,7 @@ class TestAFailedPullRequestIsNotDone(Base):
         original_pr = GitWorkspace.open_pull_request
 
         def failed_pr(self_git, tid, branch, title, body):
-            return {"ok": False, "error": "the provider refused the pull request"}
+            return {"ok": False, "error": "the provider refused the pull request", "not_applied_proof": "not_dispatched"}
 
         GitWorkspace.open_pull_request = failed_pr
         try:

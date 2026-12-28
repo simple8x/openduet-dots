@@ -243,19 +243,15 @@ jobs:
             orchestra:ci python3 -m unittest tests.test_round4 -v
 
   in-docker:
-    name: the deployed image can really open the sandbox
+    name: LAB image can open sandbox (not a production qualification)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build the deployment image
         run: docker build -f deploy/Dockerfile -t orchestra:ci .
-      - name: The image as it is deployed must open the namespaces
+      - name: The privileged LAB image must open the namespaces
         run: |
-          # The posture is the one of deploy/docker-compose.yml: the
-          # service runs as root in a privileged container, because the
-          # kernel only lets root open a user namespace on a host that
-          # restricts them and because the mounts of a container are
-          # locked otherwise.
+          # LAB ONLY: not the default deployment posture.
           docker run --rm -i --user root --privileged \
             --security-opt no-new-privileges:true orchestra:ci python3 - <<'PY'
           import shutil, subprocess, sys
@@ -269,4 +265,29 @@ jobs:
           )
           print("namespaces:", "ok" if res.returncode == 0 else "NOT AVAILABLE")
           sys.exit(0 if res.returncode == 0 else 1)
+          PY
+
+  default-posture:
+    name: Default unprivileged posture (must fail closed if unavailable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t orchestra:ci .
+      - name: Test default posture without elevated privileges
+        run: |
+          docker run --rm -i --user 10001:10001 --cap-drop ALL --read-only \
+            --security-opt no-new-privileges:true --tmpfs /tmp \
+            -e ORCHESTRA_ISOLATION=strict orchestra:ci python3 - <<'PY'
+          import tempfile
+          from orchestra.core.isolation import SandboxRunner, IsolationError
+          with tempfile.TemporaryDirectory() as d:
+              r = SandboxRunner({"isolation":{"mode":"local"}}, bundle_dir=d+"/bundle")
+              assert r.mode == "strict"
+              try:
+                  result = r.run("probe", d, ["/bin/true"], d+"/out", timeout=10)
+              except IsolationError:
+                  print("DEFAULT POSTURE: BLOCKED (fail closed; not qualified)")
+              else:
+                  assert result.sandboxed
+                  print("DEFAULT POSTURE:", "PASS" if result.ok else "BLOCKED (sandbox failed)")
           PY

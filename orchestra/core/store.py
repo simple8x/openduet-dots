@@ -326,6 +326,7 @@ class Engine:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        _add_missing_columns(self.conn, "repos", {"project": "TEXT NOT NULL DEFAULT ''", "api_url": "TEXT NOT NULL DEFAULT ''"})
         _add_missing_columns(self.conn, "tickets", TICKET_COLUMNS)
         _add_missing_columns(self.conn, "approvals", APPROVAL_COLUMNS)
         _add_missing_columns(self.conn, "evidence", EVIDENCE_COLUMNS)

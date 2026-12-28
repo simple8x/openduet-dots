@@ -40,7 +40,7 @@ quan và danh sách phần còn thiếu.
 | 28 | Timeout / mất response / crash bị coi là FAIL có thể retry | effect ledger bốn trạng thái: confirmed / not_applied / unknown / partial; timeout và crash là `unknown`, không tự replay | ::test_the_effect_is_unknown_and_not_failed, ::test_the_effect_stays_dispatched_and_becomes_unknown |
 | 29 | Approval bị tiêu rồi nhưng chưa có intent nào trên sổ | consume approval và ghi intent trong MỘT transaction (core/effects.py::begin) | ::test_the_approval_and_the_intent_appear_together |
 | 30 | Recovery đánh dấu tiến trình còn sống là crash | effect có owner + lease + fencing token; recovery chỉ chạm effect lease hết hạn mà owner không còn heartbeat | ::test_an_effect_of_a_live_owner_is_left_alone, ::test_a_late_attempt_may_not_settle_a_settled_effect |
-| 31 | Image deploy không mở được sandbox: thiếu `unshare`/`newuidmap`, và compose drop hết capability nên kernel từ chối user namespace | image cài `util-linux` + `uidmap`; compose thêm `cap_add: SYS_ADMIN` (chỉ để tạo namespace, worker không giữ capability); CI chạy trong container `--privileged` | job `in-docker` của workflow |
+| 31 | Image deploy không mở được sandbox: thiếu `unshare`/`newuidmap`, và compose drop hết capability nên kernel từ chối user namespace | image cài `util-linux` + `uidmap`; R7: compose mặc định non-root, cap_drop ALL, strict; CI privileged chỉ lab, không chứng minh production | job `in-docker` của workflow |
 | 32 | Vùng output thuộc root: khi có uid range mapping thật, worker không phải root nên không ghi được report → mọi run kết thúc ở HOLD | vùng output được chuyển sang uid mà worker chạy (`_chown_to_worker`); test hồi quy đỏ-trước/xanh-sau | ::test_the_worker_can_write_in_the_output_area |
 | 33 | Worker ghi được vào control plane: `/out` là cả thư mục của task nên worker (kể cả tiến trình sống sót) ghi đè được `verdict.json` của harness → evidence có thể bị giả mạo | `/out` chỉ là **một** thư mục port của lệnh (`<phase>/port`); log, report, plan nằm ngoài `/out`; plan bind read-only ở `/run/spec.json` | ::test_the_worker_cannot_write_the_report_of_the_control_plane |
 | 34 | Capability drop là no-op: `drop_capabilities()` chạy **sau** `setuid` nên `PR_CAPBSET_DROP` fail (EPERM), bounding set giữ nguyên 41 capability; vòng lặp bắt đầu từ 1 nên `CAP_CHOWN` không bị bỏ | bỏ capability **trước** khi đổi uid (lúc còn CAP_SETPCAP), vòng lặp từ 0, kiểm tra mã lỗi của `prctl`, và `capset` xoá effective set | ::test_no_capability_survives_in_the_sandbox |
@@ -152,3 +152,24 @@ run không chạy, không bao giờ chạy không cô lập.
 
 Biến môi trường `ORCHESTRA_ALLOW_UNSANDBOXED=1` là cửa duy nhất để chạy
 không cô lập; nó chỉ dùng cho việc phát triển và test.
+
+### R7 Dot candidate: trusted observable oracle and conservative ledger
+
+The control-plane oracle executes each trusted argv case in a fresh sandbox and
+compares bounded complete stdout with a pinned operator-controlled expectation.
+No trusted runner process or verdict FD is inside the candidate's namespace.
+The candidate still controls its observable output: a finite suite is not a proof
+of arbitrary semantics. The suite must test actual contract behavior, and the
+operator/control plane remains trusted. Full sandbox/effect evidence is required
+before release; no default-to-privileged fallback.
+
+The default compose runs as 10001:10001, cap_drop ALL, read_only and strict.
+The privileged lab compose is ONLY for a dedicated disposable VM. Its CI success
+cannot qualify default posture. If default sandbox setup is unavailable, jobs fail
+closed; the separate default-posture CI records BLOCKED rather than GO.
+
+GitHub/GitLab identity is checked conservatively. Missing diff_refs or any other
+identity cannot confirm PR creation. An ambiguous PR is held; there is no
+automatic remote lookup/retry that could create a duplicate. Reconciliation of
+an ambiguous PR requires independent operator evidence; this is a remaining
+availability limitation, not affirmative evidence of non-application.

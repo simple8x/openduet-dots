@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import json
+import hashlib
 import socket
 import subprocess
 import tempfile
@@ -133,6 +135,23 @@ def harness_script(command: str) -> str:
         + "exit $__code\n"
     )
 
+def configure_trusted_fixture(system, root, name="demo", cases=None):
+    """A control-plane fixture owned by the test, never the candidate."""
+    path = os.path.join(root, "trusted-" + name + ".json")
+    cases = cases if cases is not None else [
+        {"id": "seed-content", "argv": ["/bin/cat", "/work/README.md"],
+         "expected_stdout": "# demo\n"},
+    ]
+    data = json.dumps({"cases": cases}).encode()
+    with open(path, "wb") as f:
+        f.write(data)
+    verification = dict(system.settings().get("verification", {}))
+    suites = dict(verification.get("trusted_suites") or {})
+    suites[name] = {"path": path, "sha256": hashlib.sha256(data).hexdigest()}
+    verification["trusted_suites"] = suites
+    system.set_settings(verification=verification)
+    return path
+
 class Base(unittest.TestCase):
     """A system in a temporary directory with synchronous workers."""
 
@@ -171,6 +190,7 @@ class Base(unittest.TestCase):
         self.repo = self.system.repos.add(
             name=name, url=self.remote, provider=provider, default_branch="main"
         )
+        configure_trusted_fixture(self.system, self.tmp, name)
         return self.remote
 
     def use_model(self, turns: List[Dict[str, Any]]) -> None:

@@ -202,3 +202,13 @@ trường ORCHESTRA_API_TOKEN, nếu không có thì hệ thống sinh và ghi v
     deploy/                       Dockerfile, compose, systemd, install.sh
     docs/                         thiết kế, vận hành, git provider, API, bảo mật,
                                   ranh giới thực thi
+
+### Verification and production posture (R7)
+
+Configure a per-repo operator-owned JSON suite and its SHA-256 in
+verification.trusted_suites before authorizing changes. See
+docs/EXECUTION-CONTRACT.md (B3) for schema and examples. Candidate self-reports
+alone cannot produce a PASS. Existing PASS evidence without a trusted suite
+must be reverified before dispatch. The default Docker Compose is unprivileged
+and strict; a host that cannot open the kernel sandbox is BLOCKED, not silently
+downgraded. The privileged lab manifest is for a dedicated disposable VM only.

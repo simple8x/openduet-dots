@@ -601,6 +601,10 @@ class WorkerRuntime:
         # no policy that skips it.
         bindings = {
             "repo": repo["name"],
+            "remote": repo.get("url", ""),
+            "provider": repo.get("provider", "git"),
+            "project": repo.get("project", ""),
+            "api_url": repo.get("api_url", ""),
             "branch": branch,
             "base_sha": base_sha,
             "candidate_sha": candidate_sha,
@@ -693,6 +697,7 @@ class WorkerRuntime:
             "remote": repo.get("url", ""),
             "provider": repo.get("provider", "git"),
             "project": repo.get("project", ""),
+            "api_url": repo.get("api_url", ""),
             "branch": branch,
             "base_sha": ticket.get("base_sha", ""),
             "head_sha": candidate_sha,
@@ -761,13 +766,21 @@ class WorkerRuntime:
                 self.system_ref.effects.mark_unknown(
                     effect_id,
                     "the push reported success but the remote does not show the sha",
-                    proof,
+                    proof, fencing=begun["fencing"],
                 )
             else:
                 proof["verified"] = False
-                self.system_ref.effects.not_applied(
-                    effect_id, "the push failed: " + str(push.get("error", "")), proof
-                )
+                proof["not_applied_proof"] = push.get("not_applied_proof", "")
+                if proof["not_applied_proof"] in ("remote_rejected", "not_dispatched"):
+                    self.system_ref.effects.not_applied(
+                        effect_id, "the push was explicitly refused: " + str(push.get("error", "")),
+                        proof, fencing=begun["fencing"],
+                    )
+                else:
+                    self.system_ref.effects.mark_unknown(
+                        effect_id, "the push outcome is not proven: " + str(push.get("error", "")),
+                        proof, fencing=begun["fencing"],
+                    )
             # The push is confirmed and written down in the ledger.  The
             # state of the task is settled once, after every effect of
             # this approval.
@@ -777,6 +790,8 @@ class WorkerRuntime:
                 return self._settle_from_ledger(ticket_id)
 
         # The pull request is a second effect of the ledger.
+        if int(self.system_ref.policy_revision()) != policy_revision:
+            return self._settle_from_ledger(ticket_id)
         pr_intent = dict(intent)
         pr_intent["action"] = "pr"
         begun = self.system_ref.effects.begin(
@@ -786,65 +801,56 @@ class WorkerRuntime:
             owner=owner,
             approval_id=approval_id,
             lease_s=lease,
-            consume_approval=False,
+            consume_approval=(kind == "pr"),
         )
         if not begun.get("ok"):
-            self.system_ref.effects.record_unknown(
-                ticket_id,
-                "pr",
-                pr_intent,
-                "the pull request could not be recorded: " + str(begun.get("error", "")),
-                owner=owner,
-                approval_id=approval_id,
-            )
-            return self._settle_from_ledger(ticket_id)
+            # Admission refusal did not dispatch a new effect; never create
+            # a second ambiguous row just to represent the refusal.
+            if kind == "push":
+                return self._settle_from_ledger(ticket_id)
+            return {"ok": False, "error": begun.get("error", "PR admission refused")}
         effect_id = begun["id"]
         title = _commit_message(ticket.get("result", "") or ticket["goal"]).splitlines()[0][:120]
         body = (ticket.get("result", "") or "")[:3000] + chr(10) + chr(10) + "---" + chr(10) + "Evidence: " + ticket.get("evidence_id", "")
-        pr = git.open_pull_request(ticket_id, branch, title, body)
+        remote_head = git.remote_ref(ticket_id, branch)
+        remote_base = git.remote_ref(ticket_id, repo.get("base_ref") or repo.get("default_branch") or "main")
+        if (not remote_head.get("answered") or remote_head.get("sha") != candidate_sha
+                or not remote_base.get("answered") or remote_base.get("sha") != intent["base_sha"]):
+            pr = {"ok": False, "error": "remote head/base not verified before PR",
+                  "not_applied_proof": "not_dispatched"}
+        else:
+            pr = git.open_pull_request(ticket_id, branch, title, body)
+        from urllib.parse import urlparse
+        expected_base = repo.get("base_ref") or repo.get("default_branch") or "main"
+        project = intent.get("project") or ""
+        host = urlparse(repo.get("url", "")).hostname or ""
+        url = pr.get("url", "")
+        parsed = urlparse(url)
+        number = pr.get("number")
         proof = {
-            "url": pr.get("url", ""),
-            "branch": branch,
-            "repo": intent.get("repo", ""),
-            "remote": intent.get("remote", ""),
-            "base_sha": ticket.get("base_sha", ""),
-            "head_sha": candidate_sha,
+            "url": url, "number": number, "branch": branch,
+            "remote": intent["remote"], "expected_host": host,
+            "expected_project": project, "expected_base_ref": expected_base,
+            "expected_head_ref": branch, "expected_base_sha": intent["base_sha"],
+            "expected_head_sha": candidate_sha,
+            "observed_host": parsed.hostname or "", "observed_project": pr.get("base_project", ""),
+            "observed_head_project": pr.get("head_project", ""),
+            "observed_base_ref": pr.get("base_ref", ""), "observed_head_ref": pr.get("head_ref", ""),
+            "observed_base_sha": pr.get("base_sha", ""), "observed_head_sha": pr.get("head_sha", ""),
             "error": pr.get("error", ""),
         }
-        # The pull request has to be about the commit that was tested and
-        # against the base of the task, and the provider has to say which
-        # commit it is about.
-        if pr.get("ok") and pr.get("url"):
-            if pr.get("head_sha") and pr.get("head_sha") != candidate_sha:
-                proof["verified"] = False
-                self.system_ref.effects.not_applied(
-                    effect_id,
-                    "the pull request is about another commit: " + str(pr.get("head_sha")),
-                    proof,
-                    fencing=begun.get("fencing"),
-                )
-                return self._settle_from_ledger(ticket_id)
-            if pr.get("base_sha") and pr.get("base_sha") != ticket.get("base_sha"):
-                proof["verified"] = False
-                self.system_ref.effects.not_applied(
-                    effect_id,
-                    "the pull request is against another base: " + str(pr.get("base_sha")),
-                    proof,
-                    fencing=begun.get("fencing"),
-                )
-                return self._settle_from_ledger(ticket_id)
-            proof["verified"] = True
-            self.system_ref.effects.confirm(
-                effect_id, proof, fencing=begun.get("fencing")
-            )
+        from .git import pr_identity
+        identity_ok = pr_identity(repo, branch, intent["base_sha"], candidate_sha, pr)
+        proof["verified"] = identity_ok
+        if identity_ok:
+            self.system_ref.effects.confirm(effect_id, proof, fencing=begun["fencing"])
+        elif pr.get("not_applied_proof") == "not_dispatched":
+            proof["not_applied_proof"] = "not_dispatched"
+            self.system_ref.effects.not_applied(effect_id, "PR was not dispatched", proof,
+                                                fencing=begun["fencing"])
         else:
-            proof["verified"] = False
-            self.system_ref.effects.not_applied(
-                effect_id,
-                "the pull request failed: " + str(pr.get("error", "") or "no url"),
-                proof,
-                fencing=begun.get("fencing"),
-            )
+            self.system_ref.effects.mark_unknown(effect_id, "PR outcome or identity is unproven",
+                                                proof, fencing=begun["fencing"])
         return self._settle_from_ledger(ticket_id)
 
     def _settle_from_ledger(self, ticket_id: str) -> Dict[str, Any]:
@@ -934,6 +940,8 @@ class WorkerRuntime:
         settings = self.system_ref.settings()
         if ticket.get("status") != st.DISPATCHING:
             return "the task is not in the dispatching state"
+        if approval.get("ticket_id") != ticket["id"]:
+            return "approval belongs to another ticket"
         if approval.get("status") != "approved":
             return "the approval is " + str(approval.get("status"))
         if approval.get("expires_at") and approval["expires_at"] < now():
@@ -951,26 +959,53 @@ class WorkerRuntime:
         evidence = self.system_ref.verifier.get(evidence_id) if evidence_id else None
         if not evidence:
             return "the evidence is missing"
+        trusted_report = (evidence.get("report") or {}).get("trusted") or {}
+        if (trusted_report.get("version") != 1 or trusted_report.get("verdict") != "PASS"
+                or not trusted_report.get("cases")):
+            return "the evidence has no control-plane oracle pass"
         if evidence.get("verdict") != "PASS":
             return "the evidence does not pass"
         if evidence.get("candidate_sha") != candidate_sha:
             return "the evidence is for a different commit"
         if evidence.get("tree_sha") != ticket.get("tree_sha"):
             return "the evidence is for a different tree"
+        if int(evidence.get("epoch", -1)) != int(ticket.get("epoch", 0)) or int(evidence.get("policy_revision", -1)) != int(self.system_ref.policy_revision()):
+            return "the evidence policy or epoch is stale"
         repo = self.repos.get(ticket.get("repo_id")) if self.repos else None
         if repo is None:
             return "the repository of the task is gone"
+        approved_scope = loads(approval.get("scope"), {}) or {}
+        if any(approved_scope.get(k) != v for k, v in (
+            ("repo", repo["name"]), ("remote", repo.get("url", "")),
+            ("provider", repo.get("provider", "git")), ("project", repo.get("project", "")),
+            ("api_url", repo.get("api_url", "")),
+            ("base_sha", ticket.get("base_sha", "")), ("branch", ticket.get("branch_name", "")),
+        )):
+            return "the approved target changed"
+        from . import trusted
+        try:
+            suite = trusted.resolve_suite(settings, repo["name"])
+        except trusted.SuiteError:
+            return "the trusted suite is no longer available"
+        if suite[0] != trusted_report.get("suite_sha256") or trusted_report.get("oracle_sha256") != trusted.ORACLE_DIGEST:
+            return "the trusted suite or evaluator changed after verification"
+        if not evidence.get("source_unchanged") or not evidence.get("source_read_only"):
+            return "the immutable source proof is missing"
         git = self.repos.workspace(repo, ticket["id"])
         head = git.head_sha(ticket["id"])
         if head != candidate_sha:
             return "the branch moved after the verification: " + head + " != " + candidate_sha
-        base_now = git.remote_base_sha(
-            ticket["id"], repo.get("base_ref") or repo.get("default_branch") or "main"
-        )
-        if base_now and ticket.get("base_sha") and base_now != ticket["base_sha"]:
-            return "the base branch moved after the verification"
+        actual_tree = git.tree_sha(ticket["id"])
+        if actual_tree != ticket.get("tree_sha"):
+            return "the candidate tree does not match the verified tree"
+        base_ref = git.remote_ref(ticket["id"], repo.get("base_ref") or repo.get("default_branch") or "main")
+        if not base_ref.get("answered") or not base_ref.get("sha") or base_ref["sha"] != ticket.get("base_sha"):
+            return "the base branch moved or cannot be verified"
         branch = ticket.get("branch_name", "")
-        remote_branch = git.remote_sha(ticket["id"], branch)
+        remote_answer = git.remote_ref(ticket["id"], branch)
+        if not remote_answer.get("answered"):
+            return "the remote branch cannot be verified"
+        remote_branch = remote_answer.get("sha", "")
         if remote_branch and remote_branch != candidate_sha:
             return "the remote branch already exists with a different commit"
         if not settings.get("approval", {}).get("require_for_push", True):
@@ -1133,10 +1168,26 @@ class WorkerRuntime:
         view = self.system_ref.effects.view(ticket_id)
         if not view["effects"]:
             return {"ok": False, "error": "the task has no effect to reconcile"}
-        missing = [e for e in view["effects"] if e["status"] != effects.CONFIRMED]
+        if any(e["status"] in (effects.DISPATCHED, effects.UNKNOWN) for e in view["effects"]):
+            return {"ok": False, "error": "an unresolved effect must be reconciled before retry"}
+        latest = {}
+        for e in view["effects"]:
+            if e["kind"] not in latest or e["attempt"] > latest[e["kind"]]["attempt"]:
+                latest[e["kind"]] = e
+        missing = [e for e in latest.values() if e["status"] != effects.CONFIRMED]
         if not missing:
-            return {"ok": False, "error": "every effect of the task is confirmed"}
+            push = latest.get("push")
+            if push and "pr" not in latest and push["intent"].get("action") == "push_and_pull_request":
+                # No PR intent was ever recorded: no PR was dispatched by the core.
+                missing = [{"kind": "pr", "intent": push["intent"],
+                            "receipt": {"not_applied_proof": "not_dispatched"}}]
+            else:
+                return {"ok": False, "error": "every effect of the task is confirmed"}
+        if any(e["status"] in (effects.DISPATCHED, effects.UNKNOWN) for e in view["effects"]):
+            return {"ok": False, "error": "an unresolved effect must be reconciled before retry"}
         target = missing[-1]
+        if (target.get("receipt") or {}).get("not_applied_proof") not in ("remote_rejected", "not_dispatched"):
+            return {"ok": False, "error": "non-application is not proven"}
         intent = target.get("intent") or {}
         ticket = self.engine.row("SELECT * FROM tickets WHERE id=?", (ticket_id,))
         if not ticket:
@@ -1147,6 +1198,10 @@ class WorkerRuntime:
             return {"ok": False, "error": "the evidence of the effect is not the evidence of the task"}
         bindings = {
             "repo": intent.get("repo", ""),
+            "remote": intent.get("remote", ""),
+            "provider": intent.get("provider", "git"),
+            "project": intent.get("project", ""),
+            "api_url": intent.get("api_url", ""),
             "branch": intent.get("branch", ""),
             "base_sha": intent.get("base_sha", ""),
             "candidate_sha": intent.get("head_sha", ""),

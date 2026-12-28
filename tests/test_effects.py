@@ -56,6 +56,7 @@ class LedgerBase(Base):
             "medium",
             bindings={
                 "repo": "demo",
+                "remote": self.intent["remote"], "provider": "git", "project": "",
                 "branch": "agent/ledger",
                 "base_sha": "b" * 40,
                 "candidate_sha": candidate,
@@ -122,29 +123,29 @@ class TestStatusSemantics(LedgerBase):
 
     def test_a_confirmed_effect_confirms_the_task(self):
         begun = self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
-        self.system.effects.confirm(begun["id"], {"sha": "c" * 40, "verified": True})
+        self.system.effects.confirm(begun["id"], {"sha": "c" * 40, "verified": True}, fencing=begun["fencing"])
         view = self.system.effects.view(self.ticket_id)
         self.assertEqual(view["status"], effects.CONFIRMED)
 
     def test_an_effect_that_did_not_happen_is_not_applied(self):
         begun = self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
-        self.system.effects.not_applied(begun["id"], "the push failed")
+        self.system.effects.not_applied(begun["id"], "the push failed", {"not_applied_proof": "remote_rejected"}, fencing=begun["fencing"])
         self.assertEqual(
             self.system.effects.view(self.ticket_id)["status"], effects.NOT_APPLIED
         )
 
     def test_an_effect_without_an_answer_is_unknown(self):
         begun = self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
-        self.system.effects.mark_unknown(begun["id"], "no answer")
+        self.system.effects.mark_unknown(begun["id"], "no answer", fencing=begun["fencing"])
         self.assertEqual(self.system.effects.view(self.ticket_id)["status"], effects.UNKNOWN)
 
     def test_one_confirmed_and_one_failed_is_partial(self):
         first = self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
-        self.system.effects.confirm(first["id"], {"sha": "c" * 40, "verified": True})
+        self.system.effects.confirm(first["id"], {"sha": "c" * 40, "verified": True}, fencing=first["fencing"])
         pr_intent = dict(self.intent)
         pr_intent["action"] = "pr"
         second = self.system.effects.begin(self.ticket_id, "pr", pr_intent, owner="wrk_1")
-        self.system.effects.not_applied(second["id"], "the pull request failed")
+        self.system.effects.not_applied(second["id"], "the pull request failed", {"not_applied_proof": "not_dispatched"}, fencing=second["fencing"])
         self.assertEqual(self.system.effects.view(self.ticket_id)["status"], effects.PARTIAL)
 
 
@@ -207,8 +208,10 @@ class TestRecovery(LedgerBase):
         self.assertEqual(self.effects_of()[0]["status"], effects.CONFIRMED)
 
     def test_a_second_attempt_has_its_own_row_and_token(self):
-        self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
-        self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_2")
+        first = self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_1")
+        self.assertTrue(self.system.effects.not_applied(first["id"], "rejected",
+            {"not_applied_proof": "remote_rejected"}, fencing=first["fencing"]))
+        self.assertTrue(self.system.effects.begin(self.ticket_id, "push", self.intent, owner="wrk_2")["ok"])
         rows = self.effects_of()
         self.assertEqual(len(rows), 2)
         self.assertNotEqual(rows[0]["fencing"], rows[1]["fencing"])
@@ -243,16 +246,16 @@ class TestResumeScope(LedgerBase):
         self.assertTrue(begun["ok"], begun)
         eid = begun["id"]
         if status == effects.CONFIRMED:
-            self.system.effects.confirm(eid, {"sha": "c" * 40})
+            self.system.effects.confirm(eid, {"sha": "c" * 40}, fencing=begun["fencing"])
         elif status == effects.UNKNOWN:
-            self.system.effects.mark_unknown(eid, "the remote did not answer")
+            self.system.effects.mark_unknown(eid, "the remote did not answer", fencing=begun["fencing"])
         elif status == effects.NOT_APPLIED:
-            self.system.effects.not_applied(eid, "the push failed")
+            self.system.effects.not_applied(eid, "the push failed", {"not_applied_proof": "remote_rejected"}, fencing=begun["fencing"])
         return eid
 
     def test_only_the_missing_effect_is_asked_for_again(self):
         push = self._effect("push", "push", effects.CONFIRMED)
-        self._effect("pr", "pr", effects.UNKNOWN)
+        self._effect("pr", "pr", effects.NOT_APPLIED)
         res = self.system.workers.resume_effects(self.ticket_id)
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["kind"], "pr")
@@ -332,12 +335,12 @@ class TestTheLedgerIsTheTruth(LedgerBase):
         # the effect is not executed again
         self.assertEqual(len(rows), 1)
 
-    def test_a_remote_that_answers_without_the_sha_is_not_applied(self):
+    def test_a_remote_that_answers_without_the_sha_stays_unknown(self):
         begun = self._unknown_push()
         remote = self.SilentRemote(sha="d" * 40, answered=True)
         self.system.effects.reconcile(self.ticket_id, remote)
         rows = self.effects_of()
-        self.assertEqual(rows[0]["status"], effects.NOT_APPLIED)
+        self.assertEqual(rows[0]["status"], effects.UNKNOWN)
 
     def test_a_remote_that_answers_with_the_sha_confirms_the_effect(self):
         begun = self._unknown_push()
@@ -346,21 +349,16 @@ class TestTheLedgerIsTheTruth(LedgerBase):
         rows = self.effects_of()
         self.assertEqual(rows[0]["status"], effects.CONFIRMED)
 
-    def test_a_new_attempt_takes_the_old_one_over(self):
+    def test_a_new_attempt_cannot_take_the_old_one_over(self):
         first = self._unknown_push()
-        # the owner of the first attempt is still alive and tries to
-        # settle it after a newer attempt started
         second = self.system.effects.begin(
             self.ticket_id, "push", self.intent, owner="wrk_2", consume_approval=False
         )
-        self.assertTrue(second["ok"], second)
-        settled = self.system.effects.confirm(
-            first["id"], {"sha": "c" * 40}, fencing=first["fencing"]
-        )
-        self.assertFalse(settled, "the stale owner settled the effect it lost")
-        rows = self.effects_of()
-        self.assertEqual(rows[0]["status"], effects.UNKNOWN)
-        self.assertEqual(rows[1]["status"], effects.DISPATCHED)
+        self.assertFalse(second["ok"], second)
+        self.assertEqual(len(self.effects_of()), 1)
+        self.assertEqual(self.effects_of()[0]["status"], effects.UNKNOWN)
+        self.assertFalse(self.system.effects.confirm(
+            first["id"], {"sha": "c" * 40}, fencing=first["fencing"]))
 
     def test_a_task_that_needs_a_pull_request_is_not_done_without_one(self):
         intent = dict(self.intent)
@@ -369,7 +367,7 @@ class TestTheLedgerIsTheTruth(LedgerBase):
             self.ticket_id, "push", intent, owner="wrk_1", consume_approval=False
         )
         self.assertTrue(begun["ok"], begun)
-        self.system.effects.confirm(begun["id"], {"sha": "c" * 40})
+        self.system.effects.confirm(begun["id"], {"sha": "c" * 40}, fencing=begun["fencing"])
         view = self.system.effects.view(self.ticket_id)
         self.assertNotEqual(view["status"], effects.CONFIRMED)
         kinds = [m.get("kind") for m in view["missing"]]

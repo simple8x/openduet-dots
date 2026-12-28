@@ -1,0 +1,58 @@
+# EXPERIMENTAL: privileged lab ONLY ON A DEDICATED DISPOSABLE VM.
+# Not a production qualification. Never use on a shared or sensitive host.
+# Always-on AI orchestration on a VPS.
+#
+#   cp .env.example .env && edit it
+#   docker compose up -d
+#   docker compose logs -f orchestra
+#
+# The data directory holds the SQLite database, the git workspaces of the
+# workers, the research cache and the sent messages.  Back it up.
+#
+# The sandbox is a real kernel sandbox: the service opens user, mount,
+# network and pid namespaces for every run.  What that needs was measured
+# in the ci job "the deployed image can really open the sandbox":
+#
+#   - the mounts of a container are locked, so the propagation of the
+#     root of the container may only be changed in a privileged
+#     container;
+#   - a host that restricts user namespaces for unprivileged processes
+#     (Ubuntu 24.04 does, Debian 12 does not) only lets root open one.
+#
+# So the service runs as root inside a privileged container.  The worker
+# never gets any of it: it runs inside its own namespace with every
+# capability dropped, and it sees nothing but its workspace, the bundle,
+# the socket and one output directory.
+
+services:
+  orchestra:
+    build: ..
+    image: orchestra:latest
+    container_name: orchestra
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      ORCHESTRA_DATA: /data
+    # the kernel only lets root open a user namespace on a host that
+    # restricts them
+    user: "0:0"
+    # the mounts of the container are locked otherwise
+    privileged: true
+    volumes:
+      - ./data:/data
+      - ./keys:/keys:ro
+    ports:
+      - "127.0.0.1:8787:8787"
+    security_opt:
+      - no-new-privileges:true
+    read_only: false
+    tmpfs:
+      - /tmp:size=256m
+    mem_limit: 2g
+    cpus: 2.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

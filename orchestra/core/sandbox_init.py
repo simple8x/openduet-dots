@@ -152,10 +152,7 @@ def main(argv):
         try:
             mount("proc", proc_dir, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
         except OSError:
-            try:
-                mount("/proc", proc_dir, None, MS_BIND | MS_REC)
-            except OSError:
-                print("no /proc in the sandbox", file=sys.stderr)
+            print("no private /proc in the sandbox", file=sys.stderr)
 
     os.chroot(root)
     os.chdir(plan.get("workdir", "/"))
@@ -181,6 +178,10 @@ def main(argv):
     if plan.get("drop_capabilities", True):
         clear_capabilities()
 
+    if plan.get("output_limit"):
+        import resource
+        limit = int(plan["output_limit"])
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     env = dict(plan.get("env", {}))
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.setdefault("HOME", "/work")

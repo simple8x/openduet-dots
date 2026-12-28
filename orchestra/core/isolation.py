@@ -62,6 +62,7 @@ class RunResult:
         self.timed_out = False
         self.killed = False
         self.stdout = ""
+        self.output_complete = True
         self.stderr = ""
         self.sandboxed = False
         self.duration_s = 0.0
@@ -112,7 +113,7 @@ class SandboxRunner:
     def __init__(self, settings: Dict[str, Any], bundle_dir: str = "", worker_uid: int = 1000):
         self.settings = settings
         self.isolation = settings.get("isolation", {}) or {}
-        self.mode = str(self.isolation.get("mode", "auto")).lower()
+        self.mode = str(os.environ.get("ORCHESTRA_ISOLATION") or self.isolation.get("mode", "auto")).lower()
         self.bundle_dir = bundle_dir
         self.worker_uid = int(self.isolation.get("worker_uid", worker_uid))
 
@@ -217,6 +218,7 @@ class SandboxRunner:
         extra_binds: Optional[List[Dict[str, Any]]] = None,
         cwd: str = "",
         workspace_mode: str = "rw",
+        oracle_case: bool = False,
     ) -> RunResult:
         """Run one command in the sandbox.  The whole process tree is killed
         when the timeout expires."""
@@ -250,6 +252,7 @@ class SandboxRunner:
         os.makedirs(port_dir, exist_ok=True)
         self._chown_to_worker(port_dir)
         log_path = os.path.join(run_dir, "run.log")
+        stdout_path = os.path.join(run_dir, "stdout.log")
 
         binds: List[Dict[str, Any]] = []
         for src, dst, mode in SYSTEM_BINDS:
@@ -321,7 +324,8 @@ class SandboxRunner:
             "root": root_dir,
             "binds": binds,
             "devices": devices,
-            "proc": True,
+            "proc": not oracle_case,
+            "output_limit": 1048576 if oracle_case else None,
             "workdir": cwd or "/work",
             "exec": command,
             "env": env,
@@ -357,6 +361,7 @@ class SandboxRunner:
                 "--net",
                 "--pid",
                 "--fork",
+                "--kill-child=SIGKILL",
             ]
         else:
             cmd = []
@@ -364,13 +369,15 @@ class SandboxRunner:
 
         parent_env = sanitized_env(home=workspace)
         started = time.time()
-        with open(log_path, "wb") as log:
+        with open(log_path, "wb") as log, open(stdout_path, "wb") as output:
             proc = subprocess.Popen(
                 cmd,
                 cwd=workspace,
                 env=parent_env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                stdout=output if oracle_case else log,
+                stderr=log if oracle_case else subprocess.STDOUT,
+                close_fds=True,
                 start_new_session=True,
             )
         result.sandboxed = use_sandbox
@@ -388,11 +395,19 @@ class SandboxRunner:
             if proc.returncode is not None and proc.returncode < 0:
                 result.signal = -proc.returncode
         try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-                result.stdout = fh.read()[-8000:]
-                result.stderr = result.stdout[-4000:]
-        except OSError:
-            pass
+            if oracle_case:
+                with open(stdout_path, "rb") as fh:
+                    raw = fh.read(1048577)
+                result.output_complete = len(raw) < 1048576
+                result.stdout = raw.decode("utf-8", "strict")
+                with open(log_path, "rb") as fh:
+                    result.stderr = fh.read(4000).decode("utf-8", "replace")
+            else:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    result.stdout = fh.read()[-8000:]
+                    result.stderr = result.stdout[-4000:]
+        except (OSError, UnicodeError):
+            result.output_complete = False
         return result
 
     def _kill_tree(self, proc: subprocess.Popen, result: "RunResult | None" = None) -> None:

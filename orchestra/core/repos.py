@@ -55,11 +55,11 @@ class RepoManager:
         def _w(conn):
             conn.execute(
                 "INSERT INTO repos(id, name, url, provider, default_branch, base_ref, token_env, "
-                "ssh_key_path, workspace, enabled, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "ssh_key_path, workspace, enabled, created_at, project, api_url) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     rid, name, url, provider, default_branch, row["base_ref"], token_env,
-                    ssh_key_path, row["workspace"], 1, now(),
+                    ssh_key_path, row["workspace"], 1, now(), row["project"], row["api_url"],
                 ),
             )
             self.engine.log(conn, "human", "repo.added", {"repo": name, "url": url, "provider": provider})
@@ -68,10 +68,18 @@ class RepoManager:
         return row
 
     def list(self) -> List[Dict[str, Any]]:
-        return self.engine.rows("SELECT * FROM repos ORDER BY name")
+        return [self._identity(row) for row in self.engine.rows("SELECT * FROM repos ORDER BY name")]
 
     def get(self, name_or_id: str) -> Optional[Dict[str, Any]]:
-        return self.engine.row("SELECT * FROM repos WHERE name=? OR id=?", (name_or_id, name_or_id))
+        row = self.engine.row("SELECT * FROM repos WHERE name=? OR id=?", (name_or_id, name_or_id))
+        return self._identity(row) if row else None
+
+    def _identity(self, row):
+        # Legacy rows did not persist project/API identity. Derive project
+        # only from the original clone URL; never guess a custom API host.
+        if not row.get("project"):
+            row["project"] = parse_repo_url(row["url"])["project"]
+        return row
 
     def token_for(self, repo: Dict[str, Any]) -> str:
         env_name = repo.get("token_env") or ""

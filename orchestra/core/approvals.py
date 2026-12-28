@@ -20,6 +20,10 @@ from .store import Engine, dumps, loads, now, uid
 
 BINDING_FIELDS = (
     "repo",
+    "remote",
+    "provider",
+    "project",
+    "api_url",
     "branch",
     "base_sha",
     "candidate_sha",

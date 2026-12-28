@@ -24,7 +24,7 @@ import unittest
 from orchestra.core.sandbox import WorkerSandbox, sanitized_env
 from orchestra.core.system import System
 from orchestra.core.tools import ToolExecutor
-from tests.helpers import ScriptedAdapter, harness_script, make_remote, remote_branches
+from tests.helpers import ScriptedAdapter, harness_script, make_remote, remote_branches, configure_trusted_fixture
 
 
 class SecurityBase(unittest.TestCase):
@@ -56,6 +56,7 @@ class SecurityBase(unittest.TestCase):
         self.repo = self.system.repos.add(
             name=name, url=self.remote, provider="git", default_branch="main"
         )
+        configure_trusted_fixture(self.system, self.tmp, name)
         return self.remote
 
     def harness(self, command):

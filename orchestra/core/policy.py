@@ -104,6 +104,7 @@ DEFAULT_SETTINGS_EXTRA = {
         # The harness decides the test command.  The agent never chooses it.
         "commands": [],
         "per_repo": {},
+        "trusted_suites": {},
         "timeout_s": 900,
         "required": True,
         "skip_exit_codes": [77],

@@ -320,17 +320,25 @@ class GitWorkspace:
         branch moved in the meantime, the push is refused by git itself.
         """
         if not self.git_policy.get("push", True):
-            return {"ok": False, "error": "push disabled by policy"}
+            return {"ok": False, "error": "push disabled by policy", "not_applied_proof": "not_dispatched"}
         path = self.workspace_dir(ticket_id)
         ref = "refs/heads/" + branch
         res = self._git(
             path,
-            ["push", "origin", sha + ":" + ref],
+            ["push", "--porcelain", "origin", sha + ":" + ref],
             timeout=180,
             env=self.git_env(with_token=True),
         )
         if not res["ok"]:
-            return {"ok": False, "error": (res["stderr"] or res["stdout"])[-800:]}
+            # Only an explicit per-ref remote rejection is conclusive.
+            rejected = any(
+                line.startswith("!\t") and "\t[remote rejected]" in line
+                and line.split("\t")[1].endswith(":" + ref)
+                for line in res["stdout"].splitlines()
+            )
+            return {"ok": False, "error": (res["stderr"] or res["stdout"])[-800:],
+                    "code": res.get("code"),
+                    "not_applied_proof": "remote_rejected" if rejected else ""}
         return {"ok": True, "branch": branch, "sha": sha, "ref": ref}
 
     def remote_ref(self, ticket_id: str, branch: str) -> Dict[str, Any]:
@@ -383,15 +391,15 @@ class GitWorkspace:
     def open_pull_request(self, ticket_id: str, branch: str, title: str, body: str) -> Dict[str, Any]:
         """Open a PR/MR when the provider allows it.  Never merge."""
         if not self.git_policy.get("open_pr", True):
-            return {"ok": False, "error": "open_pr disabled by policy"}
+            return {"ok": False, "error": "open_pr disabled by policy", "not_applied_proof": "not_dispatched"}
         if self.provider == "github":
             return self._github_pr(title, body, branch)
         if self.provider == "gitlab":
             return self._gitlab_mr(title, body, branch)
-        return {"ok": True, "url": "", "note": "provider 'git' has no review UI; branch pushed"}
+        return {"ok": False, "url": "", "error": "provider git has no review UI", "not_applied_proof": "not_dispatched"}
 
     def _github_pr(self, title: str, body: str, branch: str) -> Dict[str, Any]:
-        api = self.repo.get("api_url", "https://api.github.com")
+        api = (self.repo.get("api_url") or "https://api.github.com")
         project = self.repo.get("project") or ""
         payload = {"title": title, "head": branch, "body": body, "base": self.repo.get("base_ref") or self.repo.get("default_branch")}
         url = api.rstrip("/") + "/repos/" + project + "/pulls"
@@ -413,6 +421,10 @@ class GitWorkspace:
                 "number": out.get("number"),
                 "head_sha": head.get("sha", ""),
                 "base_sha": base.get("sha", ""),
+                "head_ref": head.get("ref", ""),
+                "base_ref": base.get("ref", ""),
+                "head_project": (head.get("repo") or {}).get("full_name", ""),
+                "base_project": (base.get("repo") or {}).get("full_name", ""),
             }
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
@@ -421,7 +433,7 @@ class GitWorkspace:
             return {"ok": False, "error": str(exc)[:400]}
 
     def _gitlab_mr(self, title: str, body: str, branch: str) -> Dict[str, Any]:
-        api = self.repo.get("api_url", "https://gitlab.com/api/v4")
+        api = (self.repo.get("api_url") or "https://gitlab.com/api/v4")
         project = urllib.parse.quote(self.repo.get("project") or "", safe="")
         payload = {
             "source_branch": branch,
@@ -436,12 +448,39 @@ class GitWorkspace:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 out = json.loads(resp.read().decode("utf-8"))
-            return {"ok": True, "url": out.get("web_url", ""), "number": out.get("iid")}
+            refs = out.get("diff_refs") or {}
+            same = out.get("source_project_id") is not None and out.get("source_project_id") == out.get("target_project_id")
+            return {"ok": True, "url": out.get("web_url", ""), "number": out.get("iid"),
+                    "head_sha": refs.get("head_sha", ""), "base_sha": refs.get("base_sha", ""),
+                    "head_ref": out.get("source_branch", ""), "base_ref": out.get("target_branch", ""),
+                    "head_project": self.repo.get("project", "") if same else "",
+                    "base_project": self.repo.get("project", "") if same else ""}
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
             return {"ok": False, "error": f"HTTP {exc.code}: {detail}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:400]}
+
+
+def pr_identity(repo, branch, base_sha, head_sha, pr):
+    """Compare provider-observed identity; no desired value fills missing evidence."""
+    host = urllib.parse.urlparse(repo.get("url", "")).hostname or ""
+    project = repo.get("project") or ""
+    base_ref = repo.get("base_ref") or repo.get("default_branch") or "main"
+    parsed = urllib.parse.urlparse(pr.get("url") or "")
+    number = pr.get("number")
+    suffix = "/pull/" if repo.get("provider") == "github" else "/-/merge_requests/"
+    expected_path = "/" + project + suffix + str(number)
+    return bool(
+        repo.get("provider") in ("github", "gitlab")
+        and pr.get("ok") and host and project and parsed.scheme == "https"
+        and parsed.hostname == host and not parsed.username and not parsed.password
+        and parsed.path == expected_path and type(number) is int and number > 0
+        and pr.get("base_project") == project and pr.get("head_project") == project
+        and pr.get("base_ref") == base_ref and pr.get("head_ref") == branch
+        and pr.get("base_sha") == base_sha and pr.get("head_sha") == head_sha
+        and not parsed.query and not parsed.fragment
+    )
 
 
 def parse_repo_url(url: str) -> Dict[str, str]:

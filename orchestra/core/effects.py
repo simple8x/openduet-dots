@@ -81,28 +81,50 @@ class Effects:
         def _w(conn):
             attempt = self._next_attempt(conn, ticket_id, kind)
             token["attempt"] = attempt
-            # An attempt of the same effect that is still running is
-            # taken over by this one.  Nobody can say what it did, so it
-            # becomes unknown, and the owner that is still alive cannot
-            # settle it any more.
-            for old in conn.execute(
-                "SELECT id FROM effects WHERE ticket_id=? AND kind=? AND status=?",
-                (ticket_id, kind, DISPATCHED),
-            ).fetchall():
-                conn.execute(
-                    "UPDATE effects SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
-                    (
-                        UNKNOWN,
-                        "the attempt was taken over by a newer one",
-                        now(),
-                        old[0],
-                        DISPATCHED,
-                    ),
-                )
-                self.engine.log(
-                    conn, owner or "core", "effect.superseded",
-                    {"effect": old[0], "kind": kind},
-                )
+            # A live or ambiguous effect is never superseded. Every
+            # attempt (including a PR-only continuation) binds the same target.
+            identity = ("repo", "remote", "provider", "project", "branch",
+                        "base_sha", "head_sha", "tree_sha", "evidence_id", "api_url")
+            previous = conn.execute(
+                "SELECT * FROM effects WHERE ticket_id=?", (ticket_id,)
+            ).fetchall()
+            for old in previous:
+                old_intent = loads(old["intent"], {}) or {}
+                if any(old_intent.get(k) != intent.get(k) for k in identity):
+                    raise LedgerRefused("the effect target or candidate changed")
+                if old["status"] in (DISPATCHED, UNKNOWN):
+                    raise LedgerRefused("an unresolved effect blocks dispatch")
+                if old["kind"] == kind and old["status"] == CONFIRMED:
+                    raise LedgerRefused("the effect is already confirmed")
+                if old["status"] == NOT_APPLIED:
+                    proof = loads(old["receipt"], {}) or {}
+                    if proof.get("not_applied_proof") not in ("remote_rejected", "not_dispatched"):
+                        raise LedgerRefused("the old result lacks proof of non-application")
+            if kind == "pr":
+                if not any(row["kind"] == "push" and row["status"] == CONFIRMED
+                           for row in previous):
+                    raise LedgerRefused("PR requires a confirmed push")
+            if approval_id:
+                auth = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+                if not auth or auth["ticket_id"] != ticket_id:
+                    raise LedgerRefused("approval belongs to another ticket")
+                scope = loads(auth["scope"], {}) or {}
+                for k, v in (("repo", "repo"), ("remote", "remote"),
+                             ("provider", "provider"), ("project", "project"), ("api_url", "api_url"), ("branch", "branch"),
+                             ("base_sha", "base_sha"), ("candidate_sha", "head_sha"),
+                             ("evidence_id", "evidence_id")):
+                    if scope.get(k, "") != intent.get(v, ""):
+                        raise LedgerRefused("approval scope does not match the effect")
+                if consume_approval:
+                    if scope.get("action") != intent.get("action"):
+                        raise LedgerRefused("approval action does not match")
+                elif not (kind == "pr" and auth["status"] == "consumed"
+                          and scope.get("action") == "push_and_pull_request"
+                          and any(row["kind"] == "push" and row["status"] == CONFIRMED
+                                  and row["approval_id"] == approval_id for row in previous)):
+                    raise LedgerRefused("PR continuation requires its consumed push approval")
+                if auth["expires_at"] is not None and auth["expires_at"] < now():
+                    raise LedgerRefused("approval expired")
             if approval_id and consume_approval and self.approvals is not None:
                 consumed = self.approvals.consume_in(
                     conn,
@@ -191,23 +213,21 @@ class Effects:
         payload = dumps(receipt or {})
         wanted = tuple(from_statuses)
 
+        if fencing is None:
+            return False
+        if status == NOT_APPLIED and (receipt or {}).get("not_applied_proof") not in (
+            "remote_rejected", "not_dispatched"
+        ):
+            return False
+
         def _w(conn):
-            if fencing is None:
-                cur = conn.execute(
-                    "UPDATE effects SET status=?, receipt=?, error=?, updated_at=? "
-                    "WHERE id=? AND status IN ("
-                    + ",".join("?" for _ in wanted)
-                    + ")",
-                    (status, payload, error[:800], now(), effect_id) + wanted,
-                )
-            else:
-                cur = conn.execute(
-                    "UPDATE effects SET status=?, receipt=?, error=?, updated_at=? "
-                    "WHERE id=? AND status IN ("
-                    + ",".join("?" for _ in wanted)
-                    + ") AND fencing=?",
-                    (status, payload, error[:800], now(), effect_id) + wanted + (fencing,),
-                )
+            cur = conn.execute(
+                "UPDATE effects SET status=?, receipt=?, error=?, updated_at=? "
+                "WHERE id=? AND status IN ("
+                + ",".join("?" for _ in wanted)
+                + ") AND fencing=?",
+                (status, payload, error[:800], now(), effect_id) + wanted + (fencing,),
+            )
             if cur.rowcount != 1:
                 raise RuntimeError("the effect changed under us")
             self.engine.log(
@@ -337,6 +357,11 @@ class Effects:
                 continue
             branch = intent.get("branch", "")
             head = intent.get("head_sha", "")
+            target = getattr(git, "repo", None)
+            if target is not None and any(target.get(a, default) != intent.get(b, default)
+                                         for a, b, default in (("url", "remote", ""), ("name", "repo", ""),
+                                                               ("provider", "provider", "git"), ("project", "project", ""))):
+                continue  # reconcile only the exact recorded target
             try:
                 answer = git.remote_ref(ticket_id, branch)
             except Exception as exc:
@@ -349,20 +374,15 @@ class Effects:
             proof = {"sha": head, "remote_sha": remote, "branch": branch}
             if remote and remote == head:
                 proof["verified"] = True
-                self.confirm(effect["id"], proof, from_statuses=(UNKNOWN,))
+                self.confirm(effect["id"], proof, from_statuses=(UNKNOWN,), fencing=effect["fencing"])
             elif not answer.get("answered"):
                 # The remote did not answer.  Nobody can say what happened
                 # there, so the effect stays unknown and is reconciled
                 # later, never replayed.
                 continue
-            else:
-                proof["verified"] = False
-                self.not_applied(
-                    effect["id"],
-                    "the remote does not show the sha of the effect",
-                    proof,
-                    from_statuses=(UNKNOWN,),
-                )
+            # Absence or a different current ref does not prove that a
+            # previous push never landed (it may have been moved/deleted).
+            # Stay UNKNOWN and never replay from absence alone.
         return self.view(ticket_id)
 
     # --------------------------------------------------------------- read
@@ -408,13 +428,13 @@ class Effects:
                 missing.append({"kind": kind, "status": "missing", "id": ""})
             elif row["status"] != CONFIRMED:
                 missing.append({"kind": kind, "status": row["status"], "id": row["id"]})
-        unknown = [e for e in latest.values() if e["status"] == UNKNOWN]
+        unknown = [e for e in effects if e["status"] in (UNKNOWN, DISPATCHED)]
         not_applied = [e for e in latest.values() if e["status"] == NOT_APPLIED]
         confirmed = [e for e in latest.values() if e["status"] == CONFIRMED]
-        if not missing:
-            status = CONFIRMED
-        elif unknown:
+        if unknown:
             status = UNKNOWN
+        elif not missing:
+            status = CONFIRMED
         elif confirmed and (not_applied or missing):
             status = PARTIAL
         elif not_applied:

@@ -115,26 +115,16 @@ so manifest với manifest của Git. Lệch → HOLD, không test.
 
 ### B3. Nghiệm thu không chỉ là exit 0
 
-PASS chỉ khi **tất cả** đúng:
+PASS chỉ khi oracle độc lập của control plane xác nhận case suite đã ghim
+digest, chạy trên đúng snapshot chỉ đọc và đối chiếu quan sát thực tế với
+expectation. Báo cáo của candidate chỉ có thể làm hạ verdict; không thể nâng
+thành PASS (kể cả exit 0 hoặc require_report=false). Thiếu suite, suite đổi,
+hoặc evidence thiếu identity → HOLD. Xem phần B3 R7 bên dưới cho schema và
+giới hạn chứng minh. Finding 42 được sửa ở cấp thiết kế; gate runtime độc lập
+vẫn chưa đóng cho đến khi có CI và kiểm tra môi trường thật.
 
-1. lệnh đến từ harness đã khai báo trong cấu hình (không phải lệnh tuỳ ý);
-2. exit code = 0;
-3. harness viết báo cáo test vào vùng output (`verdict.json`): số test > 0,
-   failed = 0, skipped = 0;
-4. sau lệnh, manifest của source **vẫn y hệt** và identity của source không
-   đổi.
-
-Exit 0 của một lệnh không khai báo, hoặc 0 test, hoặc skip, hoặc lệch manifest
-→ **HOLD** (không phải FAIL đơn thuần: evidence không đủ).
-
-**Còn mở (finding 42):** report do chính cây ứng viên ghi ra được — `conftest.py` của cây
-ghi thẳng `verdict.json` và ép exit code 0 nên verdict là PASS cho một cây có test đang
-fail. Muốn đóng được thì report phải do harness **ngoài cây ứng viên** sinh ra và test của
-cây phải chạy trong tiến trình con, để cây không chạm được kênh báo cáo. Chưa làm trong
-vòng này; đã ghi vào `docs/SECURITY.md`.
-
-    Điểm cưỡng chế: verification.py::verify (báo cáo + manifest re-check)
-    Nghiệm thu:      tests/test_verification.py::TestAcceptance
+    Điểm cưỡng chế: core/trusted.py + core/verification.py
+    Nghiệm thu: tests/test_trusted.py và tests/test_verification.py
 
 ### B4. Commit đúng tree đã test
 
@@ -180,7 +170,7 @@ Không gọi PR trước khi PUSH_CONFIRMED đã nằm trong ledger.
 | trạng thái | nghĩa | hậu quả |
 |---|---|---|
 | CONFIRMED | effect đã áp dụng và đã xác minh | đi tiếp |
-| NOT_APPLIED | chắc chắn **không** xảy ra (remote không có SHA, lỗi tường minh) | FAIL, được retry |
+| NOT_APPLIED | chắc chắn **không** xảy ra (từ chối có bằng chứng hoặc chưa dispatch; không suy từ remote thiếu SHA) | FAIL, được retry |
 | UNKNOWN | không biết (timeout, mất response, crash, mâu thuẫn) | **không** FAIL, không tự replay |
 | PARTIAL | một phần effect đã xác nhận, phần còn lại chưa | chỉ reconcile, không replay toàn bộ |
 
@@ -212,9 +202,9 @@ Task, worker và parent goal đều phản ánh ledger:
 
 ### C8. Chỉ resume phần chưa thực hiện, và phải có duyệt đúng phạm vi
 
-Resume task `partial`/`unknown`: chỉ effect còn thiếu được thực hiện lại, với
-approval mới bind đúng phạm vi (cùng candidate SHA, cùng evidence, action =
-loại effect còn thiếu). Không replay toàn bộ.
+Resume task partial: chỉ effect chưa từng dispatch hoặc có bằng chứng NOT_APPLIED
+mới được xin duyệt lại với cùng target/candidate/evidence. UNKNOWN và DISPATCHED
+phải reconcile; không replay hoặc thay thế effect đang sống.
 
     Điểm cưỡng chế: worker.py::resume_effects + effects.py
     Nghiệm thu:      tests/test_effects.py::TestResumeScope
@@ -246,7 +236,7 @@ Chuyển trạng thái hợp lệ (state.py::ALLOWED):
     awaiting_approval -> dispatching | failed | cancelled | unknown
     dispatching   -> done | failed | unknown | partial
     failed        -> queued | awaiting_approval
-    unknown       -> queued | awaiting_approval
+    unknown       -> reconcile; chỉ tiếp tục khi outcome có bằng chứng
     partial       -> queued | awaiting_approval
     done          -> (nothing)
     cancelled     -> (nothing)
@@ -262,8 +252,8 @@ Chuyển trạng thái hợp lệ (state.py::ALLOWED):
 Quy tắc:
 
 * timeout, mất response của remote, crash -> unknown, KHÔNG phải failed;
-* unknown và partial chỉ được reconcile (đọc lại thế giới) hoặc xin duyệt lại
-  đúng phạm vi, không replay toàn bộ;
+* unknown chỉ được reconcile; partial chỉ xin duyệt lại đúng phạm vi nếu
+  effect còn thiếu được chứng minh chưa dispatch hoặc NOT_APPLIED; không replay toàn bộ;
 * done chỉ khi mọi effect bắt buộc confirmed;
 * trạng thái của task là hàm của ledger, không phải ngược lại.
 
@@ -283,3 +273,51 @@ Quy tắc:
    riêng pass/fail/skip; Docker/VPS chưa chạy = UNKNOWN.
 5. Báo cáo: full SHA, diff, matrix invariant/probe old-new, test log, residual
    risk. Không tự tuyên bố GO, không merge/deploy.
+
+## B3 — Dot control-plane oracle (R7)
+
+Candidate-owned commands and reports are optional additional *negative* gates.
+They are never sufficient to certify an effect, including when require_report is
+false. The operator must pin a trusted case suite per repository using
+verification.trusted_suites. Example (values illustrative; generate SHA-256 from
+the actual suite bytes):
+
+    {"trusted_suites":{"demo":{"path":"/var/lib/orchestra/trusted/demo.json",
+                              "sha256":"<64 hex digits>"}}}
+
+Suite schema (an operator-controlled file, not a repository file):
+
+    {"cases":[{"id":"expected-seed","argv":["/bin/cat","/work/README.md"],
+               "expected_stdout":"# demo\\n","timeout_s":10}]}
+
+Use meaningful behavior cases, not trivial echo/true acceptance for production.
+Each case is run as argv in its own read-only candidate kernel sandbox, with no
+oracle/expectations, no result FD, no proc mount, bounded output and timeout.
+The control plane reads one bounded, owned, regular file and validates the exact
+bytes against the configured hash before parsing. Cases/expected_stdout are
+retained in control-plane memory; only argv is sent into the sandbox. The
+candidate may print any bytes; those are observations, never verdicts. The
+control plane compares the full exact UTF-8 stdout against the known expectation,
+requires exit 0 and live sandbox evidence, and binds case results and suite hash
+to the candidate evidence. It checks the suite pin, tree, policy, epoch and
+destination again before dispatch. Old evidence without the trusted oracle is
+not eligible for dispatch, including after upgrading.
+
+Exact stdout comparison is deliberately narrow. This is an observable-behavior
+contract, not a claim of semantic proof for arbitrary code; the owner must
+construct meaningful cases that cover the requested requirements. Case argv and
+public input are visible to candidate code. Do not place secrets in command
+arguments or expect a candidate to keep expected values it can infer secret.
+
+## C extension — conservative effects
+
+An empty/moved ref after a request is not proof of non-application. Only explicit
+per-ref rejection or a known pre-dispatch refusal can yield NOT_APPLIED, and
+every settle needs its fencing token. Unknown/live effects prohibit retry or
+supersession. Reconciliation may positively verify an exact remote ref; it never
+infers rejection from absence. New attempts bind remote, repo, project, API URL,
+base/head/tree, branch and evidence identity. PR-only consumes its approval in
+the same transaction as its intent. Combined approval is reused for the PR only
+after the exact push was confirmed under that approval. Missing provider PR
+identity is UNKNOWN, not a failed/retryable PR. A PR receipt records observed
+identity separately from expected identity. Old ambiguous history is held.

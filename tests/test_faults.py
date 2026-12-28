@@ -128,7 +128,7 @@ class TestThePushIsRefused(FaultBase):
         original = GitWorkspace.push_exact
 
         def refused(self_git, tid, sha, branch):
-            return {"ok": False, "error": "the remote refused the push"}
+            return {"ok": False, "error": "the remote refused the push", "not_applied_proof": "remote_rejected"}
 
         GitWorkspace.push_exact = refused
         try:
