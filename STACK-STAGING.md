@@ -89,3 +89,40 @@ revocation of distributed in-flight work, restart reconciliation of ambiguous
 remote provider acceptance, host unit/rollback, and true external witness
 qualifications remain necessary. The three systems share the same disposable
 staging host operator, not independent production administration.
+
+## Committed B13/B21 public-source writer handoff (observe only)
+
+A separate OpenDuet command consumes the actual AIOS public-writer result,
+not only the B3 arithmetic canary. It pins AIOS B21
+`a46d6af9b1a936142f9f7a076d6a4b07139213bc` / tree
+`7f59e8b7417d2770ee81a145f2b2a030b3903536`. Timon and Orchestra pins remain
+the same. No launch mode, no model or workspace input, no credentials sent,
+no GitHub write. The original AIOS ledger, witness and receiver are copied
+read-only into one private evidence root; existing fixture keys are used only
+in memory to derive the public registry. The B21 signed receipt and exact
+original terminal decision are revalidated on those copies. The original
+candidate SHA/tree/base and actual artifact bytes are checked, not a summary.
+
+Orchestra then reruns the original owner-pinned suite on the exact candidate
+in actual strict read-only isolation, using the pinned independent runner
+and dependency inventory. OpenDuet binds receipt and new evidence to the
+same operation, artifact, candidate, tree, base, suite, runner, original
+review proof and case count, and records only reference PASS/HOLD.
+A missing or conflicting receipt, a changed suite/runner, nonzero cost,
+incomplete/failed oracle cases or wrong candidate is HOLD. No retries or
+fallback, no second writer dispatch.
+
+```sh
+npm run stack:public-writer -- --root /private/fresh-stage \
+  --python /private/verified-venv/bin/python \
+  --aios-source /private/pinned-aios-b21 \
+  --orchestra-source /private/pinned-orchestra \
+  --existing-root /private/original-b13-run \
+  --source-git-dir /private/original-source/.git \
+  --candidate-git-dir /private/original-b13-run/candidate.git \
+  --deps /private/original-oracle-dependencies \
+  --expected-operation <exact-64-hex-operation>
+```
+
+This is a one-shot reference lane, not a normal OpenDuet server task engine,
+provider-side acceptance fence, or independent production custody.
