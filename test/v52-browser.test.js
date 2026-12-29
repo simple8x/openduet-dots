@@ -39,34 +39,45 @@ function budget() {
 const { runWithDeadline, proc } = require('../testlib/process-deadline');
 async function smoke() {
   const errors = [];
-    const b = budget();
-    const s = await boot();
+  const b = budget();
+  const fixture = require('../testlib/aios-status-fixture').fileFixture();
+  let s, browser;
+  try {
+    s = await boot({ env: fixture.env });
+    // Verify the test setup before waiting on the DOM. A failed pin or missing
+    // startup config is a direct test failure, not a 60-second selector timeout.
+    const state = await b.step(() => s.state());
+    assert.equal(state.aiosReference?.current, 'UNAVAILABLE');
+    assert.equal(state.aiosReference?.history?.cases, 18);
     await s.repo({ cwd: makeRepo() });
-    const browser = await found.pw.chromium.launch({ ...found.launch, timeout: b.left() });
-    try {
-      const context = await browser.newContext();
-      const page = await context.newPage();
-      page.setDefaultTimeout(CAPS.wallMs);
-      page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
-      page.on('pageerror', (e) => errors.push(`page: ${e.message}`));
-      await b.step((t) => page.goto(`http://127.0.0.1:${s.port}/`, { timeout: t }));
-      await b.step((t) => page.fill('#pin', PIN, { timeout: t }));
-      await b.step((t) => page.click('#login-form button', { timeout: t }));
-      await b.step((t) => page.waitForSelector('#app:not([hidden])', { timeout: t }));
-      await b.step((t) => page.waitForSelector('#aios-reference', { timeout: t }));
+    browser = await found.pw.chromium.launch({ ...found.launch, timeout: b.left() });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    page.setDefaultTimeout(CAPS.wallMs);
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('pageerror', (e) => errors.push(`page: ${e.message}`));
+    await b.step((t) => page.goto(`http://127.0.0.1:${s.port}/`, { timeout: t }));
+    await b.step((t) => page.fill('#pin', PIN, { timeout: t }));
+    await b.step((t) => page.click('#login-form button', { timeout: t }));
+    await b.step((t) => page.waitForSelector('#app:not([hidden])', { timeout: t }));
+    await b.step((t) => page.waitForSelector('#aios-reference', { timeout: t }));
     const reference = await b.step((t) => page.textContent('#aios-reference', { timeout: t }));
     assert.match(reference, /CHƯA XÁC MINH/);
     assert.match(reference, /Orchestra lịch sử: PASS · 18 ca · production HOLD/);
     assert.equal(await b.step(() => page.locator('#aios-reference button').count()), 0);
     assert.equal(await b.step(() => page.locator('.task').count()), 0);
     await b.step((t) => page.fill('#chat-input', '?xin chào', { timeout: t }));
-      await b.step((t) => page.press('#chat-input', 'Enter', { timeout: t }));
-      await b.step((t) => page.waitForSelector('.task.done', { timeout: t }));
-      assert.match(await b.step((t) => page.textContent('.task.done .result', { timeout: t })), /TRA-LOI/);
-      await b.step((t) => page.click('header nav button[data-tab="settings"]', { timeout: t }));
-      await b.step((t) => page.waitForSelector('#tab-settings h3', { timeout: t }));
-      await context.close();
-    } finally { await browser.close(); await s.kill(); fixture.clean(); }
+    await b.step((t) => page.press('#chat-input', 'Enter', { timeout: t }));
+    await b.step((t) => page.waitForSelector('.task.done', { timeout: t }));
+    assert.match(await b.step((t) => page.textContent('.task.done .result', { timeout: t })), /TRA-LOI/);
+    await b.step((t) => page.click('header nav button[data-tab="settings"]', { timeout: t }));
+    await b.step((t) => page.waitForSelector('#tab-settings h3', { timeout: t }));
+    await context.close();
+  } finally {
+    try { if (browser) await browser.close(); } finally {
+      try { if (s) await s.kill(); } finally { fixture.clean(); }
+    }
+  }
   assert.deepEqual(errors, []);
 }
 if (process.env.OD_BROWSER_SMOKE_CHILD === '1') {
