@@ -258,6 +258,7 @@ engine.setStopEpochSource(epoch); // v5.5.1: permit cũ hơn lần Dừng tất 
 // sửa engine -> BLOCKED BY PROTECTED ENGINE INTERFACE, repo không tin cậy với agent CLI bị từ chối. (3) thư mục repo nằm
 // trong workspace root bạn duyệt.
 let SANDBOX_CHECK = null;
+let BROKER_HELLO = null;
 let ARCHIVE_STATUS = null;
 const untrustedAllowed = () => LAUNCH.profile === 'strict' && LAUNCH.network === 'none' && sandbox.active && Boolean(SANDBOX_CHECK?.verified);
 const repoAgents = (repo) => ['planner', 'coder', 'reviewer'].map((role) => { const r = repo.roles?.[role]; return r && r !== 'auto' ? r : repo.defaultAgent || 'auto'; });
@@ -464,6 +465,11 @@ function checkSettings(b) {
 
 const security = () => ({
   mode: RUN_MODE,
+  environment: require('./core/environment-report').environmentReport({
+    platform: process.platform, mode: RUN_MODE, launch: LAUNCH, sandbox,
+    probe: SANDBOX_CHECK, brokerHello: BROKER_HELLO, brokerBoundary: engine.brokerBoundary(),
+    dedicatedCgroup: tracker.cgroup?.dedicated ?? null,
+  }),
   // "verified" chỉ true khi phép tự kiểm đo được từng bảo đảm. engineActive = bwrap chạy được, KHÔNG phải bằng chứng cách ly.
   sandbox: {
     profile: LAUNCH.profile, engineActive: sandbox.active, reason: sandbox.reason, required: sandbox.required, verified: Boolean(SANDBOX_CHECK?.verified), check: SANDBOX_CHECK,
@@ -849,6 +855,7 @@ async function startServer() {
   // v5.5.1: broker giữ mức thu hồi bền. state.json mất hoặc khôi phục từ bản cũ -> stopGen thấp hơn, mọi permit MỚI sẽ bị từ
   // chối mãi: nâng stopGen theo broker (lần duyệt cũ vẫn mang epoch cũ nên vẫn bị từ chối).
   const floor = await engine.brokerStopFloor();
+  BROKER_HELLO = floor !== null ? true : null;
   if (floor !== null && floor > state.stopGen) { state.stopGen = floor; flushState(); journal.append({ type: 'stop_all', code: 'epoch_adopted', count: floor }); }
   server.listen(PORT, HOST, onListen);
   // v5.4: sau khởi động lại, việc con đang chờ phụ thuộc được đánh giá lại (việc đã dừng/không rõ kết quả không tự chạy lại).

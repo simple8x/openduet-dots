@@ -347,7 +347,7 @@ if (require.main === module) {
   const [policyFile, ...argv] = process.argv.slice(2);
   let policy;
   try { policy = JSON.parse(fs.readFileSync(policyFile, 'utf8')); } catch { console.error('[strict-launcher] không đọc được chính sách'); process.exit(125); }
-  if (!policy.real) { console.error('[strict-launcher] chưa cài bubblewrap'); process.exit(127); }
+  if (!require('../broker/checks').pinBin([policy.real], [0]).bin) { console.error('[strict-launcher] bubblewrap không tin cậy hoặc chưa cài'); process.exit(127); }
   let built;
   try { built = buildStrict(argv, policy, process.env, { trustedCaller: Boolean(policy.serverPid) && process.ppid === policy.serverPid }); } catch (err) { console.error(`[strict-launcher] ${err.message}`); process.exit(err.exit || 125); }
   const args = ['--info-fd', '3', ...built.args];

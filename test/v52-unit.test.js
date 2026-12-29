@@ -94,7 +94,8 @@ test('v5.2→v5.3 P0 sandbox: chính sách khởi chạy: giá trị sai bị t�
   const e1 = { PATH: '/usr/bin' };
   assert.equal(launcher.prepare({ appDir: w.app, dataDir, env: e1 }).profile, 'engine');
   assert.equal(e1.PATH, '/usr/bin', 'hồ sơ engine: không đổi PATH');
-  const e2 = { PATH: '/usr/bin', ...S, OPENDUET_BWRAP_REAL: '/khong/co' };
+  assert.throws(() => launcher.prepare({ appDir: w.app, dataDir, env: { PATH: '/usr/bin', ...S, OPENDUET_BWRAP_REAL: '/khong/co' } }), /OPENDUET_BWRAP_REAL không tin cậy/);
+  const e2 = { PATH: '/usr/bin', ...S };
   const cfg = launcher.prepare({ appDir: w.app, dataDir, env: e2 });
   assert.ok(e2.PATH.startsWith(cfg.launcherDir + path.delimiter));
   assert.equal(e2.TMPDIR, cfg.tmpDir);

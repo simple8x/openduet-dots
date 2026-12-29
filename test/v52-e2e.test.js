@@ -22,43 +22,39 @@ const running = (s, id) => until(async () => (await s.task(id))?.steps.some((x) 
 // v5.3: hồ sơ strict bắt buộc có workspace root; repo phải nằm trong root.
 const strictEnv = (root, extra = {}) => ({ OPENDUET_SANDBOX_PROFILE: 'strict', OPENDUET_STRICT_WORKSPACE_ROOTS: root, ...extra });
 
-test('v5.2 P0 sandbox: strict + thiếu bwrap: không kiểm được -> repo không tin cậy bị từ chối, không tiến trình nào chạy, không báo cách ly giả', OPT, async () => {
+test('B24 strict: explicit missing bubblewrap is rejected before server starts', OPT, async () => {
   const root = tmp('od52-root-');
-  const s = await boot({ env: strictEnv(root, { OPENDUET_BWRAP_REAL: '/khong/co/bwrap' }) });
-  const repo = makeRepo(root);
-  await s.repo({ name: 'u', cwd: repo, trust: 'untrusted' });
-  const r = await s.say('@u /fix gì đó');
-  assert.equal((await s.task(r.json.taskId)).blocked.code, 'sandbox_required');
+  const s = await boot({ env: strictEnv(root, { OPENDUET_BWRAP_REAL: '/khong/co/bwrap' }), expectExit: true });
+  assert.equal(s.exitCode, 1);
+  assert.match(s.log, /OPENDUET_BWRAP_REAL không tin cậy/);
   assert.ok(!fs.existsSync(path.join(s.home, 'agent.log')));
-  const sec = (await s.state()).security.sandbox;
-  assert.deepEqual([sec.profile, sec.engineActive, sec.verified, sec.untrustedAllowed], ['strict', false, false, false]);
-  assert.match(s.log, /CHƯA đủ điều kiện cho repo không tin cậy/);
 });
 
-test('v5.2 P0 sandbox: strict + bwrap cấu hình sai (bỏ qua cách ly): tự kiểm phát hiện, repo không tin cậy bị từ chối; repo tin cậy chạy, biến bí mật của host không tới tiến trình con', OPT, async () => {
+test('B24 strict: untrusted executable is rejected before fake bubblewrap can bypass sandbox', OPT, async () => {
   const fakeDir = tmp('od52-fb-');
-  fs.writeFileSync(path.join(fakeDir, 'bwrap'), FAKE_BWRAP, { mode: 0o755 });
-  const secrets = { AWS_SECRET_ACCESS_KEY: 'SENTINEL-AWS', GH_TOKEN: 'SENTINEL-GH', ANTHROPIC_API_KEY: 'SENTINEL-ANT', MY_HOST_SECRET: 'SENTINEL-HOST', DATABASE_URL: 'SENTINEL-DB' };
+  const marker = path.join(fakeDir, 'ran');
+  fs.writeFileSync(path.join(fakeDir, 'bwrap'), FAKE_BWRAP.replace('const a =', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'RAN'); const a =`), { mode: 0o755 });
   const root = tmp('od52-root-');
-  const s = await boot({ env: strictEnv(root, { OPENDUET_BWRAP_REAL: path.join(fakeDir, 'bwrap'), ...secrets }) });
-  const sec = (await s.state()).security.sandbox;
-  assert.equal(sec.engineActive, true, 'bwrap chạy được');
-  assert.equal(sec.verified, false, 'nhưng cách ly không đạt: không được báo là đã cách ly');
-  assert.equal(sec.check.checks.writeHost, 'failed', 'v5.3: kết quả từng mục (passed/failed/not_tested)');
-  assert.equal(sec.check.checks.readData, 'failed');
-  assert.equal(sec.check.checks.envClean, 'passed', 'lọc môi trường vẫn hiệu lực ở bộ khởi chạy');
-  assert.ok(!fs.readdirSync(s.dir).some((f) => f.startsWith('.openduet-probe-')), 'tệp canh gác đã được dọn');
-  const u = makeRepo(root);
-  await s.repo({ name: 'u', cwd: u, trust: 'untrusted' });
-  assert.equal((await s.task((await s.say('@u /fix x')).json.taskId)).blocked.code, 'sandbox_required');
-  const t = makeRepo(root); const dump = path.join(tmp('od52-env-'), 'env.txt');
-  await s.repo({ name: 't', cwd: t, trust: 'trusted', testCmd: `env > ${dump}; test -f new.txt` });
-  const task = await s.wait((await s.say('@t /work Việc tin cậy')).json.taskId, ['needs_you', 'stopped', 'done']);
-  assert.equal(task.state, 'needs_you', JSON.stringify(task.blocked || task.question));
-  const env = fs.readFileSync(dump, 'utf8');
-  assert.doesNotMatch(env, /SENTINEL-/, 'không biến bí mật nào của host tới lệnh test');
-  assert.match(env, /^PATH=/m);
-  assert.doesNotMatch(fs.readFileSync(path.join(s.home, 'agent.log'), 'utf8'), /OPENDUET/);
+  const s = await boot({ env: strictEnv(root, { OPENDUET_BWRAP_REAL: path.join(fakeDir, 'bwrap'), GH_TOKEN: 'SENTINEL-GH' }), expectExit: true });
+  assert.equal(s.exitCode, 1);
+  assert.match(s.log, /OPENDUET_BWRAP_REAL không tin cậy/);
+  assert.ok(!fs.existsSync(marker), 'untrusted bubblewrap was never executed');
+  assert.ok(!fs.existsSync(path.join(s.home, 'agent.log')));
+  assert.doesNotMatch(s.log, /SENTINEL-GH/);
+});
+
+test('B24 role report is authenticated read-only diagnostics and cannot create tasks', OPT, async () => {
+  const s = await boot({ env: { OPENDUET_SANDBOX:'off', OPENDUET_BROKER_INSECURE_DEV:'', OPENDUET_BROKER_SOCKET:'', OPENDUET_BROKER_KEY_FILE:'' } });
+  assert.equal((await s.req('GET','/api/state',undefined,{cookie:null})).status,401);
+  const state = await s.state();
+  assert.deepEqual(Object.keys(state.security.environment).sort(),['authority','checks','component','profile','schema','status']);
+  assert.equal(state.security.environment.schema,'aios.environment.role.v1');
+  assert.equal(state.security.environment.component,'openduet');
+  assert.equal(state.security.environment.profile,'development');
+  assert.equal(state.security.environment.authority,'NONE');
+  assert.notEqual(state.security.environment.status,'PASS');
+  assert.deepEqual((await s.state()).tasks, state.tasks);
+  assert.ok(!fs.existsSync(path.join(s.home,'agent.log')));
 });
 
 test('v5.2 P0 sandbox thật: ghi ra ngoài workspace, ghi vào mã app, kết nối mạng đều bị chặn với repo không tin cậy', { ...OPT, skip: !realBwrap && 'cần bubblewrap thật (không cài trên VPS theo chỉ thị)' }, async () => {
@@ -182,7 +178,7 @@ test('v5.2 P1 production: thiếu cấu hình bắt buộc thì không khởi đ
   const root = tmp('od-production-root-');
   const noSandbox = await boot({ env: strictEnv(root, { ...full, OPENDUET_BWRAP_REAL: '/khong/co/bwrap' }), expectExit: true });
   assert.equal(noSandbox.exitCode, 1);
-  assert.match(noSandbox.log, /strict production/i);
+  assert.match(noSandbox.log, /OPENDUET_BWRAP_REAL không tin cậy/);
   if (realBwrap || process.env.OD_REQUIRE_BWRAP === '1') {
     const ok = await boot({ env: strictEnv(root, { ...full, OPENDUET_SANDBOX: 'required' }) });
     assert.match(ok.log, /Chế độ {7}: production/);

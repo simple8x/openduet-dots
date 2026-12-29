@@ -64,7 +64,10 @@ function prepare({ appDir, dataDir, env = process.env }) {
   const policy = { brokerTargets, appDir, dataDir, tmpDir, home: os.homedir(), network, roots, writableBinds, roPaths, runtimeRo: rt ? [rt] : [], envAllow, uid: cfg.uid, runDir, serverPid: process.pid, workspaceDir: env.OPENDUET_WORKSPACES_DIR || null, workspaceBindings: {} };
   const norm = SL.normalizePolicy(policy); // ném lỗi nếu root/bind/đường dẫn chỉ-đọc không hợp lệ
   // v5.5 (F2): bwrap thật là binary đã ghim (root sở hữu), không tìm theo PATH.
-  const realBwrap = env.OPENDUET_BWRAP_REAL || require('../broker/checks').pinBin(['/usr/bin/bwrap', '/bin/bwrap'], [0]).bin || findOnPath('bwrap', '/usr/bin:/bin', launcherDir);
+  const explicit = env.OPENDUET_BWRAP_REAL;
+  const pinned = require('../broker/checks').pinBin(explicit === undefined ? ['/usr/bin/bwrap', '/bin/bwrap'] : [explicit], [0]);
+  if (explicit !== undefined && !pinned.bin) throw new Error('OPENDUET_BWRAP_REAL không tin cậy: cần binary tuyệt đối do root sở hữu');
+  const realBwrap = pinned.bin;
   const policyFile = path.join(launcherDir, 'policy.json');
   fs.writeFileSync(policyFile, JSON.stringify({ ...policy, real: realBwrap }), { mode: 0o600 });
   const shim = path.join(launcherDir, 'bwrap');
