@@ -259,6 +259,9 @@ engine.setStopEpochSource(epoch); // v5.5.1: permit cũ hơn lần Dừng tất 
 // trong workspace root bạn duyệt.
 let SANDBOX_CHECK = null;
 let BROKER_HELLO = null;
+const {createControl,stopObservation,operatorControlRoute} = require('./core/aios-task-control');
+const aiosControl = createControl(process.env.OPENDUET_AIOS_CONTROL_PIN_FILE,{forbiddenRoots:[...LAUNCH.roots,...LAUNCH.writableBinds.map(x=>x.path),...LAUNCH.roPaths,...LAUNCH.runtimeRo,...['/usr','/bin','/sbin','/lib','/lib32','/lib64','/libx32','/etc/ssl','/etc/ca-certificates','/etc/alternatives','/proc','/dev']]});
+if (aiosControl.enabled && (RUN_MODE !== 'production' || LAUNCH.profile !== 'strict' || LAUNCH.network !== 'none')) die('AIOS control requires production strict network-none isolation.');
 let ARCHIVE_STATUS = null;
 const untrustedAllowed = () => LAUNCH.profile === 'strict' && LAUNCH.network === 'none' && sandbox.active && Boolean(SANDBOX_CHECK?.verified);
 const repoAgents = (repo) => ['planner', 'coder', 'reviewer'].map((role) => { const r = repo.roles?.[role]; return r && r !== 'auto' ? r : repo.defaultAgent || 'auto'; });
@@ -507,7 +510,7 @@ function sendJson(res, status, data, extra = {}) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra });
   res.end(JSON.stringify(data));
 }
-function readJsonBody(req) {
+function readJsonBody(req, {strictObject=false}={}) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
     req.on('data', (c) => {
@@ -516,7 +519,7 @@ function readJsonBody(req) {
     });
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      try { const body = raw ? JSON.parse(raw) : {}; resolve(body && typeof body === 'object' && !Array.isArray(body) ? body : {}); } catch { reject(httpError(400, 'JSON không hợp lệ')); }
+      try { const body = raw ? JSON.parse(raw) : {}; const obj=body && typeof body === 'object' && !Array.isArray(body); if(strictObject&&!obj)return reject(httpError(400,'JSON object required')); resolve(obj ? body : {}); } catch { reject(httpError(400, 'JSON không hợp lệ')); }
     });
     req.on('error', reject);
     req.on('close', () => { if (!req.complete) reject(Object.assign(httpError(400, 'Kết nối bị ngắt giữa chừng'), { close: true })); });
@@ -540,10 +543,14 @@ const notFound = (msg) => ({ status: 404, body: { error: msg } });
 // Ngoại lệ có chủ đích, không qua idempotency: /api/login, /api/logout (xác thực; không đổi trạng thái nghiệp vụ).
 const WRITE_ROUTES = [
   'POST /api/chat', 'POST /api/tasks/:id/{answer,stop,resume,accept,dismiss,feedback}', 'POST /api/stop_all', 'POST /api/resume_all',
-  'POST /api/checkin', 'POST /api/brief', 'POST /api/watch/poll', 'POST /api/memory/{goals,rules,facts}', 'POST /api/memory/facts/:id/confirm', 'DELETE /api/memory/:kind/:id',
+  'POST /api/aios-control/{start,status,stop}', 'POST /api/checkin', 'POST /api/brief', 'POST /api/watch/poll', 'POST /api/memory/{goals,rules,facts}', 'POST /api/memory/facts/:id/confirm', 'DELETE /api/memory/:kind/:id',
   'POST /api/repos', 'PUT /api/repos/:id', 'DELETE /api/repos/:id', 'PUT /api/settings', 'POST /api/connections', 'PATCH /api/connections/:id', 'DELETE /api/connections/:id',
 ];
 async function handleWrite(method, pathname, body) {
+  if (pathname.startsWith('/api/aios-control/')) {
+    const result = await operatorControlRoute(method, pathname, body, {control:aiosControl,admitted:untrustedAllowed(),paused:isPaused() || Boolean(stopping)});
+    return result || notFound('AIOS control route not found');
+  }
   if (method === 'POST' && pathname === '/api/chat') {
     const text = String(body.text || '').trim();
     if (!text) throw httpError(400, 'Tin nhắn trống.');
@@ -689,6 +696,9 @@ async function doStopAll() {
   state.stopGen += 1;
   flushState();
   broadcast('paused', { paused: true, stopping: true });
+  // Issue an explicitly requested stop to the one bound task; local stop runs
+  // independently and no result can claim external provider cancellation.
+  const remoteStop = aiosControl.enabled ? aiosControl.call('stop') : null;
   const checkin = proactive.abort();
   ciWatch?.cancel(); // v5.4.1: huỷ lệnh broker CI đang chạy
   // v5.5.1: thu hồi ở broker mọi permit cũ hơn lần dừng này (kể cả permit đã nhận, chưa tới bước không đảo ngược).
@@ -700,10 +710,11 @@ async function doStopAll() {
   const deadline = STOP_CONFIRM_SEC ? Date.now() + STOP_CONFIRM_SEC * 1000 : null;
   const r = await worker.confirmStopped(state.tasks, { timeoutMs: STOP_CONFIRM_SEC ? STOP_CONFIRM_SEC * 1000 : null, extra: [revoking, checkin, ciWatch ? ciWatch.idle() : null].filter(Boolean) });
   flushState();
+  const remote = remoteStop ? stopObservation(await remoteStop) : null;
   const unconfirmed = (pending, why, extra = {}) => {
     journal.append({ type: 'stop_all', code: 'stop_unconfirmed', count: pending.length });
     postChat('claude', `Đã gửi lệnh dừng nhưng chưa xác nhận được mọi tiến trình đã thoát (${pending.length}). Vẫn đang ở trạng thái dừng; bấm Dừng tất cả lần nữa để kiểm lại.`);
-    return { status: 504, body: { error: 'Chưa xác nhận được mọi tiến trình đã thoát.', code: 'stop_unconfirmed', pending, why, paused: true, ...extra } };
+    return { status: 504, body: { error: 'Chưa xác nhận được mọi tiến trình đã thoát.', code: 'stop_unconfirmed', pending, why, paused: true, ...(remote ? {remote,confirmed:false} : {}), ...extra } };
   };
   if (!r.ok) return unconfirmed(r.pending, r.why);
   if (!revoke?.ok) return unconfirmed([], 'broker_epoch_unconfirmed', { broker: revoke?.code || null });
@@ -720,9 +731,10 @@ async function doStopAll() {
   tracker.prune();
   if (strayKilled) journal.append({ type: 'stop_all', code: 'stray_killed', count: strayKilled });
   const guarantee = tracker.guarantee(LAUNCH.profile);
+  if (remote && remote.local_fence !== 'CONFIRMED') return unconfirmed([], 'aios_fence_unconfirmed');
   broadcast('paused', { paused: true });
   postChat('claude', `Đã dừng ${stopped.length} việc và tạm dừng check-in, brief, lịch. Mức xác nhận: ${guarantee.level === 'pid_namespace' ? 'mọi tiến trình trong sandbox đã thoát' : guarantee.level === 'env_tag' ? 'mọi tiến trình mang nhãn của server đã thoát (tiến trình tự xoá môi trường thì không theo dõi được)' : 'theo sổ sách engine'}. Bấm Bật lại khi muốn chạy tiếp.`);
-  return ok({ stopped, paused: true, confirmed: true, guarantee, strayKilled });
+  return ok({ stopped, paused: true, confirmed: true, guarantee, strayKilled, ...(remote ? {remote,confirmedScope:'LOCAL_PROCESSES_AND_REMOTE_LOCAL_FENCE'} : {}) });
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -747,7 +759,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname.startsWith('/api/') && !isAuthenticated(req)) return sendJson(res, 401, { error: 'Chưa xác thực.' });
 
     if (pathname.startsWith('/api/') && WRITE_METHODS.has(req.method) && !IDEM_EXEMPT.has(pathname)) {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req,{strictObject:pathname.startsWith('/api/aios-control/')});
       const key = req.headers['idempotency-key'];
       if (!key) return sendJson(res, 400, { error: 'Mọi lệnh ghi cần Idempotency-Key.', code: 'idempotency_required' });
       // Băm thân lệnh bằng HMAC (thân có thể chứa API key): bảng idempotency không giúp đoán ngược nội dung.

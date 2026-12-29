@@ -19,6 +19,7 @@ test('v5.1 P0 idempotency: mọi lệnh ghi thiếu khoá bị từ chối và k
     ['POST', '/api/chat', { text: '?y' }, 'POST /api/chat'],
     ...['answer', 'stop', 'resume', 'accept', 'dismiss', 'feedback'].map((op) => ['POST', `/api/tasks/${t.id}/${op}`, { value: 'up' }, 'POST /api/tasks/:id/{answer,stop,resume,accept,dismiss,feedback}']),
     ['POST', '/api/stop_all', {}, 'POST /api/stop_all'], ['POST', '/api/resume_all', {}, 'POST /api/resume_all'],
+    ...['start','status','stop'].map(op=>['POST', '/api/aios-control/'+op, {}, 'POST /api/aios-control/{start,status,stop}']),
     ['POST', '/api/checkin', {}, 'POST /api/checkin'], ['POST', '/api/brief', {}, 'POST /api/brief'],
     ['POST', '/api/watch/poll', {}, 'POST /api/watch/poll'], // v5.4
     ['POST', '/api/memory/goals', { text: 'z' }, 'POST /api/memory/{goals,rules,facts}'],
