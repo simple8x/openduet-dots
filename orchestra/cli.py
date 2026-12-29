@@ -28,6 +28,12 @@ def _system(args: argparse.Namespace) -> System:
     return System(data_dir=args.data)
 
 
+def cmd_environment(args: argparse.Namespace) -> int:
+    from .core.environment import diagnose
+    print(json.dumps(diagnose(), sort_keys=True))
+    return 0  # diagnostics, not an authorization or execution gate
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     system = _system(args)
     system.seed_space()
@@ -284,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data", default="data", help="data directory (default: data)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("environment").set_defaults(func=cmd_environment)
     sub.add_parser("init").set_defaults(func=cmd_init)
 
     p = sub.add_parser("ingest")

@@ -328,3 +328,21 @@ the same transaction as its intent. Combined approval is reused for the PR only
 after the exact push was confirmed under that approval. Missing provider PR
 identity is UNKNOWN, not a failed/retryable PR. A PR receipt records observed
 identity separately from expected identity. Old ambiguous history is held.
+
+## B24 — Non-authorizing environment diagnostics (candidate)
+
+Run `python3 -m orchestra.cli environment` under the actual service UID,
+without provider credentials. It uses disposable model-free probes and emits
+the versioned `aios.environment.role.v1` report. `authority` is always
+`NONE`; this report does not approve a task, authorize a provider, or enable
+a push. Native PASS requires measured kernel sandbox, read-only oracle,
+privilege readback and broker AF_UNIX checks. Root/effectively privileged
+execution is lab UNKNOWN and local unsandboxed execution is development FAIL.
+Unsupported or incomplete environments cannot qualify via this diagnostic.
+
+Sandbox setup now refuses an unsuccessful capability bounding/effective drop,
+no-new-privileges or requested mapped identity instead of executing anyway.
+The existing trusted oracle digest therefore changes. Historical B22 evidence
+and pins remain historical, not silently relabeled. A fresh oracle result is
+required under the new source before using its evidence; CI and actual
+deployment policy are separate qualification gates.

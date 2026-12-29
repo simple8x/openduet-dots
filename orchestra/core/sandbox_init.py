@@ -62,17 +62,32 @@ def drop_capabilities() -> None:
     set would stay intact, which is exactly what must not happen.
     """
     libc = _libc()
+    PR_CAPBSET_READ = 23
     PR_CAPBSET_DROP = 24
+    PR_GET_NO_NEW_PRIVS = 39
     PR_SET_NO_NEW_PRIVS = 38
-    for cap in range(0, 41):
-        if libc.prctl(PR_CAPBSET_DROP, ctypes.c_ulong(cap), 0, 0, 0) != 0:
-            err = ctypes.get_errno()
-            print(
-                "the capability " + str(cap) + " could not be dropped: " + str(err),
-                file=sys.stderr,
-            )
+    # Probe supported capability numbers rather than guessing cap_last_cap.
+    # EINVAL on READ is the kernel's end-of-range marker, not a failed drop.
+    for cap in range(64):
+        present = libc.prctl(PR_CAPBSET_READ, ctypes.c_ulong(cap), 0, 0, 0)
+        if present == -1 and ctypes.get_errno() == 22:
+            if cap == 0:
+                raise RuntimeError("cannot read capability bounding set")
+            break
+        if present not in (0, 1):
+            raise RuntimeError("cannot read capability bounding set")
+        if present:
+            if libc.prctl(PR_CAPBSET_DROP, ctypes.c_ulong(cap), 0, 0, 0) != 0:
+                raise RuntimeError("cannot drop capability from bounding set")
+            if libc.prctl(PR_CAPBSET_READ, ctypes.c_ulong(cap), 0, 0, 0) != 0:
+                raise RuntimeError("capability bounding set was not cleared")
+    else:
+        raise RuntimeError("unsupported capability set range")
     if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        print("no_new_privs could not be set", file=sys.stderr)
+        raise RuntimeError("no_new_privs could not be set")
+    if libc.prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1:
+        raise RuntimeError("no_new_privs was not enforced")
+
 
 
 def clear_capabilities() -> None:
@@ -100,9 +115,14 @@ def clear_capabilities() -> None:
     libc.capset.argtypes = [ctypes.POINTER(CapHeader), ctypes.POINTER(CapData)]
     libc.capset.restype = ctypes.c_int
     if libc.capset(ctypes.byref(header), data) != 0:
-        err = ctypes.get_errno()
-        if err not in (1,):
-            print("the capabilities could not be cleared: " + str(err), file=sys.stderr)
+        raise RuntimeError("capabilities could not be cleared")
+    libc.capget.argtypes = [ctypes.POINTER(CapHeader), ctypes.POINTER(CapData)]
+    libc.capget.restype = ctypes.c_int
+    if libc.capget(ctypes.byref(header), data) != 0:
+        raise RuntimeError("capabilities could not be verified")
+    if any(item.effective or item.permitted or item.inheritable for item in data):
+        raise RuntimeError("capability survived clearance")
+
 
 
 def main(argv):
@@ -165,15 +185,11 @@ def main(argv):
     if plan.get("drop_capabilities", True):
         drop_capabilities()
     if uid:
-        try:
-            os.setgroups([])
-        except OSError:
-            pass
-        try:
-            os.setgid(gid)
-            os.setuid(uid)
-        except OSError as exc:
-            print("could not drop the uid: " + str(exc), file=sys.stderr)
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+        if os.geteuid() != uid or os.getegid() != gid or os.getgroups():
+            raise RuntimeError("requested worker identity was not enforced")
 
     if plan.get("drop_capabilities", True):
         clear_capabilities()
