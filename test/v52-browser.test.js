@@ -53,14 +53,20 @@ async function smoke() {
       await b.step((t) => page.fill('#pin', PIN, { timeout: t }));
       await b.step((t) => page.click('#login-form button', { timeout: t }));
       await b.step((t) => page.waitForSelector('#app:not([hidden])', { timeout: t }));
-      await b.step((t) => page.fill('#chat-input', '?xin chào', { timeout: t }));
+      await b.step((t) => page.waitForSelector('#aios-reference', { timeout: t }));
+    const reference = await b.step((t) => page.textContent('#aios-reference', { timeout: t }));
+    assert.match(reference, /CHƯA XÁC MINH/);
+    assert.match(reference, /Orchestra lịch sử: PASS · 18 ca · production HOLD/);
+    assert.equal(await b.step(() => page.locator('#aios-reference button').count()), 0);
+    assert.equal(await b.step(() => page.locator('.task').count()), 0);
+    await b.step((t) => page.fill('#chat-input', '?xin chào', { timeout: t }));
       await b.step((t) => page.press('#chat-input', 'Enter', { timeout: t }));
       await b.step((t) => page.waitForSelector('.task.done', { timeout: t }));
       assert.match(await b.step((t) => page.textContent('.task.done .result', { timeout: t })), /TRA-LOI/);
       await b.step((t) => page.click('header nav button[data-tab="settings"]', { timeout: t }));
       await b.step((t) => page.waitForSelector('#tab-settings h3', { timeout: t }));
       await context.close();
-    } finally { await browser.close(); await s.kill(); }
+    } finally { await browser.close(); await s.kill(); fixture.clean(); }
   assert.deepEqual(errors, []);
 }
 if (process.env.OD_BROWSER_SMOKE_CHILD === '1') {

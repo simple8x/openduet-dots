@@ -126,3 +126,42 @@ npm run stack:public-writer -- --root /private/fresh-stage \
 
 This is a one-shot reference lane, not a normal OpenDuet server task engine,
 provider-side acceptance fence, or independent production custody.
+
+## B23: read-only historical AIOS reference in Tasks (development only)
+
+The normal authenticated /api/state can display an optional operator-exported,
+redacted JSON snapshot, with no task binding. Set both
+`OPENDUET_AIOS_REFERENCE_FILE` (absolute path) and
+`OPENDUET_AIOS_REFERENCE_SHA256` (SHA-256 of the entire file, obtained from a
+trusted operator channel). Neither is accepted from HTTP, an agent, or state.json.
+The server loads the file once at startup in explicit development mode only.
+The file must be a bounded regular file and match the configured digest. Invalid
+or unavailable input yields an unavailable card without paths or partial facts.
+No private signing material, original databases, provider, or reviewer invocation
+is used by the server or browser.
+
+The operator format is:
+```json
+{"schema":"aios-reference-view-v1","capturedAt":"2026-12-28T00:00:00.000Z","effectStatus":null,"historicalRecord":null}
+```
+At least one of the last two values is required: an already authenticated,
+anchored B6 effect-status result from the owner channel (not the surrounding IPC
+reply), or the exact B22 `03-terminal.json` object from a trusted operator run.
+If supplied together, they must bind the same mission, effect, operation and
+receipt, with a terminal PASS. `capturedAt` is the operator's capture time; it
+is not a freshness lease or an independent timestamp attestation.
+The digest pins transport bytes, not their provenance: an owner must verify
+the evidence before export; this display does not reverify authorization.
+Use the same trusted custody assumptions as the original B22 replay.
+
+The UI labels both sources historical and current status unavailable, including
+when the historical result passed. It exposes only selected identifiers and
+result fields. An unresolved effect never gets a PASS; a cancellation before
+send is distinct from unconfirmed cancellation. A historical review is not
+OpenDuet's own task evidence, task completion, authority to publish, or a STOP
+acknowledgement. No task is created, updated, or linked; no live status retrieval,
+control, install, or production rollout is implemented in this slice.
+
+Verification: `node --test test/aios-status-view.test.js` (including the normal
+authenticated state route), and the existing required browser smoke
+`test/v52-browser.test.js` (independent reference card and normal Task flow).

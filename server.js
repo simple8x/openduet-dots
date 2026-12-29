@@ -482,8 +482,15 @@ const security = () => ({
   connectorTimeoutSec: CONNECTOR_TIMEOUT_SEC,
   untrustedBlocked: state.repos.filter((r) => !trustOk(r)).map((r) => r.id),
 });
+// B23 reference display is development-only and fixed at process startup.
+// It is not a provider or effect status endpoint and cannot change a task.
+const aiosReferenceFile = process.env.OPENDUET_AIOS_REFERENCE_FILE;
+const aiosReferenceDigest = process.env.OPENDUET_AIOS_REFERENCE_SHA256;
+const aiosReference = RUN_MODE === 'development'
+  ? require('./core/aios-status-view').loadSnapshot(aiosReferenceFile, aiosReferenceDigest)
+  : null;
 const publicState = () => ({
-  tasks: state.tasks.map(T.publicTask), chat: state.chat, repos: state.repos, settings: state.settings, paused: state.paused,
+  aiosReference, tasks: state.tasks.map(T.publicTask), chat: state.chat, repos: state.repos, settings: state.settings, paused: state.paused,
   memory: memory.toJSON(), journalSeq: journal.seq, agents: orchestrator.agents.map(({ id, label, installed }) => ({ id, label, installed })),
   providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, label: p.label, base: p.base, keyOptional: Boolean(p.keyOptional) })),
   connections: connections.map(publicConnection), security: security(), usage: usageToday(),

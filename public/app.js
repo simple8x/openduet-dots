@@ -107,6 +107,31 @@ function taskCard(t) {
   if (t.updates.length) acts.append(el('span', { class: 'muted' }, t.updates[t.updates.length - 1].text));
   return node;
 }
+// B23: show only a historical, operator-pinned reference; do not promote
+// an ordinary task or imply the current AIOS provider has been contacted.
+function aiosReferenceCard(ref) {
+  if (!ref) return null;
+  const rows = [el('p', {}, 'Trạng thái AIOS hiện tại: CHƯA XÁC MINH. Không có quyền điều khiển hay liên kết Task.')];
+  if (!ref.capturedAt) rows.push(el('p', {}, 'Snapshot không có hoặc không hợp lệ.'));
+  else {
+    rows.push(el('p', {}, 'Mốc snapshot lịch sử: ', ref.capturedAt));
+    if (ref.status) {
+      const x = ref.status;
+      rows.push(el('p', {}, 'AIOS tại mốc snapshot: ', x.state, x.result ? ' · ' + x.result : '',
+        ' · thu hồi: ', x.revocation, ' · dừng: ', x.cancellation),
+        el('p', {}, 'Mission: ', x.mission), el('p', {}, 'Operation: ', x.operation || '—'),
+        el('p', {}, 'Receipt: ', x.receipt || '—'), el('p', {}, 'Decision: ', x.decision || '—'));
+    }
+    if (ref.history) {
+      const h = ref.history;
+      rows.push(el('p', {}, 'Orchestra lịch sử: ', h.result, ' · ', h.cases, ' ca · production HOLD'),
+        el('p', {}, 'Mission: ', h.mission), el('p', {}, 'Operation: ', h.operation),
+        el('p', {}, 'Candidate: ', h.candidate), el('p', {}, 'Receipt: ', h.receipt),
+        el('p', {}, 'Proof: ', h.proof), el('p', {}, 'Evidence: ', h.evidenceId, ' · ', h.decision));
+    }
+  }
+  return el('section', { class: 'group', id: 'aios-reference' }, el('h3', {}, 'AIOS · Bằng chứng tham chiếu chỉ đọc'), ...rows);
+}
 function renderTasks() {
   const box = $('#tab-tasks');
   const sorted = [...S.tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -115,6 +140,8 @@ function renderTasks() {
     if (!list.length) return null;
     return el('div', { class: 'group' }, el('h3', {}, `${label} (${list.length})`), ...list.slice(0, st === 'done' ? 30 : undefined).map(taskCard));
   }).filter(Boolean));
+  const reference = aiosReferenceCard(S.aiosReference);
+  if (reference) box.prepend(reference);
   if (!S.tasks.length) box.append(el('p', { class: 'muted' }, S.repos.length ? 'Chưa có việc. Giao việc ở khung chat.' : 'Thêm repo ở Cài đặt rồi giao việc ở khung chat.'));
 }
 function focusTask(id) { switchTab('tasks'); $(`#t-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
