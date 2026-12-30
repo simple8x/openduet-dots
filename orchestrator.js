@@ -1043,8 +1043,10 @@ function scratchDir() {
 
 // ---------- Orchestrator Engine ----------
 class Orchestrator {
-  constructor({ agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage }) {
-    Object.assign(this, { agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage });
+  // OD-ICM/2: readIcmBrief (optional, server-provided) is a typed hook separate from the legacy readMemory(repoId).
+  // It receives only identities the engine owns (run.taskId, run.channelId, the actual step role), never user text.
+  constructor({ agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage, readIcmBrief = null }) {
+    Object.assign(this, { agents, readMemory, appendMemory, onRunUpdate, onStepOutput, onNotify, onAnswer, getConnection, budgetLeft, addUsage, readIcmBrief });
     this.stoppers = new Map(); // runId -> Set<{ stop, kill }>
     this.busy = new Map(); // runId -> số luồng đang chạy, chặn chạy tiếp khi luồng cũ chưa dừng hẳn
     this.idleWaiters = new Map(); // runId -> [resolve]: chờ mọi luồng của run kết thúc (v4.9, dùng cho tự merge theo luật)
@@ -1250,6 +1252,15 @@ class Orchestrator {
       if (path.dirname(wt) !== fs.realpathSync(path.join(root, WT_DIR)) || !fs.lstatSync(path.join(wt, '.git')).isFile() ||
           (actual !== wt && !actual.startsWith(wt + path.sep)) ||
           runGit(actual, ['rev-parse', '--show-toplevel']) !== wt) throw new Error('Bước ghi không nằm trong worktree git riêng đã đăng ký.');
+    }
+    // OD-ICM/2: final model-input assembly. Shell steps (test/setup) never see ICM. NONE (no hook, unbound task,
+    // unmapped role) leaves promptText byte-identical. BOUND appends the scoped, delimited, untrusted block. HOLD
+    // (stale/invalid/role mismatch/stopped) fails the step BEFORE any agent process or API call starts.
+    if (this.readIcmBrief && step.agentId !== 'shell') {
+      const icm = this.readIcmBrief({ runId: run.id, taskId: run.taskId || null, channelId: run.channelId, stepRole: step.role });
+      if (run.status === 'stopped') { step.status = 'stopped'; step.finishedAt = nowIso(); this.onRunUpdate(run); return { code: 130, output: '', stdout: '' }; }
+      if (icm && icm.status === 'HOLD') throw Object.assign(new Error(`ICM HOLD (${icm.reason || 'unknown'}): agent không được khởi chạy.`), { code: 'icm_hold' });
+      if (icm && icm.status === 'BOUND') promptText = `${promptText}\n\n${icm.block}`;
     }
     let result;
     if (step.agentId === 'mock') {

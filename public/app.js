@@ -132,6 +132,32 @@ function aiosReferenceCard(ref) {
   }
   return el('section', { class: 'group', id: 'aios-reference' }, el('h3', {}, 'AIOS · Bằng chứng tham chiếu chỉ đọc'), ...rows);
 }
+// OD-ICM/1 (staging): shared ICM context. Read-only view; the only writes are explicit owner buttons. Agent
+// claims are shown as UNVERIFIED; nothing here starts a task, grants an edit or calls a model.
+function icmCard(x) {
+  if (!x) return null;
+  const post = (url, body) => api('POST', url, body).then(load).catch(fail);
+  const rows = [el('p', {}, 'Authority: NONE · production HOLD · agent thật: CHƯA KẾT NỐI'),
+    el('p', {}, 'Snapshot: ', x.snapshot.commit, ' · tree ', x.snapshot.tree),
+    el('p', {}, x.imported ? `Thế hệ ${x.generation} · governance ${x.governance}${x.governanceReason ? ` (${x.governanceReason})` : ''} · ${x.counts.approved} mục đã duyệt, ${x.counts.proposed} đề xuất chưa duyệt, ${x.counts.handoffs} handoff, ${x.counts.rejected} bị từ chối` : `Chưa nhập${x.error ? ` · HOLD: ${x.error}` : ''}`),
+    el('div', { class: 'row' }, el('button', { onclick: () => post('/api/icm/import', {}) }, 'Nhập snapshot đã ghim'),
+      x.imported ? el('button', { onclick: () => api('POST', '/api/icm/roundtable', {}).then((r) => modal('Roundtable (khuyến nghị, không phải quyết định)', JSON.stringify(r, null, 2))).catch(fail) }, 'Roundtable') : null,
+      x.imported ? el('button', { onclick: () => api('POST', '/api/icm/export', {}).then((r) => modal('Bundle Git cục bộ (không push)', JSON.stringify(r, null, 2))).catch(fail) }, 'Xuất bundle') : null)];
+  for (const t of x.tasks || []) {
+    const steps = (t.chain || []).map((h) => el('p', { class: 'muted' }, `${h.step} · ${h.producer}/${h.role} · claim ${h.claim} (chưa xác minh) · ${h.digest.slice(0, 12)}`));
+    const held = (t.held || []).map((h) => el('p', { class: 'muted' }, `HOLD ${h.hold}: ${h.step} · ${h.producer} · ${h.digest.slice(0, 12)}`));
+    // PIN session alone files an UNSIGNED request; a portable owner decision needs the owner's offline Ed25519
+    // signature over GET /api/icm/tasks/:task/decision-body (pasted here). Nothing here starts or grants anything.
+    const decide = (decision) => { const sig = (window.prompt(`Chữ ký Ed25519 (base64) của owner cho "${decision}". Để trống = chỉ ghi yêu cầu chưa ký.`) || '').trim(); return post(`/api/icm/tasks/${t.task}/decision`, { handoff: t.decision, decision, expectSeq: t.seq, ...(sig ? { ownerSig: sig } : {}) }); };
+    const act = ['DECISION_PROPOSED', 'OWNER_SIGNATURE_REQUIRED'].includes(t.state) ? el('div', { class: 'row' },
+      el('button', { onclick: () => decide('accept') }, 'Owner chấp nhận'), el('button', { onclick: () => decide('reject') }, 'Từ chối')) : null;
+    rows.push(el('div', { class: 'task' }, el('p', {}, `${t.task} · ${t.state}${t.hold ? ` (${t.hold})` : ''}`, t.title ? ` · ${t.title}` : ''), ...steps, ...held,
+      t.ownerRecord ? el('p', { class: 'muted' }, `Bản ghi owner #${t.ownerRecord.seq}: ${t.ownerRecord.decision}${t.ownerRecord.signed ? ' (đã ký)' : ' (chưa ký)'}${t.ownerRecord.stale ? ' (cho đề xuất/bối cảnh cũ)' : ''}`) : null, act));
+  }
+  const proposals = (x.entries || []).filter((e) => e.status === 'proposed' && e.kind !== 'readme');
+  if (proposals.length) rows.push(el('p', { class: 'muted' }, `Đề xuất chưa duyệt (không vào bối cảnh agent): ${proposals.map((e) => `${e.kind} ${e.id}`).join(', ')}`));
+  return el('section', { class: 'group', id: 'icm' }, el('h3', {}, 'ICM · Bối cảnh dùng chung (staging)'), ...rows);
+}
 function renderTasks() {
   const box = $('#tab-tasks');
   const sorted = [...S.tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -142,6 +168,8 @@ function renderTasks() {
   }).filter(Boolean));
   const reference = aiosReferenceCard(S.aiosReference);
   if (reference) box.prepend(reference);
+  const icmBox = icmCard(S.icm);
+  if (icmBox) box.prepend(icmBox);
   if (!S.tasks.length) box.append(el('p', { class: 'muted' }, S.repos.length ? 'Chưa có việc. Giao việc ở khung chat.' : 'Thêm repo ở Cài đặt rồi giao việc ở khung chat.'));
 }
 function focusTask(id) { switchTab('tasks'); $(`#t-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
@@ -293,6 +321,7 @@ function connect() {
   es.addEventListener('memory', (e) => { S.memory = JSON.parse(e.data); render(); });
   es.addEventListener('repos', (e) => { S.repos = JSON.parse(e.data); render(); });
   es.addEventListener('settings', (e) => { S.settings = JSON.parse(e.data); render(); });
+  es.addEventListener('icm', (e) => { S.icm = JSON.parse(e.data); render(); });
   es.addEventListener('paused', (e) => { S.paused = JSON.parse(e.data).paused; render(); });
   es.addEventListener('journal', (e) => { journalEvents.push(JSON.parse(e.data)); if (tab === 'journal') renderJournal(); });
   es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
