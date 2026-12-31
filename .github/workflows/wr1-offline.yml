@@ -55,12 +55,14 @@ jobs:
           done
           sudo mkdir "$base/od"
           git archive HEAD | sudo tar -x -C "$base/od"
-          sudo cp -a "$GITHUB_WORKSPACE/node_modules" "$base/browserdeps"
+          sudo cp -a "$GITHUB_WORKSPACE/node_modules" "$base/node_modules"
           sudo cp -a "$RUNNER_TEMP/wr1-chromium" "$base/chromium"
           sudo chown -R root:root "$base"
           sudo chmod -R a+rX,go-w "$base"
+          # Node resolves bare playwright-core imports through node_modules, not an arbitrary sibling folder.
+          sudo /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs "$(command -v node)" -e 'const p=require(process.argv[1]);if(!p.chromium)throw new Error("Chromium unavailable");console.log("WR1_PLAYWRIGHT_RESOLVE_OK")' "$base/node_modules/playwright"
           rc=0
-          sudo env "PATH=$PATH" OPENDUET_WR1_DISPOSABLE_LAB=1 "WR1_BROWSER_UID=$(id -u)" "WR1_BROWSER_GID=$(id -g)" "PLAYWRIGHT_BROWSERS_PATH=$base/chromium" "WR1_SCREENSHOTS=$base/screenshots" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs" "$base/browserdeps/playwright" || rc=$?
+          sudo env "PATH=$PATH" OPENDUET_WR1_DISPOSABLE_LAB=1 "WR1_BROWSER_UID=$(id -u)" "WR1_BROWSER_GID=$(id -g)" "PLAYWRIGHT_BROWSERS_PATH=$base/chromium" "WR1_SCREENSHOTS=$base/screenshots" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs" "$base/node_modules/playwright" || rc=$?
           if sudo test -d "$base/screenshots"; then
             sudo cp -a "$base/screenshots" "$RUNNER_TEMP/wr1-ui-shots"
             sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/wr1-ui-shots"
