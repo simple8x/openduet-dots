@@ -243,8 +243,17 @@ const memory = new Memory(loaded.memory);
 // runs and every existing response is unchanged. ICM is context only: Gate, grants, cost, runs, stop/reset never read it.
 const ICM = require('./core/icm-service');
 let icmCfg = null;
-try { icmCfg = ICM.configFromEnv(process.env, { runMode: RUN_MODE }); } catch (err) { die(err.message); }
-const icmService = icmCfg ? new ICM.IcmService(icmCfg, DATA_DIR) : null;
+// Explicit development-only, isolated ICM controller fixture: no existing tasks, scheduling,
+// provider connections or effect broker. Never coexist with active effect control.
+const icmControlLab = process.env.OPENDUET_ICM_CONTROL_LAB === '1';
+if (process.env.OPENDUET_ICM_CONTROL_LAB && !icmControlLab) die('ICM control lab flag invalid');
+try { icmCfg = ICM.configFromEnv(process.env, { runMode: RUN_MODE, allowOfflineSqlite: icmControlLab }); } catch (err) { die(err.message); }
+if (icmControlLab && (RUN_MODE !== 'development' || icmCfg?.storage !== 'sqlite-lab' || state.tasks.length || state.settings.schedules?.length || state.settings.checkins?.length || state.settings.briefAt || Object.keys(state.ci?.watches || {}).length || loaded.keys.length || process.env.OPENDUET_CI_WATCH_SEC || process.env.OD_TEST_GH || process.env.OPENDUET_BROKER_INSECURE_DEV === '1' || process.env.OPENDUET_BROKER_SOCKET || process.env.OPENDUET_BROKER_KEY_FILE || process.env.OPENDUET_AIOS_CONTROL_PIN_FILE)) die('ICM control lab isolated: existing effects/configuration refused');
+const positiveLabLimit = (name) => { const n = Number(process.env[name]); if (!Number.isSafeInteger(n)||n<1||String(n)!==process.env[name]) die('ICM control lab requires explicit '+name); return n; };
+const icmLabClient = icmControlLab ? new (require('./core/icm-storage-client').IcmStorageClient)({cfg:icmCfg,dataDir:DATA_DIR,maxMessageBytes:positiveLabLimit('OPENDUET_ICM_MAX_RPC_BYTES'),deadlineMs:positiveLabLimit('OPENDUET_ICM_RPC_DEADLINE_MS'),epoch:()=>state.stopGen,isPaused:()=>state.paused||Boolean(stopping)}) : null;
+const icmService = icmLabClient || (icmCfg ? new ICM.IcmService(icmCfg, DATA_DIR) : null);
+let icmLabView = {authority:'NONE',production:'HOLD',imported:false,storage:{mode:'sqlite-lab-process'},live:false};
+const icmCall = (method,...args) => icmLabClient ? icmLabClient.call(method,...args) : icmService[method](...args);
 const journal = new Journal(path.join(DATA_DIR, 'journal.jsonl'));
 let saveTimer = null;
 const flushState = () => { clearTimeout(saveTimer); saveTimer = null; writeFileAtomic(STATE_FILE, JSON.stringify(state)); };
@@ -330,7 +339,7 @@ function icmEngineBrief({ taskId, channelId, stepRole }) {
 const orchestrator = new engine.Orchestrator({
   agents: engine.detectAgents(),
   readMemory: (repoId) => memory.brief(repoId), // legacy, repo-scoped; unchanged
-  readIcmBrief: icmService ? (q) => icmEngineBrief(q) : null, // OD-ICM/2: typed, per task + actual step role
+  readIcmBrief: icmService && !icmControlLab ? (q) => icmEngineBrief(q) : null, // OD-ICM/2: typed, per task + actual step role
   appendMemory: () => {}, // agent không ghi bộ nhớ; kết quả việc nằm trong task và journal
   getConnection,
   budgetLeft: (repoId) => { const lim = getRepo(repoId)?.apiDailyTokens; return lim ? lim - (usageToday().repos[repoId] || 0) : Infinity; },
@@ -369,7 +378,7 @@ worker.recover(state.tasks);
 ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemory, createTask: (o) => coordinator.createTask(o), worker, journal, onChange: onTaskChangeAll, epoch });
 // Chu kỳ quét CI chỉ khi bạn đặt (không có số mặc định).
 const CI_WATCH_SEC = envInt('OPENDUET_CI_WATCH_SEC');
-if (CI_WATCH_SEC) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
+if (CI_WATCH_SEC && !icmControlLab) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
 if (state.tasks.some((t) => t.approvalInDoubt || t.effect?.recoveredAt)) flushState(); // v5.4.4: sổ hiệu ứng UNKNOWN ghi bền ngay
 for (const t of state.tasks) lastState.set(t.id, t.state);
 
@@ -525,12 +534,13 @@ const aiosReference = RUN_MODE === 'development'
   : null;
 // OD-ICM/1: public ICM view (read-only; authority NONE). Never fails the whole state on an ICM HOLD.
 function icmPublic() {
+  if (icmLabClient) return {...icmLabView, live:false, workerState:icmLabClient.state, storageBusy:Boolean(icmLabClient.pending), error:icmLabClient.reason||null};
   const st = icmService.status();
   if (!st.imported) return { ...st, tasks: null, entries: null };
   try { return { ...st, tasks: icmService.tasks(), entries: icmService.entries() }; } catch (err) { return { ...st, tasks: null, entries: null, error: err.code || 'icm_unavailable' }; }
 }
 const icmFail = (err) => { if (!(err instanceof Error) || !err.hold) throw err; return { status: err.status || 409, body: { error: scrubSecrets(err.message), code: err.code, hold: true, authority: 'NONE' } }; };
-const briefText = () => [T.brief(state.tasks, { since: state.settings.lastBriefAt, usage: usageToday() }), ...(icmService ? icmService.briefLines() : [])].join('\n');
+const briefText = () => [T.brief(state.tasks, { since: state.settings.lastBriefAt, usage: usageToday() }), ...(icmControlLab ? ['ICM control lab: offline, authority NONE'] : icmService ? icmService.briefLines() : [])].join('\n');
 const publicState = () => ({
   ...(icmService ? { icm: icmPublic() } : {}),
   aiosReference, tasks: state.tasks.map(T.publicTask), chat: state.chat, repos: state.repos, settings: state.settings, paused: state.paused,
@@ -583,28 +593,28 @@ const WRITE_ROUTES = [
 const ICM_WRITE_ROUTES = ['POST /api/icm/{import,roundtable,export,bindings}', 'POST /api/icm/tasks/:task/decision'];
 const icmRemote = (repo) => (repo ? git.remoteUrl(repo.cwd) : null); // measured identity, compared with the sealed remote
 // OD-ICM/1 reads: status, tasks (lifecycle + pending handoffs), context projection. Nothing here writes.
-function icmRead(pathname, q) {
+async function icmRead(pathname, q) {
   try {
-    if (pathname === '/api/icm/status') return ok(icmService.status());
-    if (pathname === '/api/icm/tasks') return ok({ authority: 'NONE', tasks: icmService.tasks() });
+    if (pathname === '/api/icm/status') { const st=await icmCall('status'); if(icmLabClient)icmLabView=st;return ok(st); }
+    if (pathname === '/api/icm/tasks') return ok({ authority: 'NONE', tasks: await icmCall('tasks') });
     if (pathname === '/api/icm/context') {
       const repo = getRepo(String(q.get('repo') || ''));
       if (!repo) return notFound('Không có repo này.');
-      return ok(icmService.context({ repo, remote: icmRemote(repo), task: String(q.get('task') || ''), role: String(q.get('role') || '') }));
+      return ok(await icmCall('context', { repo, remote: icmControlLab ? null : icmRemote(repo), task: String(q.get('task') || ''), role: String(q.get('role') || '') }));
     }
     // Typed per-task + per-role brief at the engine boundary (staging proof; the engine itself is not wired: HOLD).
     if (pathname === '/api/icm/brief') {
       const odTask = getTask(String(q.get('task') || '')) || null;
       const repo = odTask ? getRepo(odTask.repoId) : null;
-      return ok(icmService.briefFor({ odTask, repo, remote: icmRemote(repo), engineRole: String(q.get('role') || '') }));
+      return ok(await icmCall('briefFor', { odTask, repo, remote: icmControlLab ? null : icmRemote(repo), engineRole: String(q.get('role') || '') }));
     }
     const db = pathname.match(/^\/api\/icm\/tasks\/([a-z][a-z0-9-]{0,63})\/decision-body$/);
-    if (db) return ok({ body: icmService.decisionBodyFor({ task: db[1], handoff: String(q.get('handoff') || ''), decision: String(q.get('decision') || ''), expectSeq: Number(q.get('expectSeq')) }) });
+    if (db) return ok({ body: await icmCall('decisionBodyFor', { task: db[1], handoff: String(q.get('handoff') || ''), decision: String(q.get('decision') || ''), expectSeq: Number(q.get('expectSeq')) }) });
     return notFound('Không có API này.');
   } catch (err) { return icmFail(err); }
 }
 // OD-ICM/1 writes: explicit, owner-session only, refused while stopped. Bodies carry no paths, URLs or commands.
-function icmWrite(method, pathname, body) {
+async function icmWrite(method, pathname, body) {
   if (method !== 'POST') return { status: 405, body: { error: 'Sai phương thức.' } };
   const keys = Object.keys(body);
   if (isPaused() || stopping) return { status: 409, body: { error: 'Đang dừng tất cả.', code: 'paused', authority: 'NONE' } };
@@ -612,7 +622,8 @@ function icmWrite(method, pathname, body) {
     let out;
     if (['/api/icm/import', '/api/icm/roundtable', '/api/icm/export'].includes(pathname)) {
       if (keys.length) return { status: 400, body: { error: 'Thân lệnh phải là {}.', code: 'body_not_empty' } };
-      out = pathname === '/api/icm/import' ? icmService.importSnapshot() : pathname === '/api/icm/roundtable' ? icmService.roundtable() : icmService.exportBundle();
+      out = await icmCall(pathname === '/api/icm/import' ? 'importSnapshot' : pathname === '/api/icm/roundtable' ? 'roundtable' : 'exportBundle');
+      if(icmLabClient&&pathname==='/api/icm/import')icmLabView=out;
       if (pathname === '/api/icm/export') out = { id: out.id, files: out.files, entries: out.entries, pushed: false, authority: 'NONE' };
       journal.append({ type: 'icm', action: pathname.slice(9), by: 'user' });
     } else if (pathname === '/api/icm/bindings') {
@@ -620,13 +631,13 @@ function icmWrite(method, pathname, body) {
       const odTask = getTask(String(body.task || ''));
       if (!odTask) return notFound('Không có việc này.');
       const repo = getRepo(odTask.repoId);
-      out = icmService.bind({ odTask, repo, remote: icmRemote(repo), icmTask: String(body.icmTask || '') });
+      out = await icmCall('bind', { odTask, repo, remote: icmControlLab ? null : icmRemote(repo), icmTask: String(body.icmTask || '') });
       journal.append({ type: 'icm', action: 'bind', by: 'user', taskId: odTask.id, code: out.idempotent ? 'idempotent' : 'recorded' });
     } else {
       const m = pathname.match(/^\/api\/icm\/tasks\/([a-z][a-z0-9-]{0,63})\/decision$/);
       if (!m) return notFound('Không có API này.');
       if (keys.some((k) => !['handoff', 'decision', 'expectSeq', 'ownerSig'].includes(k))) return { status: 400, body: { error: 'Chỉ nhận handoff, decision, expectSeq, ownerSig.', code: 'body_invalid' } };
-      out = icmService.decide({ task: m[1], handoff: body.handoff, decision: body.decision, expectSeq: body.expectSeq, ownerSig: body.ownerSig ?? null });
+      out = await icmCall('decide', { task: m[1], handoff: body.handoff, decision: body.decision, expectSeq: body.expectSeq, ownerSig: body.ownerSig ?? null });
       journal.append({ type: 'icm', action: body.ownerSig ? 'decision_signed' : 'decision_unsigned', by: 'user', decision: body.decision, code: out.idempotent ? 'idempotent' : 'recorded' });
     }
     broadcast('icm', icmPublic());
@@ -783,6 +794,7 @@ async function doStopAll() {
   state.paused = true;
   state.stopGen += 1;
   flushState();
+  icmLabClient?.invalidate(); // do not await storage before recording/forwarding STOP
   broadcast('paused', { paused: true, stopping: true });
   // Issue an explicitly requested stop to the one bound task; local stop runs
   // independently and no result can claim external provider cancellation.
@@ -845,6 +857,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/logout' && req.method === 'POST') return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'od_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
     if (pathname.startsWith('/api/') && !isAuthenticated(req)) return sendJson(res, 401, { error: 'Chưa xác thực.' });
+    if (icmControlLab && pathname.startsWith('/api/')) {
+      const allowed = pathname.startsWith('/api/icm/') || (req.method==='GET' && ['/api/state','/api/journal','/api/brief','/api/routes','/api/events'].includes(pathname)) || (req.method==='POST'&&pathname==='/api/stop_all');
+      if(!allowed)return sendJson(res,409,{code:'icm_control_lab_isolated',authority:'NONE',error:'Offline ICM control lab: all other effects refused.'});
+    }
 
     if (pathname.startsWith('/api/') && WRITE_METHODS.has(req.method) && !IDEM_EXEMPT.has(pathname)) {
       const body = await readJsonBody(req,{strictObject:pathname.startsWith('/api/aios-control/')});
@@ -879,7 +895,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/brief') return sendJson(res, 200, { text: briefText() });
     if (pathname === '/api/routes') return sendJson(res, 200, { writes: icmService ? [...WRITE_ROUTES, ...ICM_WRITE_ROUTES] : WRITE_ROUTES, exempt: [...IDEM_EXEMPT] });
-    if (icmService && pathname.startsWith('/api/icm/')) { const r = icmRead(pathname, q); return sendJson(res, r.status, r.body); }
+    if (icmService && pathname.startsWith('/api/icm/')) { const r = await icmRead(pathname, q); return sendJson(res, r.status, r.body); }
     // v5.4: backend thực thi và định tuyến theo vai cho từng repo (UI cấu hình backend thật; không tự chuyển).
     if (pathname === '/api/backends') {
       const deps = { installed: (id) => orchestrator.agents.some((a) => a.id === id && a.installed), getConnection };
@@ -930,7 +946,7 @@ function applyRetention() {
 let lastArchiveCode = null;
 { const v = journal.verifyArchive({ full: true }); ARCHIVE_STATUS = v.ok ? { ok: true, verified: 'full', at: new Date().toISOString() } : { ok: false, code: v.code, segment: v.segment || null }; }
 applyRetention();
-const timer = setInterval(() => { applyRetention(); proactive.tick().catch((err) => logSafe('[proactive]', err)); }, TICK_MS);
+const timer = setInterval(() => { applyRetention(); if(icmControlLab)return; proactive.tick().catch((err) => logSafe('[proactive]', err)); }, TICK_MS);
 timer.unref();
 
 let closing = false;
@@ -941,12 +957,14 @@ async function shutdown() {
   proactive.abort();
   for (const t of state.tasks) if (worker.stop(t)) T.addUpdate(t, 'Server tắt giữa chừng; bấm Chạy tiếp để làm tiếp.');
   await orchestrator.shutdown();
+  if(icmLabClient)await icmLabClient.close();
   try { flushState(); } catch (err) { logSafe('[!] Không ghi được state.json:', err); }
   process.exit(0);
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, shutdown);
 
 async function startServer() {
+  if(icmLabClient)await icmLabClient.ready; // refuse before bind if offline store cannot be initialized
   if (LAUNCH.profile === 'strict' && RUN_MODE === 'production' && !sandbox.active) throw new Error('Strict production cần sandbox đang hoạt động.');
   if (LAUNCH.profile === 'strict' && sandbox.active) {
     SANDBOX_CHECK = await launcher.probe({ wrap, appDir: __dirname, dataDir: DATA_DIR, cfg: LAUNCH, allowedEnv: (n) => envAllowed(n, LAUNCH.envAllow) || ['PWD', 'OLDPWD', 'SHLVL', '_'].includes(n) });
@@ -960,11 +978,15 @@ async function startServer() {
   if (floor !== null && floor > state.stopGen) { state.stopGen = floor; flushState(); journal.append({ type: 'stop_all', code: 'epoch_adopted', count: floor }); }
   server.listen(PORT, HOST, onListen);
   // v5.4: sau khởi động lại, việc con đang chờ phụ thuộc được đánh giá lại (việc đã dừng/không rõ kết quả không tự chạy lại).
-  goals.tick();
+  if(!icmControlLab)goals.tick();
 }
 startServer().catch((err) => die(`Không khởi động được: ${err.message}`));
 function onListen() {
-  const lan = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i.address}:${PORT}`);
+  // LAN discovery is advisory only. Restricted containers can deny uv_interface_addresses;
+  // a successful bind must not become a process crash just to print optional addresses.
+  let lan = [];
+  try { lan = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i.address}:${PORT}`); }
+  catch { console.warn('[!] LAN discovery unavailable; configured HTTP bind unchanged.'); }
   const untrusted = state.repos.filter((r) => !trustOk(r)).map((r) => r.name);
   console.log('\n==============================================');
   console.log('  OpenDuet v5.3 (việc + điều phối + luật + bộ nhớ)');

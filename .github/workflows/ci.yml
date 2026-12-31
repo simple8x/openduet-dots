@@ -28,6 +28,7 @@ jobs:
         env:
           OD_REQUIRE_BWRAP: '1'
           OD_REQUIRE_ICM_SQLITE: ${{ matrix.node == '22.24.0' && '1' || '0' }}
+          OD_REQUIRE_ICM_PINNED_GIT: ${{ matrix.node == '22.24.0' && '1' || '0' }}
       - name: root (E2 hồi quy, B3 giả lập dịch vụ)
         run: |
           id odtest >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin odtest

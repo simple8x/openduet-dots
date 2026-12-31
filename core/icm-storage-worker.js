@@ -31,7 +31,9 @@ process.on('message',m=>{
  // For synthetic acceptance barriers: started means admitted by this worker, NOT DB COMMIT.
  send({type:'started',seq:m.seq});
  try{
-  const value=service[m.method](...m.args);
+  let args=m.args;
+  if(['context','briefFor','bind'].includes(m.method)&&args[0]?.repo?.cwd){const input=args[0];args=[{...input,remote:require('./git').remoteUrl(input.repo.cwd)}]}
+  const value=service[m.method](...args);
   const response={type:'result',seq:m.seq,ok:true,value};
   // An oversized response after a write is UNKNOWN, never claim the write failed.
   if(encodedSize(response)>nodeCap)die();
