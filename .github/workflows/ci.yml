@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['18', '20', '22']
+        node: ['18', '20', '22.24.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,6 +27,7 @@ jobs:
       - run: npm test
         env:
           OD_REQUIRE_BWRAP: '1'
+          OD_REQUIRE_ICM_SQLITE: ${{ matrix.node == '22.24.0' && '1' || '0' }}
       - name: root (E2 hồi quy, B3 giả lập dịch vụ)
         run: |
           id odtest >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin odtest

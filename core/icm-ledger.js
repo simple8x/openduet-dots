@@ -15,10 +15,26 @@ const { IcmError, SCHEMA, canonical, parseCanonical, sha256Hex } = require('./ic
 const fail = (code, msg, status) => { throw new IcmError(code, msg, status); };
 const SEQ = (n) => String(n).padStart(6, '0');
 const TASK = /^[a-z][a-z0-9-]{0,63}$/;
+// Hard protocol safety ceiling (not a production tuning default). Persisted metadata is bounded on both write and read.
+const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+
+// Only a genuinely absent directory is empty. Never follow symlinks or turn I/O/corruption into an empty ledger.
+function listDir(dir, code = 'ledger_broken') {
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) fail(code, 'ledger container is not a real directory');
+    return fs.readdirSync(dir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    if (err instanceof IcmError) throw err;
+    fail(code, 'ledger directory is not readable');
+  }
+}
 
 function fsyncDir(dir) { if (process.platform !== 'linux') return; const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
 // Create `file` with exactly `bytes`, atomically, only if absent. -> 'created' | 'same' | 'different'
 function createOnce(file, bytes) {
+  if (bytes.length > MAX_ENTRY_BYTES) fail('ledger_broken', 'ledger entry exceeds safety ceiling');
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
@@ -29,8 +45,20 @@ function createOnce(file, bytes) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 function readFile(file) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try { if (!fs.fstatSync(fd).isFile()) fail('ledger_broken', 'ledger entry is not a file'); return fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+  catch (err) { if (err.code === 'ENOENT') throw err; fail('ledger_broken', 'ledger entry cannot be opened safely'); }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size < 1 || st.size > MAX_ENTRY_BYTES) fail('ledger_broken', 'ledger entry type or size');
+    const bytes = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < bytes.length) { const n = fs.readSync(fd, bytes, off, bytes.length - off, off); if (!n) fail('ledger_broken', 'ledger entry shortened'); off += n; }
+    const extra = Buffer.alloc(1);
+    const after = fs.fstatSync(fd);
+    if (fs.readSync(fd, extra, 0, 1, off) || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) fail('ledger_broken', 'ledger entry changed while reading');
+    return bytes;
+  } finally { fs.closeSync(fd); }
 }
 
 class Ledger {
@@ -58,8 +86,7 @@ class Ledger {
   // instance invalidates all older ones immediately (fail closed: unreadable/corrupt head -> error, not "no head").
   head(pin) {
     const dir = path.join(this.dir, 'generations');
-    let names;
-    try { names = fs.readdirSync(dir); } catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+    const names = listDir(dir, 'generation_ledger_broken');
     const gens = names.filter((n) => /^\d{6,}\.json$/.test(n)).map((n) => Number(n.slice(0, -5))).sort((a, b) => b - a);
     if (!gens.length) return null;
     const g = gens[0];
@@ -95,8 +122,9 @@ class Ledger {
   records(task, pin) {
     if (!TASK.test(task)) fail('wrong_task', 'task id', 400);
     const dir = path.join(this.dir, 'records', task);
-    let names;
-    try { names = fs.readdirSync(dir); } catch (err) { if (err.code === 'ENOENT') return []; throw err; }
+    // Check both levels, including the records container: a child lookup must never follow a symlink.
+    listDir(path.join(this.dir, 'records'), 'owner_ledger_broken');
+    let names = listDir(dir, 'owner_ledger_broken');
     names = names.filter((n) => !n.includes('.tmp-')).sort();
     const out = []; let prev = null;
     names.forEach((n, i) => {
@@ -153,25 +181,41 @@ class Ledger {
     return b;
   }
 
-  allRecordTasks() { try { return fs.readdirSync(path.join(this.dir, 'records')).filter((n) => TASK.test(n)).sort(); } catch { return []; } }
+  allRecordTasks() {
+    const root = path.join(this.dir, 'records');
+    const tasks = listDir(root, 'owner_ledger_broken');
+    for (const task of tasks) {
+      if (!TASK.test(task)) fail('owner_ledger_broken', 'invalid owner record task directory');
+      listDir(path.join(root, task), 'owner_ledger_broken');
+    }
+    return tasks.sort();
+  }
 
   // Local Git-ready bundle of owner records (files + manifest entries to add). Nothing is committed or pushed.
   exportBundle({ pin, snapshot }) {
+    return materializeExport({dir:this.dir,pin,snapshot,records:this.allRecordTasks().flatMap(task=>this.records(task,pin))});
+  }
+}
+
+// Purely derived output. No authority is ever read back from exported files.
+function materializeExport({dir,pin,snapshot,records}) {
     const files = [];
-    for (const task of this.allRecordTasks()) for (const r of this.records(task, pin)) {
+    for (const r of records) {
+      const task=r.task;
       const { digest: _d, ...rec } = r;
-      const bytes = Buffer.from(`${canonical(rec)}\n`);
+      const bytes = Buffer.from(`${canonical(rec)}
+`);
       const name = `records/${task}-${SEQ(r.seq)}.json`;
       files.push({ path: name, bytes, entry: { id: `rec-${task}-${SEQ(r.seq)}`.slice(0, 64), kind: 'record', key: `record:${task}:${r.seq}`, path: name, sha256: sha256Hex(bytes), size: bytes.length, repo: null, roles: [] } });
     }
     const index = { schema: SCHEMA.export, tenant: pin.tenant, project: pin.project, snapshot, pushed: false, authority: 'NONE', note: 'Owner reviews, adds entries to icm.json and commits manually. Owner records here are context, not authority.', files: files.map((f) => ({ path: f.path, sha256: f.entry.sha256, size: f.entry.size })), entries: files.map((f) => f.entry) };
-    const indexBytes = Buffer.from(`${canonical(index)}\n`);
+    const indexBytes = Buffer.from(`${canonical(index)}
+`);
     const id = sha256Hex(indexBytes).slice(0, 16);
-    const dir = path.join(this.dir, 'export', `bundle-${id}`);
-    for (const f of files) if (createOnce(path.join(dir, f.path), f.bytes) === 'different') fail('export_mismatch', 'export bundle differs from earlier bundle with same id');
-    createOnce(path.join(dir, 'EXPORT.json'), indexBytes);
-    return { id: `bundle-${id}`, dir, files: index.files, entries: index.entries.length };
-  }
+    const out = path.join(dir, 'export', `bundle-${id}`);
+    for (const f of files) if (createOnce(path.join(out, f.path), f.bytes) === 'different') fail('export_mismatch', 'export differs from earlier bundle with same id');
+    if (createOnce(path.join(out, 'EXPORT.json'), indexBytes) === 'different') fail('export_mismatch','export index differs');
+    return { id: `bundle-${id}`, dir:out, files:index.files, entries:index.entries.length };
 }
 
-module.exports = { Ledger, createOnce };
+module.exports = { Ledger, createOnce, materializeExport };

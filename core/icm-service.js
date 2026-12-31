@@ -20,7 +20,7 @@ const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ENGINE_ROLE = { planner: 'planner', coder: 'writer', fixer: 'writer', reviewer: 'reviewer' };
 
 // -> null (disabled) | config. Throws Error(message) for a refused configuration (caller dies: fail closed).
-function configFromEnv(env, { runMode = 'development' } = {}) {
+function configFromEnv(env, { runMode = 'development', allowOfflineSqlite = false } = {}) {
   const keys = Object.keys(env).filter((k) => k.startsWith('OPENDUET_ICM_') && env[k] !== undefined && env[k] !== '');
   if (!env.OPENDUET_ICM_GIT_DIR) { if (keys.length) throw new Error(`ICM: OPENDUET_ICM_GIT_DIR not set but ${keys[0]} is (partial configuration refused).`); return null; }
   if (runMode !== 'development') throw new Error('ICM staging is not admitted in production (production HOLD).');
@@ -50,7 +50,19 @@ function configFromEnv(env, { runMode = 'development' } = {}) {
   }
   let gitBin;
   try { gitBin = resolveGit(env.OPENDUET_ICM_GIT_BIN || null); } catch (err) { throw new Error(`ICM: ${err.message}`); }
-  return { gitDir: env.OPENDUET_ICM_GIT_DIR, commit: env.OPENDUET_ICM_COMMIT, tree: env.OPENDUET_ICM_TREE, manifestSha256: env.OPENDUET_ICM_MANIFEST_SHA256, tenant: env.OPENDUET_ICM_TENANT, project: env.OPENDUET_ICM_PROJECT, keysFile: env.OPENDUET_ICM_KEYS_FILE, keysSha256: env.OPENDUET_ICM_KEYS_SHA256, owner: env.OPENDUET_ICM_OWNER, limits, profile: profileName, repoMap, gitBin };
+  const storage = env.OPENDUET_ICM_STORAGE || 'legacy-file';
+  if (!['legacy-file','sqlite-lab'].includes(storage)) throw new Error('ICM: unknown storage mode.');
+  let sqliteLimits = null;
+  if (storage === 'sqlite-lab') {
+    if (!allowOfflineSqlite) throw new Error('ICM sqlite-lab: HOLD until STOP-control event-loop isolation is qualified; offline service fixture only.');
+    sqliteLimits = {};
+    for (const [k,name] of [['maxDbBytes','OPENDUET_ICM_MAX_DB_BYTES'],['busyMs','OPENDUET_ICM_BUSY_MS']]) {
+      const v=Number(env[name]);
+      if (!Number.isSafeInteger(v)||v<1||String(v)!==env[name]) throw new Error('ICM sqlite-lab: explicit '+name+' required.');
+      sqliteLimits[k]=v;
+    }
+  } else if (env.OPENDUET_ICM_MAX_DB_BYTES || env.OPENDUET_ICM_BUSY_MS) throw new Error('ICM: SQLite bounds without sqlite-lab mode.');
+  return { storage, sqliteLimits, gitDir: env.OPENDUET_ICM_GIT_DIR, commit: env.OPENDUET_ICM_COMMIT, tree: env.OPENDUET_ICM_TREE, manifestSha256: env.OPENDUET_ICM_MANIFEST_SHA256, tenant: env.OPENDUET_ICM_TENANT, project: env.OPENDUET_ICM_PROJECT, keysFile: env.OPENDUET_ICM_KEYS_FILE, keysSha256: env.OPENDUET_ICM_KEYS_SHA256, owner: env.OPENDUET_ICM_OWNER, limits, profile: profileName, repoMap, gitBin };
 }
 
 // Bounded one-open read of the operator roster, pinned by sha256 (outside the snapshot, outside agent reach).
@@ -84,7 +96,8 @@ class IcmService {
     this.snapshot = { commit: cfg.commit, tree: cfg.tree, manifest: cfg.manifestSha256 };
     // The generation watermark relies on link() + directory fsync semantics verified on Linux only: elsewhere HOLD.
     if (process.platform !== 'linux') throw new IcmError('platform_hold', 'ICM staging ledger is only admitted on Linux');
-    this.ledger = new Ledger(path.join(dataDir, 'icm'));
+    this.sqlite = cfg.storage === 'sqlite-lab';
+    this.ledger = this.sqlite ? new (require('./icm-sqlite-ledger').SqliteLedger)(path.join(dataDir,'icm'),cfg.sqliteLimits) : new Ledger(path.join(dataDir, 'icm'));
     this.loaded = null; // published ONLY after full validation and durable ledger commit
     this.lastError = null;
   }
@@ -97,15 +110,20 @@ class IcmService {
       const { snap } = staged;
       // A governance-HOLD snapshot has no governed context: it is published only as HOLD (no approved item, no
       // projection, no decision) and never moves the generation watermark.
-      if (snap.context) this.ledger.recordGeneration({ pin: this.pin, generation: snap.generation, context: snap.context, snapshot: this.snapshot });
-      const rec = this.ledger.recordHandoffs(snap.handoffs);
-      if (rec.collisions.length) throw new IcmError('digest_collision', 'a handoff digest already maps to different bytes');
+      // SQLite publishes the entire import atomically; legacy remains a staging reference only.
       const receipt = { schema: 'od-icm-import-v2', tenant: this.pin.tenant, project: this.pin.project, snapshot: this.snapshot, generation: snap.generation, context: snap.context, governance: snap.seal.state, sealReason: snap.seal.reason, entries: snap.entries.length, handoffs: snap.handoffs.map((h) => h.digest).sort(), rejected: snap.rejected.map((r) => `${r.entry}:${r.reason}`).sort() };
-      const replay = this.ledger.recordImport(receipt) === 'same';
+      let replay, newHandoffs;
+      if (this.sqlite) ({replay,newHandoffs}=this.ledger.importAtomic({pin:this.pin,generation:snap.generation,context:snap.context,snapshot:this.snapshot,handoffs:snap.handoffs,receipt}));
+      else {
+        if (snap.context) this.ledger.recordGeneration({ pin: this.pin, generation: snap.generation, context: snap.context, snapshot: this.snapshot });
+        const rec = this.ledger.recordHandoffs(snap.handoffs);
+        if (rec.collisions.length) throw new IcmError('digest_collision','a handoff digest already maps to different bytes');
+        newHandoffs=rec.created; replay=this.ledger.recordImport(receipt)==='same';
+      }
       if (snap.context) this.ledger.assertHead(this.pin, snap.generation, snap.context); // still live right before publish
       this.lastError = null;
       this.loaded = staged; // publish last
-      return { ...this.status(), replay, newHandoffs: rec.created };
+      return { ...this.status(), replay, newHandoffs };
     } catch (err) {
       this.loaded = null;
       this.lastError = err instanceof IcmError ? err.code : err && err.code ? 'ledger_io' : 'import_failed';
@@ -126,7 +144,7 @@ class IcmService {
   }
 
   status() {
-    const base = { source: 'OPERATOR_PINNED_ICM', authority: 'NONE', staging: true, production: 'HOLD', liveAgents: 'NOT_CONNECTED', snapshot: this.snapshot, tenant: this.pin.tenant, project: this.pin.project, owner: this.cfg.owner, profile: this.cfg.profile, limits: { ...this.cfg.limits, status: this.cfg.profile ? 'STAGING_PRESET' : 'OPERATOR_SET' }, repoMap: Object.fromEntries(this.cfg.repoMap) };
+    const base = { storage: this.sqlite ? {mode:'sqlite-lab',runtime:this.ledger.info} : {mode:'legacy-file',durability:'HOLD'}, source: 'OPERATOR_PINNED_ICM', authority: 'NONE', staging: true, production: 'HOLD', liveAgents: 'NOT_CONNECTED', snapshot: this.snapshot, tenant: this.pin.tenant, project: this.pin.project, owner: this.cfg.owner, profile: this.cfg.profile, limits: { ...this.cfg.limits, status: this.cfg.profile ? 'STAGING_PRESET' : 'OPERATOR_SET' }, repoMap: Object.fromEntries(this.cfg.repoMap) };
     if (this.loaded) { try { this.need(); } catch { /* withdrawn; reported below */ } }
     if (!this.loaded) return { ...base, imported: false, error: this.lastError };
     const { snap } = this.loaded;
@@ -207,7 +225,7 @@ class IcmService {
     const t = snap.entries.find((e) => e.kind === 'task' && e.id === icmTask && e.status === 'approved');
     if (!t) throw new IcmError('wrong_task', 'not an approved ICM task', 404);
     if (t.repo !== key) throw new IcmError('task_repo_mismatch', 'ICM task belongs to another repo', 403);
-    const b = this.ledger.bind({ pin: this.pin, odTask: odTask.id, repoId: repo.id, icmRepo: key, icmTask, context: snap.context, taskSha256: t.sha256, snapshot: this.snapshot });
+    const b = this.ledger.bind({ pin: this.pin, odTask: odTask.id, repoId: repo.id, icmRepo: key, icmTask, context: snap.context, taskSha256: t.sha256, snapshot: this.snapshot, generation:snap.generation });
     this.need(); // still live after the write; a binding to a superseded context is never served (context mismatch)
     return b;
   }
@@ -241,13 +259,14 @@ class IcmService {
     const result = icm.roundtable(snap, roster, { limits: this.cfg.limits, lifecycles: this.tasks() });
     const bytes = Buffer.from(`${icm.canonical(result)}\n`);
     // One round per agenda + snapshot: a second call returns the stored result, it never re-runs or retries.
+    if (this.sqlite) return {...result,...this.ledger.roundtable({pin:this.pin,generation:snap.generation,context:snap.context,key:result.agenda+'-'+this.snapshot.commit,result})};
     const file = path.join(this.ledger.dir, 'roundtable', `${result.agenda}-${this.snapshot.commit}.json`);
     const w = createOnce(file, bytes);
     if (w === 'different') throw new IcmError('roundtable_mismatch', 'stored round differs (same agenda and snapshot)');
     return { ...result, stored: w === 'created' ? 'NEW' : 'EXISTING', digest: icm.sha256Hex(bytes) };
   }
 
-  exportBundle() { this.need(); return this.ledger.exportBundle({ pin: this.pin, snapshot: this.snapshot }); }
+  exportBundle() { this.need(); const result = this.ledger.exportBundle({ pin: this.pin, snapshot: this.snapshot }); this.need(); return result; }
 
   // Lines for the daily brief (status only; no instruction, no link).
   briefLines() {
