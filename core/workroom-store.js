@@ -75,7 +75,7 @@ function checkPayload(type, p) {
       if (!PRINCIPAL.test(String(p.assignee))) fail('schema', 'assignee', 400);
       exactKeys(p.contract, ['kind', 'title', 'file', 'find', 'replace', 'expect'], 'contract');
       if (p.contract.kind !== 'fixture-patch') fail('schema', 'contract.kind must be fixture-patch (WR0)', 400);
-      if (!str(p.contract.title, 120) || !REL_FILE.test(String(p.contract.file)) || !str(p.contract.find, 400) || typeof p.contract.replace !== 'string' || p.contract.replace.length > 400 || !str(p.contract.expect, 400)) fail('schema', 'contract fields invalid', 400);
+      if (!str(p.contract.title, 120) || !REL_FILE.test(String(p.contract.file)) || !str(p.contract.find, 400) || typeof p.contract.replace !== 'string' || p.contract.replace.length > 512 || !str(p.contract.expect, 400)) fail('schema', 'contract fields invalid', 400);
       return;
     case 'artifact.ready': exactKeys(p, ['name', 'mediaType'], 'payload'); if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(String(p.name)) || p.mediaType !== 'text/x-diff') fail('schema', 'artifact payload', 400); return;
     case 'review.dispatched': exactKeys(p, ['reviewer'], 'payload'); if (!PRINCIPAL.test(String(p.reviewer))) fail('schema', 'reviewer', 400); return;
