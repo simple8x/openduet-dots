@@ -60,7 +60,7 @@ jobs:
           sudo chown -R root:root "$base"
           sudo chmod -R a+rX,go-w "$base"
           rc=0
-          sudo env "PATH=$PATH" OPENDUET_WR1_DISPOSABLE_LAB=1 "PLAYWRIGHT_BROWSERS_PATH=$base/chromium" "WR1_SCREENSHOTS=$base/screenshots" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs" "$base/browserdeps/playwright" || rc=$?
+          sudo env "PATH=$PATH" OPENDUET_WR1_DISPOSABLE_LAB=1 "WR1_BROWSER_UID=$(id -u)" "WR1_BROWSER_GID=$(id -g)" "PLAYWRIGHT_BROWSERS_PATH=$base/chromium" "WR1_SCREENSHOTS=$base/screenshots" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs" "$base/browserdeps/playwright" || rc=$?
           if sudo test -d "$base/screenshots"; then
             sudo cp -a "$base/screenshots" "$RUNNER_TEMP/wr1-ui-shots"
             sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/wr1-ui-shots"

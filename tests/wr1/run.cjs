@@ -30,10 +30,14 @@ assert.equal(observer,path.join(orchestra,'orchestra/observer/timon-journal.mjs'
 const file=n=>path.join(__dirname,n);
 const sync=(args)=>execFileSync(python,args,{encoding:'utf8',timeout:120000,maxBuffer:2*1024*1024});
 function launchUI(port,room,dir){return new Promise((resolve,reject)=>{
-  const home=path.join(dir,'browser-home');fs.mkdirSync(home,{mode:0o700});fs.chownSync(home,47207,47207);
-  const shots=process.env.WR1_SCREENSHOTS;assert.ok(path.isAbsolute(shots||''));fs.mkdirSync(shots,{recursive:true,mode:0o755});fs.chownSync(shots,47207,47207);
-  const child=spawn(process.execPath,[file('ui.cjs'),uiMode,String(port),room,PIN],{uid:47207,gid:47207,env:{PATH:process.env.PATH,HOME:home,LANG:'C.UTF-8',PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,WR1_SCREENSHOTS:shots},stdio:['ignore','pipe','pipe']});
-  let out='',err='';const timer=setTimeout(()=>child.kill('SIGKILL'),145000);child.stdout.on('data',d=>{out+=d;});child.stderr.on('data',d=>{err+=d;});child.on('error',reject);child.on('close',code=>{clearTimeout(timer);console.log(out);code===0?resolve():reject(new Error(`native UI failed ${code} ${err}`));});
+  const uid=Number(process.env.WR1_BROWSER_UID),gid=Number(process.env.WR1_BROWSER_GID);
+  assert.ok(Number.isSafeInteger(uid)&&uid>0&&Number.isSafeInteger(gid)&&gid>0,'nonroot browser identity required');
+  const home=path.join(dir,'browser-home'),runtime=path.join(home,'runtime');fs.mkdirSync(home,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700});for(const p of [home,runtime])fs.chownSync(p,uid,gid);
+  const shots=process.env.WR1_SCREENSHOTS;assert.ok(path.isAbsolute(shots||''));fs.mkdirSync(shots,{recursive:true,mode:0o755});fs.chownSync(shots,uid,gid);
+  // Use the CI runner's real passwd identity, not an anonymous numeric UID.
+  // Browser cannot inherit the privileged fixture operator's supplementary groups.
+  const child=spawn('/usr/bin/setpriv',['--reuid',String(uid),'--regid',String(gid),'--clear-groups','--no-new-privs',process.execPath,file('ui.cjs'),uiMode,String(port),room,PIN],{env:{PATH:process.env.PATH,HOME:home,XDG_RUNTIME_DIR:runtime,LANG:'C.UTF-8',PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,WR1_SCREENSHOTS:shots},stdio:['ignore','pipe','pipe']});
+  const timer=setTimeout(()=>child.kill('SIGKILL'),145000);child.stdout.on('data',d=>process.stdout.write(d));child.stderr.on('data',d=>process.stderr.write(d));child.on('error',reject);child.on('close',code=>{clearTimeout(timer);code===0?resolve():reject(new Error(`native UI failed ${code}`));});
 });}
 function lane(input){return new Promise((resolve,reject)=>{
   const p=spawn(python,[file('lane.py'),aios,timon,observer],{stdio:['pipe','pipe','pipe']});
@@ -67,6 +71,8 @@ async function main(){
       const pub=await W.api(s,tokens.wri,'POST',`/api/workroom/rooms/${room}/events`,ev);assert.equal(pub.status,201,JSON.stringify(pub.json));return {event:ev.eventId,digest,candidate:p.candidate,tree:p.candidateTree};
     }};
   const writer=subscribe({...opts,ready:wake}); const duplicate=subscribe({...opts,ready:dupWake});
+  // Attach rejection handlers immediately; a missing browser click may time out both lane readers.
+  writer.catch(()=>{});duplicate.catch(()=>{});
   await Promise.all([ready,dupReady]);await W.until(()=>reviewer.log().some(l=>l.kind==='hello'),'reviewer subscribed');
   const planner=await armPlanner({port:s.port,room,token:tokens.plan,pin,contract:spec.contract});planner.done.catch(()=>{});
   const readyId=await planner.ready;
@@ -80,10 +86,11 @@ async function main(){
   let ui;
   if(manual){console.log(`OpenDuet disposable WR1 lab: http://127.0.0.1:${s.port}/ — PIN ${PIN}; Workroom > Chạy mẫu WR1. Expires in 150 seconds.`);ui=Promise.resolve();}
   else {ui=launchUI(s.port,room,dir);ui.catch(()=>{});}
-  const {proposal:assign}=await planner.done;
+  const failure = ui.then(()=>new Promise(()=>{}),e=>Promise.reject(e)); failure.catch(()=>{});
+  const {proposal:assign}=await Promise.race([planner.done,failure]);
   const duplicateRequest=await W.api(s,null,'POST',endpoint,{readyId});assert.equal(duplicateRequest.status,200);assert.equal(duplicateRequest.json.status,'duplicate');
-  const pair=await Promise.all([writer,duplicate]);const win=pair.find(x=>x.status==='PUBLISHED'),lose=pair.find(x=>x.status==='HOLD');assert.ok(win);assert.equal(lose?.code,'start_exists');assert.equal(calls,1);
-  await W.until(async()=> (await W.roomState(s,room)).tasks[0]?.status==='VERIFIED','independent WR0 verdict',20000);
+  const pair=await Promise.race([Promise.all([writer,duplicate]),failure]);const win=pair.find(x=>x.status==='PUBLISHED'),lose=pair.find(x=>x.status==='HOLD');assert.ok(win);assert.equal(lose?.code,'start_exists');assert.equal(calls,1);
+  await Promise.race([W.until(async()=> (await W.roomState(s,room)).tasks[0]?.status==='VERIFIED','independent WR0 verdict',20000),failure]);
   await ui;
   const events=await W.roomEvents(s,room);assert.deepEqual(events.map(x=>x.type),['room.created','sample.ready','sample.requested','task.assigned','artifact.ready','review.dispatched','review.verdict','task.outcome']);
   assert.equal(events[2].producer,'owner');assert.equal(events[3].causalId,events[2].eventId);assert.equal(events[4].causalId,assign.eventId);assert.equal(events[4].artifact.digest,win.artifact.digest);assert.equal(events[4].payload.sampleReport.receipt,win.result.receipt_sha256);assert.equal(events[6].payload.evidence.artifactDigest,win.artifact.digest);assert.equal(events[7].payload.outcome,'VERIFIED');

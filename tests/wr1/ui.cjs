@@ -5,21 +5,23 @@ const assert=require('node:assert/strict');
 const {chromium}=require(process.argv[2]);
 const [port,room,pin]=process.argv.slice(3);
 async function main(){
+ console.log('WR1_UI_STEP browser launch uid='+process.getuid());
  const browser=await chromium.launch({timeout:30000});
  try{
   const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,deviceScaleFactor:1});
-  const errors=[]; page.on('pageerror',e=>errors.push(e.message));
+  const errors=[]; page.on('pageerror',e=>{errors.push(e.message);console.error('WR1_UI_PAGE_ERROR',e.message)});
   let clicks=0,assignmentPosts=0,eventListReads=0;
   page.on('request',r=>{if(r.url().includes(`/rooms/${room}/sample`)&&r.method()==='POST')clicks++;if(r.url().includes(`/rooms/${room}/events`)){if(r.method()==='POST')assignmentPosts++;else eventListReads++;}});
   await page.goto(`http://127.0.0.1:${port}/`,{timeout:15000});
-  await page.fill('#pin',pin);await page.click('#login-form button');await page.waitForSelector('#app:not([hidden])');
-  await page.click('header nav button[data-tab="workroom"]');
+  console.log('WR1_UI_STEP login page');await page.fill('#pin',pin);await page.click('#login-form button');await page.waitForSelector('#app:not([hidden])');
+  console.log('WR1_UI_STEP authenticated');await page.click('header nav button[data-tab="workroom"]');
   await page.waitForSelector(`.wr-room[data-room="${room}"]`);await page.click(`.wr-room[data-room="${room}"]`);
+  console.log('WR1_UI_STEP room selected');
   const run=page.locator('[data-wr-sample="start"]');await run.waitFor();await page.waitForFunction(()=>!document.querySelector('[data-wr-sample="start"]')?.disabled);
   assert.equal(await page.locator('.wr-task-assigned').count(),0,'no task before the owner click');
   assert.equal(await page.locator('.wr-sample-requested').count(),0);
-  await page.screenshot({path:process.env.WR1_SCREENSHOTS+'/ready.png',fullPage:true});
-  await run.click();
+  console.log('WR1_UI_STEP ready button enabled');await page.screenshot({path:process.env.WR1_SCREENSHOTS+'/ready.png',fullPage:true});
+  await run.click();console.log('WR1_UI_STEP clicked');
   await page.waitForSelector('.wr-sample-requested');await page.waitForSelector('[data-wr-outcome="VERIFIED"]',{timeout:120000});
   assert.equal(await page.locator('.wr-sample-requested').count(),1);assert.equal(await page.locator('.wr-task-assigned').count(),1);
   assert.equal(await page.locator('.wr-stage.done').count(),4);
