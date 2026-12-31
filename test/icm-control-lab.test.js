@@ -28,7 +28,7 @@ test('Actual OpenDuet control lab: STOP persists while ICM DB locked; late impor
  assert.equal(lock.prepare('SELECT count(*) AS n FROM entry').get().n,0);
  const late=await req;assert.equal(late.status,503,late.text);assert.equal(late.json.code,'outcome_unknown');
  lock.exec('ROLLBACK');held=false;
- await until(()=>lock.prepare("SELECT count(*) AS n FROM entry WHERE kind='import'").get().n===1,'previously admitted context transaction may commit',5000);
+ await until(()=>{try{return lock.prepare("SELECT count(*) AS n FROM entry WHERE kind='import'").get().n===1}catch(e){if((Number(e.errcode)&0xff)===5)return false;throw e}},'previously admitted context transaction may commit',5000);
  const view=await s.state();assert.equal(view.icm.workerState,'HOLD');assert.equal(view.paused,true);assert.deepEqual(view.tasks,[]);
  const again=await s.req('POST','/api/icm/import',{});assert.equal(again.status,409);assert.equal(again.json.code,'paused');
 });
