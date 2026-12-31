@@ -1,0 +1,52 @@
+name: B33 offline journal observer
+on:
+  push:
+    branches: ['dot/orchestra-r7']
+permissions:
+  contents: read
+jobs:
+  observer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.24.0'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.16'
+      - name: Fetch exact reviewed dependencies
+        run: |
+          set -euo pipefail
+          for spec in "timon simple8x/timon 6df0fe0dcb6abc1497c617242b3acecca6513772 879ceca5c20396599e0be81a2b1765f2aab5b477" "aios yanhul/AIOS 8ce291e9ceace7959d83537078a377c3c058f012 f2a78446e63ff85d26681406e919303751c39f63"; do
+            read -r name repo commit tree <<< "$spec"
+            dest="$RUNNER_TEMP/b33-$name"
+            mkdir "$dest"
+            git -C "$dest" init -q
+            git -C "$dest" fetch --depth 1 "https://github.com/$repo.git" "$commit"
+            git -C "$dest" checkout --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$commit"
+            test "$(git -C "$dest" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$dest" status --porcelain --untracked-files=no)"
+            echo "$name $commit $tree"
+          done
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/b33-aios/contracts/vnext/CI-TEST-LOCK.txt"
+      - name: Real pinned lane and refusal tests
+        run: B33_TIMON_SOURCE="$RUNNER_TEMP/b33-timon/orchestrator/src" node --experimental-transform-types --test tests/b33/observer.test.mjs
+      - name: Real multi-UID Timon to Orchestra to AIOS (model free)
+        run: |
+          set -euo pipefail
+          base="$(sudo mktemp -d /tmp/b33-ci.XXXXXXXX)"
+          trap 'sudo rm -rf "$base"' EXIT
+          sudo chmod 755 "$base"
+          sudo git -c safe.directory='*' clone --no-hardlinks "$RUNNER_TEMP/b33-timon" "$base/timon"
+          sudo git -c safe.directory='*' -C "$base/timon" checkout --detach 6df0fe0dcb6abc1497c617242b3acecca6513772
+          sudo git -c safe.directory='*' clone --no-hardlinks "$RUNNER_TEMP/b33-aios" "$base/aios"
+          sudo git -c safe.directory='*' -C "$base/aios" checkout --detach 8ce291e9ceace7959d83537078a377c3c058f012
+          sudo chmod -R a+rX "$base"
+          sudo install -m 0644 orchestra/observer/timon-journal.mjs "$base/observer.mjs"
+          sudo install -m 0644 tests/b33/e2e_aios.py "$base/e2e_aios.py"
+          sudo env "PATH=$PATH" "$(command -v python)" "$base/e2e_aios.py" "$base/aios" "$base/timon" "$base/observer.mjs"

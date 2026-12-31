@@ -1,0 +1,20 @@
+# B33: independent Timon journal observer (offline staging)
+
+**Production HOLD.** A separate, one-shot verifier process, not a model, scheduler, receipt proxy, or oracle for answer quality. It uses the existing AIOS B32 attestation contract unchanged. This change does not register a production key, enable a CF route, run a real provider, alter a deployed journal, or authorize effects.
+
+## Trust and custody
+
+- Timon B31 exact commit `6df0fe0dcb6abc1497c617242b3acecca6513772`, tree `879ceca5c20396599e0be81a2b1765f2aab5b477`. The three upstream recovery module bytes are SHA-256 pinned in the observer; actual checkout commit/tree verified in CI. No npm dependencies or copy of the upstream source is committed.
+- A trusted staging operator supplies an immutable root-owned compact UTF-8 JSON config with the expected store, effect, operation, admission, session, mission, agent, bridge/fence SHA256, receiver principal and public key. Never get the expected context or trusted keys from the journal. Use a dedicated observer UID/GID and a distinct Ed25519 key controlled only by that UID. AIOS B32 additionally rejects collisions with all principals and evidence keys and anchors the registry at first boot.
+- For **disposable offline staging only**, after the Timon lane has closed, the trusted operator may grant a dedicated observer group read/traverse access to the original Timon journal (directory 0750, file 0640, Timon UID remains owner). Keep Timon's normal 0700/0600 while lane is live; no automatic permissions change, no privileged collector installed. No observer can write any input. The profile/fence contain public bindings, not credentials; make readable via operator-controlled permissions. Observer cannot read receiver/Timon private keys (CI tests distinct roles).
+- The observer opens the original canonical path by file descriptor with O_NOFOLLOW/O_NONBLOCK, checks owner/inode/link/mode/size and ancestors, captures bounded bytes, independently validates the signed ACK grammar with the pinned actual `recoverLaneFromProfile`, and requires CLOSE, no LATCHED, all sends COMPLETED, exact session. The private snapshot exists solely to avoid hashing a different journal from the bytes recovered. Re-read original journal, profile and fence, verify identity and bytes unchanged before signing. No arbitrary uploaded journal accepted.
+- AIOS compares the attested sends, response hashes and context against its own ledger, not the observer's assertions alone. A missing, conflicting, partial or bad-signature attestation refuses receipt promotion. Oracle remains separate.
+- Same-UID staging unit helper is not the CLI; the CLI refuses root, wrong UID/GID, nonzero capabilities, role collision, writable inputs, non-root-owned config. Test key is disposable. Run under fixed trusted Node binary, sanitized environment (no NODE_OPTIONS or loader overrides), bounded execution, no network, on a qualified host. No long-lived supervisor is supplied here.
+
+## Check
+
+Local fixture test: `B33_TIMON_SOURCE=/absolute/path/to/pinned/timon/orchestrator/src node --experimental-transform-types --test tests/b33/observer.test.mjs`. It exercises a real B31 lane with synthetic signed authority responses and no provider. Actual multi-UID integration gate in CI uses real B32 receiver + Kernel/SQLite, actual B31 (only fake upstream), one-shot observer process under a different UID, and verifies the resulting signed attestation through the existing B32 receipt route. No new AIOS source change.
+
+## Residual / decision
+
+Staging gate does not prove physical power-loss durability, malicious Timon or root resisting rewrite, independent host custody, signed provider truth, or production STOP. The B31 chain is unkeyed; the observer attests the recovered retained journal, not whether a provider really performed the work. Production requires separately qualified operator-controlled read custody (not a writable export from Timon), approved keys/rotation, and independent host/privilege evidence. B32 release registry stays empty.
