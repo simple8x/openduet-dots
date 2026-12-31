@@ -39,10 +39,10 @@ async function api(method, url, body) {
 }
 const fail = (err) => alert(err.message);
 
-function showLogin() { $('#login').hidden = false; $('#app').hidden = true; }
+function showLogin() { $('#pin').value = ''; $('#login').hidden = false; $('#app').hidden = true; }
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  try { await api('POST', '/api/login', { pin: $('#pin').value }); start(); } catch (err) { $('#login-err').textContent = err.message; }
+  try { await api('POST', '/api/login', { pin: $('#pin').value }); $('#pin').value = ''; start(); } catch (err) { $('#login-err').textContent = err.message; }
 });
 
 // ---------- Chat ----------
