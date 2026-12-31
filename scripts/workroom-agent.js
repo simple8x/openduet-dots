@@ -29,7 +29,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 const { request, StreamClient, sha256 } = require('../core/workroom-client');
 const { canonical } = require('../core/workroom-store'); // pure helpers only (node:sqlite is loaded lazily, never here)
 const { applyContract } = require('../core/workroom-verifier');
@@ -38,10 +38,14 @@ const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
 for (const k of ['role', 'port', 'room', 'token-file', 'state', 'repo', 'log']) if (!args[k]) { console.error(`missing --${k}`); process.exit(2); }
 if (!['writer', 'reviewer'].includes(args.role)) { console.error('role must be writer|reviewer'); process.exit(2); }
+const adapter = args.adapter || null;
+if (adapter && (adapter !== 'wr3-public-fixture' || args.role !== 'writer')) { console.error('unsupported writer adapter'); process.exit(2); }
+const delay = process.env.WR_AGENT_FIXTURE_DELAY_MS || '0';
+if (!/^(0|[1-9][0-9]{0,3})$/.test(delay) || Number(delay) > 2000) { console.error('invalid fixture delay'); process.exit(2); }
 const port = Number(args.port);
 const token = fs.readFileSync(args['token-file'], 'utf8').trim();
 const auth = { authorization: `Workroom ${token}` };
-const crash = /^(after_effect|before_ack|after_started|after_admit):([a-z.]+)$/.exec(process.env.WR_AGENT_CRASH || '');
+const crash = /^(after_effect|before_ack|after_started|after_admit|after_adapter|after_compute):([a-z.]+)$/.exec(process.env.WR_AGENT_CRASH || '');
 const ZERO = '0'.repeat(64);
 const forge = process.env.WR_AGENT_FORGE || null;
 const FIXED = { GIT_AUTHOR_NAME: 'wr0-fixture', GIT_AUTHOR_EMAIL: 'wr0@fixture.invalid', GIT_COMMITTER_NAME: 'wr0-fixture', GIT_COMMITTER_EMAIL: 'wr0@fixture.invalid', GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
@@ -96,8 +100,36 @@ async function admitOp(st, rec, opId) {
 
 
 // Writer: returns { proposal, artifact: Buffer } (the computed effect), or null if the contract is unsatisfiable.
-function writerCompute(rec, st) {
-  const c = rec.payload.contract; const dir = checkoutBase(rec.pin);
+const PUBLIC_BEFORE = 'print(int(input()) * 2)\n';
+const PUBLIC_AFTER = 'print(int(input()) * 3)\n';
+const PUBLIC_CONTRACT = { kind: 'fixture-patch', title: 'WR2 actual public free inference fixture', file: 'candidate.py', find: PUBLIC_BEFORE, replace: PUBLIC_AFTER, expect: PUBLIC_AFTER };
+// Verify the exact public fixture before requesting admission. An event never chooses an executable, args, provider or path.
+function acceptsPublic(rec) {
+  if (canonical(rec.payload.contract) !== canonical(PUBLIC_CONTRACT)) return false;
+  try {
+    return git(args.repo, ['rev-parse', rec.pin.base + '^{tree}']).trim() === rec.pin.tree &&
+      git(args.repo, ['show', rec.pin.base + ':candidate.py']) === PUBLIC_BEFORE;
+  } catch { return false; }
+}
+async function fixtureCompute(rec) {
+  const causeHash = sha256(Buffer.from(`${canonical(rec)}\n`));
+  const response = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [path.join(__dirname, 'workroom-wr3-fixture.js'), causeHash, delay], {
+      cwd: __dirname, env: {}, encoding: 'utf8', timeout: 5000, maxBuffer: 4096, killSignal: 'SIGKILL', windowsHide: true
+    }, (error, stdout) => error ? reject(new Error('offline adapter failed')) : resolve(stdout));
+    log({ kind: 'adapter_start', eventId: rec.eventId, childPid: child.pid, causeHash, providerCalls: 0 });
+  });
+  const result = JSON.parse(response);
+  if (canonical(Object.keys(result).sort()) !== canonical(['artifactBase64','artifactSha256','causeHash','costUsd','providerCalls','schema'].sort()) ||
+      result.schema !== 'wr3-public-fixture-v1' || result.causeHash !== causeHash || result.costUsd !== 0 || result.providerCalls !== 0 ||
+      typeof result.artifactBase64 !== 'string' || typeof result.artifactSha256 !== 'string') throw new Error('offline adapter result mismatch');
+  const bytes = Buffer.from(result.artifactBase64, 'base64');
+  if (bytes.toString('base64') !== result.artifactBase64 || sha256(bytes) !== result.artifactSha256 || !bytes.equals(Buffer.from(PUBLIC_AFTER))) throw new Error('offline adapter artifact mismatch');
+  log({ kind: 'adapter_result', eventId: rec.eventId, causeHash, artifactSha256: result.artifactSha256, providerCalls: 0, costUsd: 0 });
+  return bytes.toString('utf8');
+}
+function writerCompute(rec, st, replacement = null) {
+  const c = replacement === null ? rec.payload.contract : { ...rec.payload.contract, replace: replacement }; const dir = checkoutBase(rec.pin);
   try {
     const f = fileIn(dir, c.file); const text = fs.readFileSync(f, 'utf8');
     if (!text.includes(c.find)) { log({ kind: 'contract_unsatisfiable', eventId: rec.eventId }); return null; }
@@ -166,7 +198,7 @@ async function main() {
   st.projection = freshProjection(me.principal);
   const effectType = args.role === 'writer' ? 'artifact.ready' : 'review.verdict';
   let done = new Set(); // causal ids whose effect by me is committed in the log (authoritative)
-  const queue = []; let busy = false; let client;
+  const queue = []; let busy = false; let client; let disconnected = false;
   const handle = async (rec, meta) => {
     log({ kind: 'received', seq: rec.seq, type: rec.type, eventId: rec.eventId, commitAt: Date.parse(rec.at), receivedAt: meta.receivedAt });
     if (rec.producer === me.principal && rec.type === effectType) done.add(rec.causalId);
@@ -177,6 +209,7 @@ async function main() {
     // local queue) wins over any effect. The server claim re-checks STOP/fence atomically in any case.
     if (mine && (wasStopped || st.projection.stopped || st.projection.snapshotStopped || queue.some(([q]) => q.type === 'room.stopped'))) log({ kind: 'skip_stopped', seq: rec.seq });
     else if (mine && done.has(rec.eventId)) log({ kind: 'skip_done', seq: rec.seq, eventId: rec.eventId });
+    else if (mine && adapter && !acceptsPublic(rec)) log({ kind: 'adapter_refused', eventId: rec.eventId, seq: rec.seq });
     else if (mine) {
       const opId = opIdFor(rec); const op = st.ops[opId];
       try {
@@ -193,17 +226,21 @@ async function main() {
             {
               log({ kind: 'effect_start', seq: rec.seq, type: rec.type, opId });
               if (crash && crash[1] === 'after_started' && crash[2] === rec.type) dieSoon('after_started', rec.seq);
-              const out = args.role === 'writer' ? writerCompute(rec, st) : reviewerCompute(rec, st, inputs);
+              const replacement = adapter ? await fixtureCompute(rec) : null;
+              if (crash && crash[1] === 'after_adapter' && crash[2] === rec.type) dieSoon('after_adapter', rec.seq);
+              const out = args.role === 'writer' ? writerCompute(rec, st, replacement) : reviewerCompute(rec, st, inputs);
               const cur = st.ops[opId] = out ? { ...st.ops[opId], state: 'computed', proposal: out.proposal, artifact: out.artifact ? out.artifact.toString('base64') : null } : { ...st.ops[opId], state: 'unsatisfiable' };
               saveState(st);
-              if (cur.state === 'computed') await publish(cur);
+              if (crash && crash[1] === 'after_compute' && crash[2] === rec.type) dieSoon('after_compute', rec.seq);
+              if (disconnected) throw Object.assign(new Error('interrupted'), { interrupted: true });
+              if (cur.state === 'computed' && !queue.some(([q]) => q.type === 'room.stopped')) await publish(cur);
             }
           }
         }
       } catch (err) {
         // Server went away while fetching or publishing: the computed op (if any) is durable; reconnect replays and
         // re-publishes the same bytes. Nothing is ACKed for this record.
-        if (!/ECONNREFUSED|ECONNRESET|socket hang up|EPIPE/.test(String(err.code || err.message))) throw err;
+        if (!err.interrupted && !/ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|EPIPE/.test(String(err.code || err.message))) throw err;
         log({ kind: 'effect_interrupted', seq: rec.seq, code: err.code || 'conn' });
         throw Object.assign(new Error('interrupted'), { interrupted: true });
       }
@@ -217,7 +254,7 @@ async function main() {
   };
   const pump = async () => {
     if (busy) return; busy = true;
-    try { while (queue.length) { const [r, m] = queue.shift(); await handle(r, m); } }
+    try { while (!disconnected && queue.length) { const [r, m] = queue.shift(); await handle(r, m); } }
     catch (err) { if (!err.interrupted) throw err; queue.length = 0; client.close(); } // reconnect replays the whole committed log
     finally { busy = false; }
   };
@@ -225,6 +262,8 @@ async function main() {
     // Rebuild from the committed log every time: fresh projection; the committed snapshot through its head is verified
     // (seq continuity, prev chain from genesis, head hash) and replayed BEFORE any effect is considered; the stream then
     // resumes after that head (frames that arrive late or out of order cannot hide a STOP already in the snapshot).
+    if (busy) throw new Error('reconnect before old pump drained');
+    queue.length = 0;
     st.projection = freshProjection(me.principal);
     const snap = await request({ port, method: 'GET', path: `/api/workroom/rooms/${args.room}/events?after=0`, headers: auth });
     if (snap.status !== 200) throw Object.assign(new Error(`snapshot ${snap.status}`), { code: 'ECONNRESET' });
@@ -240,18 +279,21 @@ async function main() {
     st.projection.snapshotStopped = events.some((e) => e.type === 'room.stopped');
     log({ kind: 'snapshot', head: head.seq, stopped: st.projection.snapshotStopped });
     for (const e of events) queue.push([e, { receivedAt: Date.now(), replay: true }]);
+    disconnected = false;
     client = new StreamClient({ port, room: args.room, auth, lastEventId: head.seq, lastHash: head.hash }).start();
     client.on('hello', (h) => log({ kind: 'hello', from: h.from, head: h.head }));
-    client.on('record', (r, m) => { queue.push([r, m]); pump().catch((e) => { log({ kind: 'fatal', error: String(e.message) }); process.exit(1); }); });
+    client.on('record', (r, m) => { if (disconnected) return; queue.push([r, m]); pump().catch((e) => { log({ kind: 'fatal', error: String(e.message) }); process.exit(1); }); });
     pump().catch((e) => { log({ kind: 'fatal', error: String(e.message) }); process.exit(1); });
+    client.on('hold', () => { log({ kind: 'fatal', error: 'held stream record' }); process.exit(5); });
     client.on('note', (n) => log({ kind: 'note', from: n.from, authority: n.authority }));
     client.on('refused', (r) => { log({ kind: 'refused', status: r.status, body: r.body.slice(0, 200) }); process.exit(4); });
     client.on('close', (why) => {
+      disconnected = true; queue.length = 0;
       log({ kind: 'disconnected', why });
       if (why === 'chain_error' || why === 'server_error') process.exit(5);
       // Fixture reconnect: wait until the server socket accepts again (100 ms connect backoff, fixture value, not a
       // product default), then resume from the persisted cursor. Room state is never polled.
-      const retry = () => { const s = require('net').connect(port, '127.0.0.1'); s.on('connect', () => { s.destroy(); connect().catch(() => setTimeout(retry, 100)); }); s.on('error', () => setTimeout(retry, 100)); };
+      const retry = () => { if (busy) return setTimeout(retry, 100); const s = require('net').connect(port, '127.0.0.1'); s.on('connect', () => { s.destroy(); connect().catch(() => setTimeout(retry, 100)); }); s.on('error', () => setTimeout(retry, 100)); };
       retry();
     });
   };

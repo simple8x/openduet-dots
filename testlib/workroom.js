@@ -46,12 +46,12 @@ async function roomState(s, room) { return (await s.req('GET', `/api/workroom/ro
 async function roomEvents(s, room) { return (await s.req('GET', `/api/workroom/rooms/${room}/events`)).json.events; }
 
 // Spawn a fixture agent process (actual subscriber role). Returns { proc, log(), done }.
-function agent(s, { room, role, token, repoCwd, exitOn = 'outcome', env = {}, stateFile, logFile }) {
+function agent(s, { room, role, token, repoCwd, exitOn = 'outcome', env = {}, stateFile, logFile, adapter }) {
   const dir = tmp(`wr0-${role}-`);
   const tf = path.join(dir, 'token'); fs.writeFileSync(tf, token, { mode: 0o600 });
   stateFile = stateFile || path.join(dir, 'state.json'); logFile = logFile || path.join(dir, 'log.jsonl');
   const start = () => {
-    const p = spawn(process.execPath, [path.join(s.dir, 'scripts', 'workroom-agent.js'), '--role', role, '--port', String(s.port), '--room', room, '--token-file', tf, '--state', stateFile, '--repo', repoCwd, '--log', logFile, '--exit-on', exitOn], { env: { PATH: '/usr/bin:/bin', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(process.execPath, [path.join(s.dir, 'scripts', 'workroom-agent.js'), '--role', role, '--port', String(s.port), '--room', room, '--token-file', tf, '--state', stateFile, '--repo', repoCwd, '--log', logFile, '--exit-on', exitOn, ...(adapter ? ['--adapter', adapter] : [])], { env: { PATH: '/usr/bin:/bin', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let err = ''; p.stderr.on('data', (d) => { err += d; }); p.stdout.on('data', () => {});
     const done = new Promise((r) => p.on('close', (code, sig) => r({ code, sig, err })));
     cleanups.push(async () => { try { p.kill('SIGKILL'); } catch { /* */ } await done; });

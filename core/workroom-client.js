@@ -8,14 +8,33 @@ const { EventEmitter } = require('events');
 
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-function request({ port, host = '127.0.0.1', method, path, body, headers = {} }) {
+function request({ port, host = '127.0.0.1', method, path, body, headers = {}, timeoutMs = 30000 }) {
   return new Promise((resolve, reject) => {
+    // All room RPCs are bounded; an incomplete response is an unknown transport outcome,
+    // never evidence of refusal or absence of a committed start/event.
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) return reject(new Error('invalid room request timeout'));
     const raw = body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
     const h = { ...headers, ...(raw ? { 'content-length': raw.length, ...(Buffer.isBuffer(body) ? {} : { 'content-type': 'application/json' }) } : {}) };
+    let timer;
+    const fail = (err) => { clearTimeout(timer); reject(err); };
+    const reset = () => Object.assign(new Error('incomplete room response'), { code: 'ECONNRESET' });
     const r = http.request({ host, port, method, path, headers: h, agent: false }, (res) => {
-      const b = []; res.on('data', (d) => b.push(d)).on('end', () => { const buf = Buffer.concat(b); let json; try { json = JSON.parse(buf.toString('utf8')); } catch { /* binary */ } resolve({ status: res.statusCode, json, buf, headers: res.headers }); });
+      const b = [];
+      res.on('aborted', () => fail(reset()));
+      res.on('error', fail);
+      res.on('close', () => { if (!res.complete) fail(reset()); });
+      res.on('data', (d) => b.push(d)).on('end', () => {
+        if (!res.complete) return fail(reset());
+        clearTimeout(timer); const buf = Buffer.concat(b); let json;
+        try { json = JSON.parse(buf.toString('utf8')); } catch { /* binary */ }
+        resolve({ status: res.statusCode, json, buf, headers: res.headers });
+      });
     });
-    r.on('error', reject);
+    timer = setTimeout(() => {
+      const err = Object.assign(new Error('room response deadline exceeded'), { code: 'ETIMEDOUT' });
+      fail(err); r.destroy(err);
+    }, timeoutMs);
+    r.on('error', fail);
     r.end(raw);
   });
 }
