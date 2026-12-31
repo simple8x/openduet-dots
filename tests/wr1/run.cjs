@@ -50,12 +50,32 @@ async function main(){
   const dir=tmp('wr1-'), repoCwd=path.join(dir,'repo');fs.chmodSync(dir,0o755);
   const spec=JSON.parse(sync([file('fixture.py'),aios,repoCwd]));
   const repo={cwd:repoCwd,base:spec.base,tree:spec.tree};
-  const s=await W.labServer({openToSandboxUid:65534,env:{OPENDUET_SANDBOX_UID:'65534',OPENDUET_SANDBOX_GID:'65534'}});const {room,tokens,pin}=await W.setupRoom(s,{repo,title:'WR1 bounded AIOS fixture'});
+  let s,registered=repo;
+  if(process.env.WR1_MAPPED_CONTROLLER==='1'){
+    // Nested bwrap can be denied even when LXC itself is unprivileged. Never
+    // weaken host AppArmor/nesting. Run the controller as a separate nonroot
+    // UID inside the already-isolated, networkless fixture container instead.
+    // Workroom lab still refuses every legacy/broker/provider effect.
+    const map=fs.readFileSync('/proc/self/uid_map','utf8').trim().split(/\s+/).map(Number);
+    assert.ok(map.length===3&&map[0]===0&&map[1]>0&&map[2]>=65536,'mapped container root required, not host root');
+    assert.deepEqual(fs.readdirSync('/sys/class/net'),['lo'],'offline container must have no NIC');
+    const uid=47208,clone=path.join(dir,'controller-repo');git(dir,'clone','-q','--no-local',repoCwd,clone);git(clone,'checkout','--detach',spec.base);
+    assert.equal(git(clone,'rev-parse','HEAD^{tree}'),spec.tree);execFileSync('/usr/bin/chown',['-R',`${uid}:${uid}`,clone]);
+    registered={cwd:clone,base:spec.base,tree:spec.tree};
+    s=await W.labServer({openToSandboxUid:uid,launchPrefix:['/usr/bin/setpriv','--reuid',String(uid),'--regid',String(uid),'--clear-groups','--inh-caps=-all','--bounding-set=-all','--no-new-privs'],env:{OPENDUET_SANDBOX:'auto'},beforeSpawn:app=>{
+      const data=path.join(app,'data');fs.mkdirSync(data,{mode:0o700});require('../../core/workroom-store').provision(path.join(data,'workroom'));execFileSync('/usr/bin/chown',['-R',`${uid}:${uid}`,data]);
+    }});
+    const state=await s.state();assert.ok(state.workroom&&state.workroom.authority==='NONE');
+    const refused=await s.req('POST','/api/checkin',{});assert.equal(refused.json?.code,'workroom_lab_isolated');
+    console.log('WR1_MAPPED_CONTROLLER '+JSON.stringify({uid,uidMap:map,network:'LOOPBACK_ONLY',legacyEffect:'REFUSED',lab:true}));
+  }else s=await W.labServer({openToSandboxUid:65534,env:{OPENDUET_SANDBOX_UID:'65534',OPENDUET_SANDBOX_GID:'65534'}});
+  const {room,tokens,pin}=await W.setupRoom(s,{repo:registered,title:'WR1 bounded AIOS fixture'});
   const reviewer=W.agent(s,{room,role:'reviewer',token:tokens.rev,repoCwd});
   // Owner/test does not hand off any message after assignment. Writer receives
   // committed event from native SSE; duplicate reader uses same principal.
+  const timeoutMs=manual ? 240000 : 150000;
   let wake,dupWake;const ready=new Promise(r=>wake=r),dupReady=new Promise(r=>dupWake=r);
-  let calls=0;const opts={port:s.port,room,token:tokens.wri,expectedPin:pin,expectedContract:spec.contract,candidateSha:spec.candidate_sha256,
+  let calls=0;const opts={port:s.port,room,token:tokens.wri,timeoutMs,expectedPin:pin,expectedContract:spec.contract,candidateSha:spec.candidate_sha256,
     runLane:input=>{calls++;return lane(input);},publish:async(rec,result)=>{
       const p=W.makePatch(repo,spec.contract);const digest=W.sha256(p.bytes);
       // Independently apply exact bytes into a clean snapshot; verify the blob
@@ -74,7 +94,7 @@ async function main(){
   // Attach rejection handlers immediately; a missing browser click may time out both lane readers.
   writer.catch(()=>{});duplicate.catch(()=>{});
   await Promise.all([ready,dupReady]);await W.until(()=>reviewer.log().some(l=>l.kind==='hello'),'reviewer subscribed');
-  const planner=await armPlanner({port:s.port,room,token:tokens.plan,pin,contract:spec.contract});planner.done.catch(()=>{});
+  const planner=await armPlanner({port:s.port,room,token:tokens.plan,pin,contract:spec.contract,timeoutMs});planner.done.catch(()=>{});
   const readyId=await planner.ready;
   const endpoint=`/api/workroom/rooms/${room}/sample`;
   assert.equal((await W.api(s,tokens.wri,'POST',endpoint,{readyId})).status,403);
@@ -84,7 +104,7 @@ async function main(){
   assert.equal(calls,0);assert.deepEqual((await W.roomEvents(s,room)).map(e=>e.type),['room.created','sample.ready']);
   // The one real browser click (or manually clicking this same UI) is the sole start signal.
   let ui;
-  if(manual){console.log(`OpenDuet disposable WR1 lab: http://127.0.0.1:${s.port}/ — PIN ${PIN}; Workroom > Chạy mẫu WR1. Expires in 150 seconds.`);ui=Promise.resolve();}
+  if(manual){console.log(`OpenDuet disposable WR1 lab: http://127.0.0.1:${s.port}/ — PIN ${PIN}; Workroom > Chạy mẫu WR1. Expires in 240 seconds.`);ui=Promise.resolve();}
   else {ui=launchUI(s.port,room,dir);ui.catch(()=>{});}
   const failure = ui.then(()=>new Promise(()=>{}),e=>Promise.reject(e)); failure.catch(()=>{});
   const {proposal:assign}=await Promise.race([planner.done,failure]);
@@ -97,6 +117,6 @@ async function main(){
   // Clone/rollback of adapter state cannot open a second lane; starts never reused.
   const after=await subscribe(opts);assert.equal(after.status,'HOLD');assert.equal(calls,1);
   console.log('WR1_RESULT '+JSON.stringify({...win.result,artifact:win.artifact,reviewer:events[6].producer,outcome:events[7].payload.outcome,owner_start:'sample.requested',native_ui:!manual,actualOracle:'18/18',negativeOracle:'10/18',lane_invocations:calls,duplicate:lose.code,replay:after.code,commit_to_start_ms:win.triggeredAt-win.commitAt,user_relays:0,operator_assisted:true}));
-  if(manual){console.log('Demo VERIFIED. Kết quả còn hiển thị 60 giây trước khi lab tự dừng.');await new Promise(r=>setTimeout(r,60000));}
+  if(manual){console.log('Demo VERIFIED. Kết quả còn hiển thị 120 giây trước khi lab tự dừng.');await new Promise(r=>setTimeout(r,120000));}
 }
 main().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{for(const c of cleanups.reverse())try{await c();}catch(e){console.error(e);process.exitCode=1;}});

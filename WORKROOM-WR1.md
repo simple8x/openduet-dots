@@ -19,3 +19,7 @@ OPENDUET_WR1_DISPOSABLE_LAB=1 node tests/wr1/run.cjs /absolute/python /absolute/
 ```
 
 It prints a loopback address and fixture PIN; open Workroom and click once within the 150-second window. It automatically exits after displaying the outcome for 60 seconds. Root is required for the distinct UID fixture, not normal OpenDuet UI. Do not run this on a shared VPS or supply real credentials. The automation test uses the same launcher and a distinct browser UID in disposable CI; no claim of a remote hosted model or production deployment. `WR1_UI` and `WR1_RESULT` are the acceptance markers; screenshot artifact `wr1-native-ui` contains actual Chromium output.
+
+### VPS staging controller inside an unprivileged Incus container
+
+If nested bubblewrap mount is refused, do **not** enable nesting, privileged containers, host mounts or change AppArmor. The root-fixture launcher has a guarded `WR1_MAPPED_CONTROLLER=1` mode only inside a user-ID-mapped container with no NIC (only loopback). It launches the Workroom-only server as UID 47208 without capabilities, using a separately owned exact synthetic Git copy; the root fixture operator and B31/B32/B33 roles remain separate. Checks the legacy check-in route is refused and lab authority remains NONE. No co-hosted active effects, no external models. For `--manual` the click window is 240 seconds and result remains 120 seconds. This is a VPS staging adaptation, not host production qualification.
