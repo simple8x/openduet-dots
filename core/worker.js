@@ -34,8 +34,10 @@ const SETTLED_RUN = new Set(['pending_plan_approval', 'await_merge', 'failed', '
 class Worker {
   // git: { inspect(cwd), headOf(cwd, branch) } đo repo thật. isPaused/epoch: ranh giới Dừng tất cả.
   // trustOk(repo): false khi repo không tin cậy mà sandbox không chạy.
-  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0, canRun = () => null }) {
-    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision, canRun });
+  constructor({ orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused = () => false, epoch = () => 0, trustOk = () => true, trustWhy = null, inPlaceAllowed = () => true, approvalTtlSec = () => null, persistApproval = () => {}, policyRevision = () => 0, canRun = () => null, labGate = () => null }) {
+    // WR0-R6.1: labGate() -> {code, reason} bars EVERY effect admission of this worker (start, answer, resume, re-run,
+    // effect dispatch, reconcile) for the life of a Workroom lab process; null (default) changes nothing.
+    Object.assign(this, { orchestrator, engine, git, getRepo, getRules, getTask, journal, onChange, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed, approvalTtlSec, persistApproval, policyRevision, canRun, labGate });
     // v5.4.4: mọi tác động Git đi qua broker (sổ hiệu ứng bền, dùng chung cho duyệt tay, tự merge, Dừng mục tiêu, khởi động lại).
     this.broker = new EffectBroker({ engine, orchestrator, git, persist: () => this.persistApproval(), journal });
   }
@@ -158,6 +160,7 @@ class Worker {
 
   start(task) {
     if (task.kind === 'goal') return; // v5.4.2: việc cha của mục tiêu chỉ điều phối, không bao giờ tự chạy agent
+    const lab = this.labGate(); if (lab) return this.block(task, lab.reason, lab.code);
     const repo = this.getRepo(task.repoId);
     if (!repo) return this.block(task, 'Repo của việc này không còn trong cấu hình.', 'no_repo');
     if (this.isPaused()) return this.block(task, 'Đang dừng tất cả.', 'paused');
@@ -305,7 +308,7 @@ class Worker {
   // Hiệu ứng có hậu quả. Mọi kiểm tra nằm trước hiệu ứng, không có await xen giữa lần kiểm cuối và lệnh merge/huỷ.
   async effect(task, action, ev, by, gen) {
     const run = task.run;
-    const stopped = () => this.isPaused() || (gen !== undefined && gen !== this.epoch());
+    const stopped = () => this.isPaused() || Boolean(this.labGate()) || (gen !== undefined && gen !== this.epoch());
     // v5.4.6: ý định (APPROVED) đã ghi bền cùng "câu hỏi đã dùng" (đường duyệt tay), hoặc được tạo + ghi bền ngay trước dispatch.
     let entry = ev?.intent || null;
     const deny = (code, msg) => {
@@ -315,6 +318,7 @@ class Worker {
       }
       return refuse(code, msg);
     };
+    const lab = this.labGate(); if (lab) return deny(lab.code, lab.reason);
     if (this.broker.locked(task)) return deny('effect_unknown', lockErr().message);
     if (task.cancel) return deny('cancel_requested', 'Mục tiêu đã yêu cầu huỷ việc này.');
     if (action === 'merge' && T.effectHistory(task).partial) return deny('partial_effect', 'Nhánh đã được push lên remote cho PR; chỉ tiếp tục tạo PR (hoặc huỷ nhánh).');
@@ -456,6 +460,7 @@ class Worker {
 
   async answer(task, { questionId, choice, note } = {}) {
     const q = task.question;
+    const lab = this.labGate(); if (lab) return refuse(lab.code, lab.reason);
     if (this.isPaused()) return refuse('paused', 'Đang dừng tất cả. Bấm Bật lại trước.');
     // v5.5: lần duyệt đã dùng thì báo "đã dùng" trước cả khoá tác động (tác động broker là bất đồng bộ: câu thứ hai tới khi câu đầu đang chạy).
     if (q && questionId === q.id && q.consumed) return { status: 409, body: { error: 'Câu hỏi này đã được trả lời.', code: 'approval_consumed' } };
@@ -578,6 +583,7 @@ class Worker {
   }
 
   resumeRun(task, note) {
+    const lab = this.labGate(); if (lab) throw Object.assign(new Error(lab.reason), { status: 409, code: lab.code });
     if (this.broker.locked(task)) throw lockErr(); // v5.4.4: không đường nào xoá UNKNOWN ngoài đối soát
     const repo = this.getRepo(task.repoId);
     if (!repo) throw Object.assign(new Error('Repo của việc này không còn trong cấu hình.'), { status: 409 });
@@ -640,6 +646,7 @@ class Worker {
   }
 
   resume(task, note = '') {
+    const lab = this.labGate(); if (lab) throw Object.assign(new Error(lab.reason), { status: 409, code: lab.code });
     if (this.broker.locked(task)) throw lockErr(); // v5.4.4
     if (task.cancel) throw Object.assign(new Error('Mục tiêu đã dừng việc này.'), { status: 409, code: 'goal_closed' });
     if (task.approvalInDoubt) throw Object.assign(new Error('Lần duyệt trước có kết quả chưa xác định; kiểm tra repo/remote, không chạy lại việc này.'), { status: 409, code: 'approval_in_doubt' });
@@ -664,6 +671,7 @@ class Worker {
   // v5.4.4/v5.4.5: đối soát (nút Đối soát): đo tác động thật trên đích đã duyệt, rồi chiếu kết quả (project). Bị chặn khi
   // dispatch của effect đó còn sống (fencing trong broker). Không bao giờ chạy lại tác động.
   async reconcile(task) {
+    const lab = this.labGate(); if (lab) return { status: 409, code: lab.code, state: task.effect?.state || null, changed: false };
     if (!this.broker.locked(task)) return { state: task.effect?.state || null, changed: false };
     const r = await this.broker.reconcile(task);
     if (r.code === 'effect_in_flight') return r; // không đổi gì: không mở khoá, không hỏi lại

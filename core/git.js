@@ -60,4 +60,12 @@ function remoteOf(cwd, name = 'origin') {
   return { name, url, pushUrl: tryGit(cwd, ['remote', 'get-url', '--push', name]) || url, raw: tryGit(cwd, ['config', '--get', `remote.${name}.url`]) || url };
 }
 
-module.exports = { inspect, identity, currentBranch, headOf, realDir, remoteUrl, remoteOf, isAncestor, ancestry };
+// WR0: exact commit + tree of a full 40-hex commit id in the repo (read only). null when not a commit of this repo.
+function commitTree(cwd, sha) {
+  if (!realDir(cwd) || !/^[0-9a-f]{40}$/.test(String(sha))) return null;
+  const commit = tryGit(cwd, ['rev-parse', '--verify', '-q', `${sha}^{commit}`]);
+  const tree = commit === sha ? tryGit(cwd, ['rev-parse', '--verify', '-q', `${sha}^{tree}`]) : null;
+  return commit === sha && /^[0-9a-f]{40}$/.test(String(tree)) ? { commit, tree } : null;
+}
+
+module.exports = { commitTree, inspect, identity, currentBranch, headOf, realDir, remoteUrl, remoteOf, isAncestor, ancestry };

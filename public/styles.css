@@ -41,3 +41,11 @@ header nav button.on { border-color:var(--accent); }
 .muted { color:var(--muted); }
 table { width:100%; border-collapse:collapse; font-size:12px; } td { border-bottom:1px solid var(--line); padding:3px 4px; }
 pre { white-space:pre-wrap; background:#0b0d11; padding:8px; border-radius:6px; max-height:50vh; overflow:auto; }
+
+/* WR0 Workroom (lab) */
+.wr-rooms { display: flex; gap: .4rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.wr-room.on { font-weight: bold; outline: 2px solid currentColor; }
+.wr-timeline { padding-left: 1.2rem; }
+.wr-ev { margin: .25rem 0; }
+.wr-sum { font-family: monospace; font-size: .85em; }
+.wr-notes { margin-top: .8rem; border-top: 1px dashed #999; }

@@ -15,7 +15,7 @@
 <main id="app" hidden>
   <header>
     <strong>OpenDuet</strong>
-    <nav><button data-tab="tasks" class="on">Việc</button><button data-tab="memory">Bộ nhớ</button><button data-tab="journal">Nhật ký</button><button data-tab="settings">Cài đặt</button></nav>
+    <nav><button data-tab="tasks" class="on">Việc</button><button data-tab="memory">Bộ nhớ</button><button data-tab="journal">Nhật ký</button><button data-tab="settings">Cài đặt</button><button data-tab="workroom" id="nav-workroom" hidden>Workroom</button></nav>
     <span id="paused-badge" hidden>Đang dừng tất cả</span>
     <button id="stop-all" class="danger">Dừng tất cả</button>
   </header>
@@ -32,6 +32,7 @@
     <section id="tab-memory" class="tab" hidden></section>
     <section id="tab-journal" class="tab" hidden></section>
     <section id="tab-settings" class="tab" hidden></section>
+    <section id="tab-workroom" class="tab" hidden></section>
   </div>
 </main>
 <template id="tpl-task">

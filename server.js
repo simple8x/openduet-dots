@@ -242,9 +242,20 @@ const memory = new Memory(loaded.memory);
 // OD-ICM/1 (staging, opt-in): shared ICM Git context pinned by the operator at startup. Unset = no ICM code path
 // runs and every existing response is unchanged. ICM is context only: Gate, grants, cost, runs, stop/reset never read it.
 const ICM = require('./core/icm-service');
+// WR0 (lab/offline staging, opt-in, production HOLD): native Workroom event bus. Unset = no route, no file, no state key.
+const WR = require('./core/workroom-bus');
+let wrCfg = null;
+try { wrCfg = WR.configFromEnv(process.env, { runMode: RUN_MODE }); } catch (err) { die(err.message); }
+// WR0-R6.2: a lab process is offline. Any active effect-broker, AIOS or ICM configuration is refused BEFORE anything that
+// could initialise an effect path (the checks after the worker is built stay as a second line).
+if (wrCfg) {
+  const active = Object.keys(process.env).filter((k) => process.env[k] !== '' && /^(OPENDUET_ICM_|OPENDUET_AIOS_|OPENDUET_BROKER_(SOCKET|KEY_FILE|INSECURE_DEV|DEV_DIR|HOME|TARGETS))/.test(k)).sort();
+  if (active.length) die(`workroom_lab_isolated: a Workroom lab process is offline; refused configuration: ${active.join(', ')}`);
+}
 let icmCfg = null;
 try { icmCfg = ICM.configFromEnv(process.env, { runMode: RUN_MODE }); } catch (err) { die(err.message); }
 const icmService = icmCfg ? new ICM.IcmService(icmCfg, DATA_DIR) : null;
+let workroom = null;
 const journal = new Journal(path.join(DATA_DIR, 'journal.jsonl'));
 let saveTimer = null;
 const flushState = () => { clearTimeout(saveTimer); saveTimer = null; writeFileAtomic(STATE_FILE, JSON.stringify(state)); };
@@ -255,6 +266,13 @@ const idem = new IdemStore(state.idem, flushState);
 // Ranh giới Dừng tất cả: paused + thế hệ (stopGen). Mọi việc nền/hiệu ứng mang thế hệ lúc bắt đầu; khác thế hệ là bỏ.
 const isPaused = () => state.paused;
 const epoch = () => state.stopGen;
+// WR0-R6.1 (F4): the Workroom lab store runs synchronous SQLite (lock waits bounded by busy_timeout, fsync unbounded)
+// in this event loop, so a slow Workroom commit also delays /api/stop_all. A lab process therefore never hosts active
+// effect control: legacy agent runs, scheduled/check-in work, AIOS control and ICM are refused (code
+// workroom_lab_isolated) for the whole life of a lab process. STOP/resume, routes and idempotency stay as they are.
+const LAB_ISOLATED = Boolean(wrCfg);
+const LAB_ISOLATION = { code: 'workroom_lab_isolated', reason: 'Máy chủ đang chạy Workroom lab (OPENDUET_WORKROOM=lab): không chạy agent/hiệu ứng legacy trong tiến trình này.' };
+const legacyEffectsOff = () => isPaused() || LAB_ISOLATED;
 engine.setStopEpochSource(epoch); // v5.5.1: permit cũ hơn lần Dừng tất cả bị broker từ chối
 // v5.2 (P0): repo không tin cậy chỉ chạy ở hồ sơ strict khi phép tự kiểm lúc khởi động đạt hết (SANDBOX_CHECK.verified).
 // "sandbox.active" (bwrap chạy được) KHÔNG đủ. Repo cũ chưa có trường trust: coi là không tin cậy.
@@ -354,8 +372,17 @@ function onTaskChange(task) {
 }
 // v5.4: mục tiêu nhiều việc con được đánh giá lại khi một việc đổi trạng thái (không lồng nhau, xem core/goals.js).
 let goals = null;
+if (wrCfg) try { workroom = new WR.WorkroomBus({ dataDir: DATA_DIR, cfg: wrCfg, getRepo, getTask, commitTree: git.commitTree, isPaused: () => isPaused() || Boolean(stopping), epoch, startupPaused:state.paused, isOwner: isAuthenticated, onCommit: (rec) => broadcast('workroom', { room: rec.room, seq: rec.seq, type: rec.type }), log: logSafe }); } catch (err) { die(`${err.code || 'workroom_error'}: ${err.message}`); }
 const onTaskChangeAll = (task) => { onTaskChange(task); if (goals && (task.parentId || task.kind === 'goal')) setImmediate(() => goals.tick()); };
-const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow], canRun: (t, phase) => (goals ? goals.gate(t, phase) : null) });
+const worker = new Worker({ orchestrator, engine, git, getRepo, getRules: () => memory.rules(), getTask, journal, onChange: onTaskChangeAll, isPaused, epoch, trustOk, trustWhy, inPlaceAllowed: () => LAUNCH.profile !== 'strict', approvalTtlSec: (effect) => APPROVAL_TTL[effect] || null, persistApproval: flushState, policyRevision: () => [state.approvalRevision || 0, LAUNCH.profile, LAUNCH.network, LAUNCH.roots, LAUNCH.workspaceDir, LAUNCH.roPaths, LAUNCH.runtimeRo, LAUNCH.writableBinds, LAUNCH.envAllow], canRun: (t, phase) => (LAB_ISOLATED ? LAB_ISOLATION : goals ? goals.gate(t, phase) : null), labGate: () => (LAB_ISOLATED ? LAB_ISOLATION : null) });
+if (LAB_ISOLATED) {
+  if (aiosControl.enabled) die(`${LAB_ISOLATION.code}: AIOS control cannot run in a Workroom lab process`);
+  if (icmService) die(`${LAB_ISOLATION.code}: ICM cannot run in a Workroom lab process`);
+  // No existing active or unresolved effect may be carried into a lab process: live runs, effects in flight, pending
+  // auto-merges, and effects whose outcome is UNKNOWN (broker locked) must be resolved in a non-lab process first.
+  const live = state.tasks.filter((t) => (t.run && ['pending_start', 'planning', 'running'].includes(t.run.status)) || t.effectInFlight || t.autoPending || worker.broker.locked(t)).map((t) => t.id);
+  if (live.length) die(`${LAB_ISOLATION.code}: legacy runs/effects still open or unresolved (${live.join(', ')}): resolve them in a non-lab process first`);
+}
 goals = new Goals({ getTasks: () => state.tasks, getTask, worker, onChange: onTaskChangeAll, journal, git });
 // v5.4: broker GitHub chỉ đọc (tiến trình server, có mạng) và theo dõi CI theo SHA. Tín hiệu lưu trong state.
 const broker = new GitHubBroker({ timeoutMs: CONNECTOR_TIMEOUT_SEC ? CONNECTOR_TIMEOUT_SEC * 1000 : null, ...(process.env.OD_TEST_GH && RUN_MODE === 'development' ? { runner: require(process.env.OD_TEST_GH) } : {}) /* gh giả chỉ cho test, chỉ development */ });
@@ -369,14 +396,14 @@ worker.recover(state.tasks);
 ciWatch = new CiWatch({ broker, git, getRepo, store: state.ci, memory, saveMemory, createTask: (o) => coordinator.createTask(o), worker, journal, onChange: onTaskChangeAll, epoch });
 // Chu kỳ quét CI chỉ khi bạn đặt (không có số mặc định).
 const CI_WATCH_SEC = envInt('OPENDUET_CI_WATCH_SEC');
-if (CI_WATCH_SEC) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
+if (CI_WATCH_SEC && !LAB_ISOLATED) setInterval(() => { ciWatch.poll().catch((err) => logSafe('[ci watch]', err)); }, CI_WATCH_SEC * 1000).unref();
 if (state.tasks.some((t) => t.approvalInDoubt || t.effect?.recoveredAt)) flushState(); // v5.4.4: sổ hiệu ứng UNKNOWN ghi bền ngay
 for (const t of state.tasks) lastState.set(t.id, t.state);
 
 // Gợi ý từ check-in. Không trùng việc đang mở cùng khoá; không gợi lại thứ bạn đã bỏ khi vân tay tín hiệu chưa đổi.
 // Ranh giới Dừng tất cả: gen là thế hệ lúc check-in bắt đầu.
 function propose(repo, s, gen) {
-  if (isPaused() || epoch() !== gen) return false;
+  if (legacyEffectsOff() || epoch() !== gen) return false;
   if (state.tasks.some((t) => t.proposalKey === s.key && t.state !== 'done')) return false;
   if (state.dismissed[s.key] === s.sig) return false;
   const task = coordinator.createTask({ objective: s.objective, kind: s.kind, repo, origin: 'checkin', state: 'proposed', proposalKey: s.key, title: s.title, extra: { proposalSig: s.sig }, firstUpdate: 'Gợi ý từ check-in (chỉ đọc). Nhận để bắt đầu.' });
@@ -384,7 +411,7 @@ function propose(repo, s, gen) {
   return true;
 }
 function postBrief(gen) {
-  if (gen !== undefined && (isPaused() || epoch() !== gen)) return null;
+  if (gen !== undefined && (legacyEffectsOff() || epoch() !== gen)) return null;
   const text = briefText();
   state.settings.lastBriefAt = T.nowIso();
   saveState();
@@ -393,7 +420,7 @@ function postBrief(gen) {
   return text;
 }
 function startScheduled(job, gen) {
-  if (isPaused() || epoch() !== gen) return journal.append({ type: 'schedule', code: 'stopped' });
+  if (legacyEffectsOff() || epoch() !== gen) return journal.append({ type: 'schedule', code: LAB_ISOLATED ? LAB_ISOLATION.code : 'stopped' });
   const repo = getRepo(job.repoId);
   if (!repo) return journal.append({ type: 'schedule', code: 'no_repo' });
   const kind = job.kind || 'work';
@@ -401,7 +428,7 @@ function startScheduled(job, gen) {
   worker.start(task);
 }
 const proactive = new Proactive({
-  connectors, getRepos: () => state.repos, getSettings: () => state.settings, isPaused, epoch, journal, propose, postBrief, startScheduled, trustOk,
+  connectors, getRepos: () => state.repos, getSettings: () => state.settings, isPaused: legacyEffectsOff, epoch, journal, propose, postBrief, startScheduled, trustOk,
   timeoutMs: CONNECTOR_TIMEOUT_SEC ? CONNECTOR_TIMEOUT_SEC * 1000 : null,
   saveSettings: (patch) => { Object.assign(state.settings, patch); saveState(); },
 });
@@ -533,6 +560,7 @@ const icmFail = (err) => { if (!(err instanceof Error) || !err.hold) throw err; 
 const briefText = () => [T.brief(state.tasks, { since: state.settings.lastBriefAt, usage: usageToday() }), ...(icmService ? icmService.briefLines() : [])].join('\n');
 const publicState = () => ({
   ...(icmService ? { icm: icmPublic() } : {}),
+  ...(workroom ? { workroom: workroom.publicInfo() } : {}),
   aiosReference, tasks: state.tasks.map(T.publicTask), chat: state.chat, repos: state.repos, settings: state.settings, paused: state.paused,
   memory: memory.toJSON(), journalSeq: journal.seq, agents: orchestrator.agents.map(({ id, label, installed }) => ({ id, label, installed })),
   providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, label: p.label, base: p.base, keyOptional: Boolean(p.keyOptional) })),
@@ -654,6 +682,7 @@ async function handleWrite(method, pathname, body) {
     if (!task) return notFound('Không có việc này.');
     const op = tm[2];
     if (isPaused() && ['answer', 'resume', 'accept'].includes(op)) throw httpError(409, 'Đang dừng tất cả. Bấm Bật lại trước.', 'paused');
+    if (LAB_ISOLATED && ['answer', 'resume', 'accept', 'reconcile'].includes(op)) throw httpError(409, LAB_ISOLATION.reason, LAB_ISOLATION.code);
     if (op === 'answer') return worker.answer(task, body);
     if (op === 'stop' && task.kind === 'goal') { if (task.closed) throw httpError(409, 'Mục tiêu đã dừng.'); goals.stop(task); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
     if (op === 'stop') { if (!worker.stop(task)) throw httpError(409, 'Việc này không đang chạy.'); journal.append({ type: 'stop', taskId: task.id, by: 'user' }); return ok(); }
@@ -692,6 +721,10 @@ async function handleWrite(method, pathname, body) {
   }
   if (method === 'POST' && pathname === '/api/resume_all') {
     if (stopping) throw httpError(409, 'Đang dừng tất cả, chờ xác nhận tiến trình đã thoát.', 'stopping');
+    if (workroom && state.paused) {
+      try { workroom.sealGlobalStop(state.stopGen,true); }
+      catch (err) { throw httpError(503,'Workroom STOP chưa xác nhận; giữ paused.',err.code||'workroom_fence_unconfirmed'); }
+    }
     state.paused = false;
     flushState();
     journal.append({ type: 'resume_all', by: 'user' });
@@ -700,9 +733,10 @@ async function handleWrite(method, pathname, body) {
   }
   if (method === 'POST' && pathname === '/api/checkin') {
     if (isPaused()) throw httpError(409, 'Đang dừng tất cả.', 'paused');
+    if (LAB_ISOLATED) throw httpError(409, LAB_ISOLATION.reason, LAB_ISOLATION.code);
     return ok(await proactive.checkIn('user'));
   }
-  if (method === 'POST' && pathname === '/api/watch/poll') return ok({ results: await ciWatch.poll() });
+  if (method === 'POST' && pathname === '/api/watch/poll') { if (LAB_ISOLATED) throw httpError(409, LAB_ISOLATION.reason, LAB_ISOLATION.code); return ok({ results: await ciWatch.poll() }); }
   if (method === 'POST' && pathname === '/api/brief') {
     if (isPaused()) throw httpError(409, 'Đang dừng tất cả.', 'paused');
     return ok({ text: postBrief() });
@@ -751,6 +785,9 @@ async function handleWrite(method, pathname, body) {
     broadcast('settings', state.settings);
     return ok(state.settings);
   }
+  // WR0-R6.2: no provider/connector request and no new or changed provider key in a lab process (keys already stored stay
+  // untouched and unused: every legacy run that would use them is refused by the worker labGate).
+  if (LAB_ISOLATED && pathname.startsWith('/api/connections') && method !== 'GET') throw httpError(409, LAB_ISOLATION.reason, LAB_ISOLATION.code);
   if (pathname === '/api/connections' && method === 'POST') {
     const conn = { id: T.newId('key'), ...normalizeConnection(body), createdAt: T.nowIso() };
     saveConnections([...connections, conn]);
@@ -784,6 +821,11 @@ async function doStopAll() {
   state.stopGen += 1;
   flushState();
   broadcast('paused', { paused: true, stopping: true });
+  let wrStop = null, wrStopErr = null;
+  if (workroom) {
+    try { wrStop = workroom.sealGlobalStop(state.stopGen,true); }
+    catch (err) { wrStopErr = err.code || 'workroom_fence_unconfirmed'; logSafe('[workroom STOP]',err); }
+  }
   // Issue an explicitly requested stop to the one bound task; local stop runs
   // independently and no result can claim external provider cancellation.
   const remoteStop = aiosControl.enabled ? aiosControl.call('stop') : null;
@@ -804,6 +846,7 @@ async function doStopAll() {
     postChat('claude', `Đã gửi lệnh dừng nhưng chưa xác nhận được mọi tiến trình đã thoát (${pending.length}). Vẫn đang ở trạng thái dừng; bấm Dừng tất cả lần nữa để kiểm lại.`);
     return { status: 504, body: { error: 'Chưa xác nhận được mọi tiến trình đã thoát.', code: 'stop_unconfirmed', pending, why, paused: true, ...(remote ? {remote,confirmed:false} : {}), ...extra } };
   };
+  if (wrStopErr) return unconfirmed([], 'workroom_fence_unconfirmed', {workroom:{local_fence:'UNCONFIRMED',external_agent_cancel:'NOT_CONFIRMED',code:wrStopErr}});
   if (!r.ok) return unconfirmed(r.pending, r.why);
   if (!revoke?.ok) return unconfirmed([], 'broker_epoch_unconfirmed', { broker: revoke?.code || null });
   // v5.3 (P0): kiểm độc lập với sổ sách engine. Tiến trình mang nhãn của lần chạy này hoặc nằm trong pid namespace của
@@ -822,7 +865,7 @@ async function doStopAll() {
   if (remote && remote.local_fence !== 'CONFIRMED') return unconfirmed([], 'aios_fence_unconfirmed');
   broadcast('paused', { paused: true });
   postChat('claude', `Đã dừng ${stopped.length} việc và tạm dừng check-in, brief, lịch. Mức xác nhận: ${guarantee.level === 'pid_namespace' ? 'mọi tiến trình trong sandbox đã thoát' : guarantee.level === 'env_tag' ? 'mọi tiến trình mang nhãn của server đã thoát (tiến trình tự xoá môi trường thì không theo dõi được)' : 'theo sổ sách engine'}. Bấm Bật lại khi muốn chạy tiếp.`);
-  return ok({ stopped, paused: true, confirmed: true, guarantee, strayKilled, ...(remote ? {remote,confirmedScope:'LOCAL_PROCESSES_AND_REMOTE_LOCAL_FENCE'} : {}) });
+  return ok({ stopped, paused: true, confirmed: true, guarantee, strayKilled, ...(wrStop ? {workroom:wrStop} : {}), ...(remote ? {remote,confirmedScope:'LOCAL_PROCESSES_AND_REMOTE_LOCAL_FENCE'} : {}) });
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -844,6 +887,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true }, { 'Set-Cookie': `od_session=${makeSessionToken()}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_SEC}${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}` });
     }
     if (pathname === '/api/logout' && req.method === 'POST') return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'od_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
+    // WR0: own auth (owner session or per-room participant token; agents never get the PIN) and eventId idempotency.
+    if (workroom && pathname.startsWith('/api/workroom/') && await workroom.handle(req, res, pathname, q)) return;
     if (pathname.startsWith('/api/') && !isAuthenticated(req)) return sendJson(res, 401, { error: 'Chưa xác thực.' });
 
     if (pathname.startsWith('/api/') && WRITE_METHODS.has(req.method) && !IDEM_EXEMPT.has(pathname)) {
@@ -878,7 +923,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, journal.read(after, limit));
     }
     if (pathname === '/api/brief') return sendJson(res, 200, { text: briefText() });
-    if (pathname === '/api/routes') return sendJson(res, 200, { writes: icmService ? [...WRITE_ROUTES, ...ICM_WRITE_ROUTES] : WRITE_ROUTES, exempt: [...IDEM_EXEMPT] });
+    if (pathname === '/api/routes') return sendJson(res, 200, { writes: icmService ? [...WRITE_ROUTES, ...ICM_WRITE_ROUTES] : WRITE_ROUTES, exempt: [...IDEM_EXEMPT], ...(workroom ? { workroom: workroom.routes() } : {}) });
     if (icmService && pathname.startsWith('/api/icm/')) { const r = icmRead(pathname, q); return sendJson(res, r.status, r.body); }
     // v5.4: backend thực thi và định tuyến theo vai cho từng repo (UI cấu hình backend thật; không tự chuyển).
     if (pathname === '/api/backends') {
@@ -897,6 +942,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { title: step.title, output: scrubSecrets(step.output || '') });
     }
     const cm = pathname.match(/^\/api\/connections\/([^/]+)\/models$/);
+    if (cm && LAB_ISOLATED) return sendJson(res, 409, { error: LAB_ISOLATION.reason, code: LAB_ISOLATION.code });
     if (cm) {
       const conn = getConnection(cm[1]);
       if (!conn) return sendJson(res, 404, { error: 'Không tìm thấy API key.' });
@@ -939,6 +985,7 @@ async function shutdown() {
   closing = true;
   clearInterval(timer);
   proactive.abort();
+  workroom?.close();
   for (const t of state.tasks) if (worker.stop(t)) T.addUpdate(t, 'Server tắt giữa chừng; bấm Chạy tiếp để làm tiếp.');
   await orchestrator.shutdown();
   try { flushState(); } catch (err) { logSafe('[!] Không ghi được state.json:', err); }
@@ -964,7 +1011,8 @@ async function startServer() {
 }
 startServer().catch((err) => die(`Không khởi động được: ${err.message}`));
 function onListen() {
-  const lan = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i.address}:${PORT}`);
+  let lan = [];
+  try { lan = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i.address}:${PORT}`); } catch { console.warn('[!] LAN discovery unavailable; configured HTTP bind unchanged.'); }
   const untrusted = state.repos.filter((r) => !trustOk(r)).map((r) => r.name);
   console.log('\n==============================================');
   console.log('  OpenDuet v5.3 (việc + điều phối + luật + bộ nhớ)');

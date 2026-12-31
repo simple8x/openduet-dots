@@ -288,6 +288,63 @@ function renderSettings() {
   );
 }
 
+// ---------- WR0 Workroom (lab, chỉ hiện khi server bật OPENDUET_WORKROOM=lab) ----------
+// Timeline = sự kiện workflow có kiểu, đã commit (đọc từ luồng của phòng, phát lại theo Last-Event-ID). Ghi chú tạm
+// (progress/chat) tách riêng, không bền, không phải quyền. Không có nút nào chạy agent, push hay cấp quyền.
+const WRK = { rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null };
+async function loadRooms() {
+  if (!S?.workroom) return;
+  WRK.rooms = (await api('GET', '/api/workroom/rooms')).rooms;
+  if (!WRK.sel && WRK.rooms.length) return selectRoom(WRK.rooms[0].room);
+  if (tab === 'workroom') renderWorkroom();
+}
+function selectRoom(id) {
+  if (WRK.es) WRK.es.close();
+  Object.assign(WRK, { sel: id, events: [], notes: [] });
+  WRK.es = new EventSource(`/api/workroom/rooms/${encodeURIComponent(id)}/stream?after=0`);
+  WRK.es.addEventListener('wr', (e) => {
+    const rec = JSON.parse(e.data);
+    if (rec.room !== WRK.sel || WRK.events.some((x) => x.seq === rec.seq)) return;
+    WRK.events.push(rec); WRK.events.sort((a, b) => a.seq - b.seq);
+    if (tab === 'workroom') renderWorkroom();
+  });
+  WRK.es.addEventListener('note', (e) => { const n = JSON.parse(e.data); if (n.room !== WRK.sel) return; WRK.notes.push(n); WRK.notes = WRK.notes.slice(-20); if (tab === 'workroom') renderWorkroom(); });
+  if (tab === 'workroom') renderWorkroom();
+}
+const short = (x) => (x ? String(x).slice(0, 10) : '—');
+function wrSummary(e) {
+  const p = e.payload || {};
+  if (e.type === 'room.created') return `${p.title} · ${(p.members || []).map((m) => `${m.principal}:${m.role}`).join(', ')}`;
+  if (e.type === 'task.assigned') return `${p.contract?.title} → ${p.assignee}`;
+  if (e.type === 'artifact.ready') return `${short(e.artifact?.digest)} · ${e.artifact?.length} B · candidate ${short(e.pin?.candidate)}`;
+  if (e.type === 'review.dispatched') return `reviewer ${p.reviewer}`;
+  if (e.type === 'review.verdict') return `${p.verdict} · ${(p.evidence?.checks || []).map((c) => `${c.name}:${c.ok ? 'ok' : 'FAIL'}`).join(' ')}`;
+  if (e.type === 'task.outcome') return `${p.outcome}${p.reasons?.length ? ` (${p.reasons.join(', ')})` : ''}`;
+  if (e.type === 'room.stopped') return `STOP · ${p.reason}`;
+  return '';
+}
+function renderWorkroom() {
+  const box = $('#tab-workroom');
+  if (!S?.workroom) { box.replaceChildren(); return; }
+  const room = WRK.rooms.find((r) => r.room === WRK.sel);
+  const list = el('div', { class: 'wr-rooms' }, ...WRK.rooms.map((r) => el('button', { class: `wr-room${r.room === WRK.sel ? ' on' : ''}`, 'data-room': r.room, onclick: () => selectRoom(r.room) }, `${r.title}${r.stopped ? ' (STOP)' : ''}`)));
+  const head = room ? el('div', { class: 'wr-head' },
+    el('h3', {}, room.title), el('p', { class: 'muted' }, `Lab/offline · production HOLD · authority NONE · repo ${room.pin.repo} base ${short(room.pin.base)} tree ${short(room.pin.tree)}`),
+    el('p', { class: 'wr-members' }, 'Thành viên: ', room.members.map((m) => `${m.principal} (${m.role})`).join(', ')),
+    room.hold ? el('p', { class: 'wr-hold danger' }, `HOLD phòng: seq #${room.hold.seq} có quyết định commit chưa chứng minh được độ bền trong lần boot này; không phát, không ghi tiếp.`) : null,
+    (room.quarantined || []).length ? el('p', { class: 'wr-quarantine danger' }, `HOLD: ${room.quarantined.length} sự kiện không chắc đã giữ lại (không phát, không xử lý lại): `, room.quarantined.map((q) => `#${q.seq} ${q.eventId}`).join(', ')) : null,
+    room.odTask ? el('p', { class: 'wr-link' }, 'Việc liên kết: ', el('a', { href: '#', onclick: (ev) => { ev.preventDefault(); focusTask(room.odTask.id); } }, room.odTask.title || room.odTask.id), ` · ${room.odTask.state || ''}`) : null,
+    room.stopped ? el('p', { class: 'muted' }, 'Phòng đã STOP: không nhận sự kiện mới.') : el('button', { class: 'danger wr-stop', onclick: async () => {
+      if (!confirm('STOP phòng này? Mọi sự kiện sau STOP bị từ chối.')) return;
+      WRK.stopKey = WRK.stopKey || `stop-${newKey()}`;
+      try { await api('POST', `/api/workroom/rooms/${room.room}/stop`, { eventId: WRK.stopKey, reason: 'owner STOP from room panel' }); WRK.stopKey = null; loadRooms(); } catch (err) { fail(err); }
+    } }, 'STOP phòng')) : el('p', { class: 'muted' }, 'Chưa có phòng.');
+  const timeline = el('ol', { class: 'wr-timeline', 'data-room': WRK.sel || '' }, ...WRK.events.map((e) => el('li', { class: `wr-ev wr-${e.type.replace('.', '-')}`, 'data-seq': e.seq },
+    el('b', {}, `#${e.seq} ${e.type}`), ' ', el('span', { class: 'muted' }, `${e.producer}${e.taskId ? ` · ${e.taskId}` : ''} · ${e.at}`), el('div', { class: 'wr-sum' }, wrSummary(e)))));
+  const notes = el('div', { class: 'wr-notes' }, el('h4', {}, 'Ghi chú tạm (không bền, không phải quyền)'), ...WRK.notes.map((n) => el('p', { class: 'wr-note muted' }, `${n.from}: ${n.text}`)));
+  box.replaceChildren(list, head, el('h4', {}, 'Timeline'), timeline, notes);
+}
+
 // ---------- Khung ----------
 function switchTab(name) {
   tab = name;
@@ -310,6 +367,8 @@ function render() {
   if (tab === 'memory') renderMemory();
   if (tab === 'journal') loadJournal().catch(() => {});
   if (tab === 'settings' && !document.activeElement?.closest('#tab-settings')) renderSettings();
+  $('#nav-workroom').hidden = !S.workroom;
+  if (tab === 'workroom') renderWorkroom();
 }
 let es = null;
 function connect() {
@@ -325,8 +384,9 @@ function connect() {
   es.addEventListener('paused', (e) => { S.paused = JSON.parse(e.data).paused; render(); });
   es.addEventListener('journal', (e) => { journalEvents.push(JSON.parse(e.data)); if (tab === 'journal') renderJournal(); });
   es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
+  es.addEventListener('workroom', () => loadRooms().catch(() => {})); // WR0: chỉ cập nhật tóm tắt phòng; timeline đến từ luồng của phòng
 }
-async function load() { S = await api('GET', '/api/state'); render(); }
+async function load() { S = await api('GET', '/api/state'); render(); if (S.workroom) loadRooms().catch(() => {}); }
 // v5.3 (P2, phát hiện khi chạy trình duyệt thật): hỏi /api/status trước; chưa đăng nhập thì hiện form, không gọi /api/state
 // (tránh lỗi 401 trên console mỗi lần mở trang).
 async function start() {

@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['18', '20', '22']
+        node: ['18', '20', '22.24.0'] # WR0-R6: the Workroom lab runtime is pinned to 22.24.0 (built-in node:sqlite); 18/20 prove platform_hold + legacy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -58,6 +58,15 @@ jobs:
           node-version: '20'
       - run: npm install --no-save --no-audit --no-fund playwright@1.61.1 && npx playwright install --with-deps chromium
       - run: node --test test/v52-browser.test.js
+        env:
+          OD_REQUIRE_BROWSER: '1'
+          OD_BROWSER_MAX_STEPS: '50'   # thử nghiệm CI, không phải mặc định
+          OD_BROWSER_WALL_MS: '60000'  # thử nghiệm CI, không phải mặc định
+      # WR0-R6: Workroom room panel (lab, fixture only) under the same required browser gate, on the pinned lab runtime.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+      - run: node --version && node --test test/wr0-browser.test.js
         env:
           OD_REQUIRE_BROWSER: '1'
           OD_BROWSER_MAX_STEPS: '50'   # thử nghiệm CI, không phải mặc định
