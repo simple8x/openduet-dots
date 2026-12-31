@@ -1,0 +1,8 @@
+{
+  "kind": "fixture-patch",
+  "title": "WR1 B13 Unicode fixture",
+  "file": "core/vnext_ipc.py",
+  "find": "return json.loads(_read(sock,n).decode(),object_pairs_hook=_object,parse_constant=_nonfinite,parse_float=_float)\n    except (UnicodeError,ValueError,RecursionError) as exc:raise IPCError(\"invalid JSON frame\") from exc\n\n\ndef send_frame(sock,value):",
+  "replace": "\n        value=json.loads(_read(sock,n).decode(),object_pairs_hook=_object,parse_constant=_nonfinite,parse_float=_float)\n        json.dumps(value,ensure_ascii=False,allow_nan=False).encode('utf-8')\n        return value\n    except (UnicodeError,ValueError,RecursionError) as exc:raise IPCError(\"invalid JSON frame\") from exc\n\n\ndef send_frame(sock,value):\n    try:json.dumps(value,ensure_ascii=False,allow_nan=False).encode('utf-8')\n    except UnicodeError as exc:raise IPCError('invalid Unicode') from exc",
+  "expect": "invalid Unicode"
+}

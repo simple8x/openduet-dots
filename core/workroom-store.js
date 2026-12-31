@@ -29,14 +29,18 @@ const OD_TASK = /^task_[A-Za-z0-9]{1,64}$/;
 const REL_FILE = /^(?!.*\.\.)(?!\/)[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}$/;
 const ROLES = ['planner', 'writer', 'reviewer'];
 const RESERVED = ['owner', 'controller'];
-const AGENT_TYPES = ['task.assigned', 'artifact.ready', 'review.verdict'];
-const OWNER_TYPES = ['room.created', 'room.stopped'];
+const AGENT_TYPES = ['sample.ready', 'task.assigned', 'artifact.ready', 'review.verdict'];
+const OWNER_TYPES = ['room.created', 'room.stopped', 'sample.requested'];
 const CONTROLLER_TYPES = ['review.dispatched', 'task.outcome'];
 const TYPES = [...OWNER_TYPES, ...AGENT_TYPES, ...CONTROLLER_TYPES];
 const OUTCOMES = ['VERIFIED', 'FIX_REQUIRED', 'HOLD'];
 const REQUIRED_CHECKS = ['digest', 'apply', 'expect'];
 const SEQ = (n) => String(n).padStart(9, '0');
 const SCAN_ATTEMPTS = 16;
+// Only the already-qualified deterministic B13 fixture may arm the WR1 sample.
+// No user-selected path, command, model, or credentials; no effect authority.
+const WR1 = Object.freeze({ kind: 'wr1-offline', taskId: 'wr1', base: '6cb36527fda2b25b1af6b6415935b8a17b7569aa', tree: '63b4318928cc8f9bf5980831fc5598750b7e840f', contract: '69410a3b317d0083771772022200aedaebdb72720ea4a67d684a9898ed07e450', candidate: '8b01524bbf72ac9d5bcfaa96f5a04e93da62cd22062cc33a0b27b2d5979e42b5' });
+
 
 class WorkroomError extends Error {
   constructor(code, message, status = 409) { super(message || code); this.code = code; this.status = status; this.workroom = true; }
@@ -59,7 +63,18 @@ function checkPin(pin, { candidate }) {
   if (candidate) { if (!SHA40.test(String(pin.candidate)) || !SHA40.test(String(pin.candidateTree))) fail('schema', 'pin: candidate/candidateTree required', 400); }
   else if (pin.candidate !== null || pin.candidateTree !== null) fail('schema', 'pin: candidate must be null for this type', 400);
 }
+function checkContract(c) {
+  exactKeys(c, ['kind', 'title', 'file', 'find', 'replace', 'expect'], 'contract');
+  if (c.kind !== 'fixture-patch') fail('schema', 'contract.kind must be fixture-patch', 400);
+  if (!str(c.title, 120) || !REL_FILE.test(String(c.file)) || !str(c.find, 400) || typeof c.replace !== 'string' || c.replace.length > 512 || !str(c.expect, 400)) fail('schema', 'contract fields invalid', 400);
+}
+function checkReport(r) {
+  exactKeys(r, ['receipt','attestation','operation','session','candidate','oracleBefore','oracleAfter','fakeWire','externalCalls','operatorAssisted','aios'], 'WR1 report');
+  for (const k of ['receipt','attestation','operation','session','candidate']) if (!SHA64.test(String(r[k]))) fail('schema', `WR1 report ${k}`, 400);
+  if (r.candidate !== WR1.candidate || r.oracleBefore !== 10 || r.oracleAfter !== 18 || r.fakeWire !== 2 || r.externalCalls !== 0 || r.operatorAssisted !== true || r.aios !== 'OBSERVED') fail('schema', 'WR1 report is not the qualified offline fixture', 400);
+}
 function checkPayload(type, p) {
+  if (!isObj(p)) fail('schema', 'payload object required', 400);
   switch (type) {
     case 'room.created':
       exactKeys(p, ['title', 'odTaskId', 'members'], 'payload');
@@ -70,14 +85,17 @@ function checkPayload(type, p) {
       if (new Set(p.members.map((m) => m.principal)).size !== ROLES.length || new Set(p.members.map((m) => m.role)).size !== ROLES.length) fail('members_not_distinct', 'planner, writer and reviewer must be three distinct principals', 400);
       return;
     case 'room.stopped': exactKeys(p, ['reason'], 'payload'); if (!str(p.reason, 200)) fail('schema', 'reason', 400); return;
+    case 'sample.ready':
+      exactKeys(p, ['kind', 'assignee', 'contract'], 'sample.ready');
+      if (p.kind !== WR1.kind || !PRINCIPAL.test(String(p.assignee))) fail('schema', 'WR1 sample kind/assignee', 400);
+      checkContract(p.contract); if (sha256(canonical(p.contract)) !== WR1.contract) fail('sample_pin', 'unknown sample contract', 403); return;
+    case 'sample.requested': exactKeys(p, ['kind'], 'sample.requested'); if (p.kind !== WR1.kind) fail('schema', 'unknown sample', 400); return;
     case 'task.assigned':
       exactKeys(p, ['assignee', 'contract'], 'payload');
       if (!PRINCIPAL.test(String(p.assignee))) fail('schema', 'assignee', 400);
-      exactKeys(p.contract, ['kind', 'title', 'file', 'find', 'replace', 'expect'], 'contract');
-      if (p.contract.kind !== 'fixture-patch') fail('schema', 'contract.kind must be fixture-patch (WR0)', 400);
-      if (!str(p.contract.title, 120) || !REL_FILE.test(String(p.contract.file)) || !str(p.contract.find, 400) || typeof p.contract.replace !== 'string' || p.contract.replace.length > 512 || !str(p.contract.expect, 400)) fail('schema', 'contract fields invalid', 400);
+      checkContract(p.contract);
       return;
-    case 'artifact.ready': exactKeys(p, ['name', 'mediaType'], 'payload'); if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(String(p.name)) || p.mediaType !== 'text/x-diff') fail('schema', 'artifact payload', 400); return;
+    case 'artifact.ready': exactKeys(p, Object.hasOwn(p, 'sampleReport') ? ['name', 'mediaType', 'sampleReport'] : ['name', 'mediaType'], 'payload'); if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(String(p.name)) || p.mediaType !== 'text/x-diff') fail('schema', 'artifact payload', 400); if (Object.hasOwn(p,'sampleReport')) checkReport(p.sampleReport); return;
     case 'review.dispatched': exactKeys(p, ['reviewer'], 'payload'); if (!PRINCIPAL.test(String(p.reviewer))) fail('schema', 'reviewer', 400); return;
     case 'review.verdict':
       exactKeys(p, ['verdict', 'evidence'], 'payload');
@@ -110,7 +128,7 @@ function checkProposal(pr) {
 }
 
 // ---------- fold: pure transition function, used both to validate new proposals and to re-verify the log ----------
-const blank = () => ({ room: null, created: null, pin: null, members: {}, odTaskId: null, title: null, fence: 0, stopped: false, tasks: {}, eventIds: {}, head: { seq: 0, hash: ZERO }, counts: {} });
+const blank = () => ({ room: null, created: null, pin: null, members: {}, odTaskId: null, title: null, fence: 0, stopped: false, sample: null, tasks: {}, eventIds: {}, head: { seq: 0, hash: ZERO }, counts: {} });
 const samePin = (a, b) => a.repo === b.repo && a.base === b.base && a.tree === b.tree;
 const sameFullPin = (a, b) => samePin(a, b) && a.candidate === b.candidate && a.candidateTree === b.candidateTree;
 
@@ -134,10 +152,22 @@ function validate(st, rec) {
       if (rec.producer !== 'owner') fail('forbidden_role', 'only the owner stops a room', 403);
       if (rec.taskId !== null || rec.causalId !== null) fail('schema', 'room.stopped: taskId/causalId null', 400);
       return;
+    case 'sample.ready':
+      if (rec.role !== 'planner' || role(rec.producer) !== 'planner') fail('forbidden_role', 'only the planner arms a sample', 403);
+      if (rec.taskId !== null || rec.causalId !== null || rec.pin.base !== WR1.base || rec.pin.tree !== WR1.tree || role(p.assignee) !== 'writer') fail('sample_pin', 'sample must be the pinned WR1 fixture and room writer', 403);
+      if (st.sample || Object.keys(st.tasks).length) fail('sample_busy', 'one sample per empty room');
+      return;
+    case 'sample.requested':
+      if (rec.producer !== 'owner' || rec.role !== 'owner') fail('forbidden_role', 'only the owner starts the sample', 403);
+      if (rec.taskId !== null || !st.sample || rec.causalId !== st.sample.readyId || st.sample.requestId) fail('sample_state', 'sample not ready or already requested');
+      return;
     case 'task.assigned':
       if (rec.role !== 'planner' || role(rec.producer) !== 'planner') fail('forbidden_role', 'only the room planner assigns', 403);
       if (!rec.taskId) fail('schema', 'taskId required', 400);
       if (role(p.assignee) !== 'writer') fail('assignee_not_writer', 'assignee must be the room writer');
+      if (st.sample) {
+        if (!st.sample.requestId || st.sample.assignedId || rec.taskId !== WR1.taskId || rec.causalId !== st.sample.requestId || rec.producer !== st.sample.planner || p.assignee !== st.sample.assignee || sha256(canonical(p.contract)) !== WR1.contract) fail('sample_state', 'sample assignment requires the exact owner request and pinned contract');
+      }
       if (t && t.status !== 'FIX_REQUIRED') fail('task_busy', `task is ${t.status}`);
       if (rec.causalId !== null && !st.eventIds[rec.causalId]) fail('unknown_cause', 'causalId is not an event of this room');
       return;
@@ -147,6 +177,7 @@ function validate(st, rec) {
       if (t.writer !== rec.producer) fail('not_assignee', 'producer is not the task assignee', 403);
       if (t.status !== 'assigned') fail('task_state', `task is ${t.status}`);
       if (rec.causalId !== t.assignEventId) fail('stale_lease', 'causalId must be the current assignment (lease)');
+      if (Boolean(st.sample) !== Object.hasOwn(p, 'sampleReport')) fail('sample_report', 'exact sample report required only for the armed sample');
       return;
     case 'review.dispatched':
       if (rec.producer !== 'controller') fail('forbidden_role', 'only the controller dispatches review', 403);
@@ -176,13 +207,16 @@ function apply(st, rec, hash) {
     Object.assign(st, { room: rec.room, created: rec.at, pin: { repo: rec.pin.repo, base: rec.pin.base, tree: rec.pin.tree }, title: p.title, odTaskId: p.odTaskId });
     for (const m of p.members) st.members[m.principal] = { role: m.role, tokenSha256: m.tokenSha256 };
   } else if (rec.type === 'room.stopped') { st.stopped = true; st.fence += 1; }
+  else if (rec.type === 'sample.ready') { st.sample = { readyId: rec.eventId, planner: rec.producer, assignee: p.assignee, requestId: null, assignedId: null }; }
+  else if (rec.type === 'sample.requested') { st.sample.requestId = rec.eventId; }
   else if (rec.type === 'task.assigned') {
+    if (st.sample) st.sample.assignedId = rec.eventId;
     const prev = st.tasks[rec.taskId];
     st.tasks[rec.taskId] = { taskId: rec.taskId, generation: (prev?.generation || 0) + 1, status: 'assigned', writer: p.assignee, contract: p.contract, assignEventId: rec.eventId, artifact: null, artifactPin: null, artifactEventId: null, dispatchEventId: null, reviewer: null, verdictEventId: null, verdict: null, outcome: null, history: [...(prev?.history || []), rec.seq] };
   } else {
     const t = st.tasks[rec.taskId];
     t.history.push(rec.seq);
-    if (rec.type === 'artifact.ready') Object.assign(t, { status: 'artifact_ready', artifact: rec.artifact, artifactPin: rec.pin, artifactEventId: rec.eventId });
+    if (rec.type === 'artifact.ready') Object.assign(t, { status: 'artifact_ready', artifact: rec.artifact, artifactPin: rec.pin, artifactEventId: rec.eventId, ...(p.sampleReport ? { sampleReport: p.sampleReport } : {}) });
     if (rec.type === 'review.dispatched') Object.assign(t, { status: 'review_dispatched', reviewer: p.reviewer, dispatchEventId: rec.eventId });
     if (rec.type === 'review.verdict') Object.assign(t, { status: 'reviewed', verdict: { verdict: p.verdict, evidence: p.evidence, by: rec.producer, pin: rec.pin }, verdictEventId: rec.eventId });
     if (rec.type === 'task.outcome') Object.assign(t, { status: p.outcome, outcome: { outcome: p.outcome, reasons: p.reasons } });

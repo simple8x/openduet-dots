@@ -6,13 +6,35 @@ const fs=require('fs'), path=require('path'), crypto=require('crypto');
 const {spawn,execFileSync}=require('child_process');
 const assert=require('node:assert/strict');
 const W=require('../../testlib/workroom');
-const {cleanups,git,tmp}=require('../../testlib/e2e');
+const {cleanups,git,tmp,PIN}=require('../../testlib/e2e');
+const {armPlanner}=require('./planner.cjs');
 const {subscribe}=require('./adapter.cjs');
-const [python,aios,timon,observer]=process.argv.slice(2);
+const [python,aios,timon,observer,uiMode]=process.argv.slice(2);
+const manual=uiMode==='--manual';
+assert.ok(manual||path.isAbsolute(uiMode||''),'use --manual or absolute Playwright package path');
+assert.equal(process.env.OPENDUET_WR1_DISPOSABLE_LAB,'1','requires explicit disposable lab opt-in');
 assert.equal(process.getuid(),0,'requires disposable CI root');
 for(const x of [python,aios,timon,observer])assert.ok(path.isAbsolute(x));
+// Preflight the exact root-owned fresh Git source pins in the disposable lab.
+// This is not a production containment or trust boundary for a hostile operator.
+const orchestra=path.dirname(path.dirname(path.dirname(observer)));
+for(const [dir,sha,tree] of [[aios,'8ce291e9ceace7959d83537078a377c3c058f012','f2a78446e63ff85d26681406e919303751c39f63'],[timon,'6df0fe0dcb6abc1497c617242b3acecca6513772','879ceca5c20396599e0be81a2b1765f2aab5b477'],[orchestra,'4b3f7eeb591f5e20e6ff6eec05955ff42cf81c9b','2caae5a1685466dba11a8a1e6ad8ef7b1ffeb604']]){
+  assert.equal(fs.realpathSync(dir),dir);assert.equal(fs.statSync(dir).uid,0);assert.equal(fs.statSync(dir).mode&0o022,0);
+  assert.equal(git(dir,'rev-parse','HEAD'),sha);assert.equal(git(dir,'rev-parse','HEAD^{tree}'),tree);assert.equal(git(dir,'status','--porcelain','--untracked-files=all'),'');
+  for(const name of git(dir,'ls-files','-z').split('\0').filter(Boolean)){
+    const p=path.join(dir,name), stat=fs.lstatSync(p); if(stat.isSymbolicLink())continue;assert.equal(stat.uid,0);assert.equal(stat.mode&0o022,0);
+  }
+}
+assert.equal(observer,path.join(orchestra,'orchestra/observer/timon-journal.mjs'));
+
 const file=n=>path.join(__dirname,n);
 const sync=(args)=>execFileSync(python,args,{encoding:'utf8',timeout:120000,maxBuffer:2*1024*1024});
+function launchUI(port,room,dir){return new Promise((resolve,reject)=>{
+  const home=path.join(dir,'browser-home');fs.mkdirSync(home,{mode:0o700});fs.chownSync(home,47207,47207);
+  const shots=process.env.WR1_SCREENSHOTS;assert.ok(path.isAbsolute(shots||''));fs.mkdirSync(shots,{recursive:true,mode:0o755});fs.chownSync(shots,47207,47207);
+  const child=spawn(process.execPath,[file('ui.cjs'),uiMode,String(port),room,PIN],{uid:47207,gid:47207,env:{PATH:process.env.PATH,HOME:home,LANG:'C.UTF-8',PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,WR1_SCREENSHOTS:shots},stdio:['ignore','pipe','pipe']});
+  let out='',err='';const timer=setTimeout(()=>child.kill('SIGKILL'),145000);child.stdout.on('data',d=>{out+=d;});child.stderr.on('data',d=>{err+=d;});child.on('error',reject);child.on('close',code=>{clearTimeout(timer);console.log(out);code===0?resolve():reject(new Error(`native UI failed ${code} ${err}`));});
+});}
 function lane(input){return new Promise((resolve,reject)=>{
   const p=spawn(python,[file('lane.py'),aios,timon,observer],{stdio:['pipe','pipe','pipe']});
   let out='',err='';const timer=setTimeout(()=>p.kill('SIGKILL'),120000);
@@ -39,21 +61,35 @@ async function main(){
       assert.equal(W.sha256(fs.readFileSync(path.join(candidate,spec.contract.file))),result.candidate_sha256);
       assert.equal(git(candidate,'write-tree').trim(),p.candidateTree);
       // This is genuinely executable red/green, not a fabricated PASS.
-      const oracle=sync([file('oracle.py'),aios,candidate,repoCwd]);console.log('WR1_ORACLE '+oracle.trim().replace(/\n/g,'\nWR1_ORACLE '));
+      const oracle=sync([file('oracle.py'),aios,candidate,repoCwd]);console.log('WR1_ORACLE '+oracle.trim().replace(/\n/g,'\nWR1_ORACLE '));const [red,green]=oracle.trim().split('\n').map(x=>JSON.parse(x));assert.equal(red.pass,10);assert.equal(green.pass,18);
       const up=await W.api(s,tokens.wri,'PUT',`/api/workroom/rooms/${room}/artifacts/${digest}`,p.bytes,{'content-type':'application/octet-stream'});assert.equal(up.status,201);
-      const ev={eventId:`art-${W.sha256(rec.eventId).slice(0,40)}`,type:'artifact.ready',taskId:rec.taskId,sessionId:'wr1-adapter',causalId:rec.eventId,fence:rec.fence,pin:{...rec.pin,candidate:p.candidate,candidateTree:p.candidateTree},artifact:{digest,length:p.bytes.length},payload:{name:'patch.diff',mediaType:'text/x-diff'}};
+      const ev={eventId:`art-${W.sha256(rec.eventId).slice(0,40)}`,type:'artifact.ready',taskId:rec.taskId,sessionId:'wr1-adapter',causalId:rec.eventId,fence:rec.fence,pin:{...rec.pin,candidate:p.candidate,candidateTree:p.candidateTree},artifact:{digest,length:p.bytes.length},payload:{name:'patch.diff',mediaType:'text/x-diff',sampleReport:{receipt:result.receipt_sha256,attestation:result.attestation_sha256,operation:result.operation,session:result.session,candidate:result.candidate_sha256,oracleBefore:red.pass,oracleAfter:green.pass,fakeWire:result.fake_wire,externalCalls:result.external_model_calls,operatorAssisted:result.operator_actions_per_mission===3,aios:result.aios}}};
       const pub=await W.api(s,tokens.wri,'POST',`/api/workroom/rooms/${room}/events`,ev);assert.equal(pub.status,201,JSON.stringify(pub.json));return {event:ev.eventId,digest,candidate:p.candidate,tree:p.candidateTree};
     }};
   const writer=subscribe({...opts,ready:wake}); const duplicate=subscribe({...opts,ready:dupWake});
   await Promise.all([ready,dupReady]);await W.until(()=>reviewer.log().some(l=>l.kind==='hello'),'reviewer subscribed');
-  const assign=W.assignProposal(pin,'wr1',{payload:{assignee:'wri',contract:spec.contract}});
-  const sent=await W.api(s,tokens.plan,'POST',`/api/workroom/rooms/${room}/events`,assign);assert.equal(sent.status,201,JSON.stringify(sent.json));
+  const planner=await armPlanner({port:s.port,room,token:tokens.plan,pin,contract:spec.contract});planner.done.catch(()=>{});
+  const readyId=await planner.ready;
+  const endpoint=`/api/workroom/rooms/${room}/sample`;
+  assert.equal((await W.api(s,tokens.wri,'POST',endpoint,{readyId})).status,403);
+  assert.equal((await W.api(s,null,'POST',endpoint,{readyId:'wrong-ready'})).status,409);
+  const unauthorized=W.assignProposal(pin,'wr1',{payload:{assignee:'wri',contract:spec.contract}});
+  assert.equal((await W.api(s,tokens.plan,'POST',`/api/workroom/rooms/${room}/events`,unauthorized)).json.code,'sample_state');
+  assert.equal(calls,0);assert.deepEqual((await W.roomEvents(s,room)).map(e=>e.type),['room.created','sample.ready']);
+  // The one real browser click (or manually clicking this same UI) is the sole start signal.
+  let ui;
+  if(manual){console.log(`OpenDuet disposable WR1 lab: http://127.0.0.1:${s.port}/ — PIN ${PIN}; Workroom > Chạy mẫu WR1. Expires in 150 seconds.`);ui=Promise.resolve();}
+  else {ui=launchUI(s.port,room,dir);ui.catch(()=>{});}
+  const {proposal:assign}=await planner.done;
+  const duplicateRequest=await W.api(s,null,'POST',endpoint,{readyId});assert.equal(duplicateRequest.status,200);assert.equal(duplicateRequest.json.status,'duplicate');
   const pair=await Promise.all([writer,duplicate]);const win=pair.find(x=>x.status==='PUBLISHED'),lose=pair.find(x=>x.status==='HOLD');assert.ok(win);assert.equal(lose?.code,'start_exists');assert.equal(calls,1);
   await W.until(async()=> (await W.roomState(s,room)).tasks[0]?.status==='VERIFIED','independent WR0 verdict',20000);
-  const events=await W.roomEvents(s,room);assert.deepEqual(events.map(x=>x.type),['room.created','task.assigned','artifact.ready','review.dispatched','review.verdict','task.outcome']);
-  assert.equal(events[2].causalId,assign.eventId);assert.equal(events[2].artifact.digest,win.artifact.digest);assert.equal(events[4].payload.evidence.artifactDigest,win.artifact.digest);assert.equal(events[5].payload.outcome,'VERIFIED');
+  await ui;
+  const events=await W.roomEvents(s,room);assert.deepEqual(events.map(x=>x.type),['room.created','sample.ready','sample.requested','task.assigned','artifact.ready','review.dispatched','review.verdict','task.outcome']);
+  assert.equal(events[2].producer,'owner');assert.equal(events[3].causalId,events[2].eventId);assert.equal(events[4].causalId,assign.eventId);assert.equal(events[4].artifact.digest,win.artifact.digest);assert.equal(events[4].payload.sampleReport.receipt,win.result.receipt_sha256);assert.equal(events[6].payload.evidence.artifactDigest,win.artifact.digest);assert.equal(events[7].payload.outcome,'VERIFIED');
   // Clone/rollback of adapter state cannot open a second lane; starts never reused.
   const after=await subscribe(opts);assert.equal(after.status,'HOLD');assert.equal(calls,1);
-  console.log('WR1_RESULT '+JSON.stringify({...win.result,artifact:win.artifact,reviewer:events[4].producer,outcome:events[5].payload.outcome,actualOracle:'18/18',negativeOracle:'10/18',lane_invocations:calls,duplicate:lose.code,replay:after.code,commit_to_start_ms:win.triggeredAt-win.commitAt,user_relays:0,operator_assisted:true}));
+  console.log('WR1_RESULT '+JSON.stringify({...win.result,artifact:win.artifact,reviewer:events[6].producer,outcome:events[7].payload.outcome,owner_start:'sample.requested',native_ui:!manual,actualOracle:'18/18',negativeOracle:'10/18',lane_invocations:calls,duplicate:lose.code,replay:after.code,commit_to_start_ms:win.triggeredAt-win.commitAt,user_relays:0,operator_assisted:true}));
+  if(manual){console.log('Demo VERIFIED. Kết quả còn hiển thị 60 giây trước khi lab tự dừng.');await new Promise(r=>setTimeout(r,60000));}
 }
 main().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{for(const c of cleanups.reverse())try{await c();}catch(e){console.error(e);process.exitCode=1;}});

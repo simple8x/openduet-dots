@@ -290,8 +290,8 @@ function renderSettings() {
 
 // ---------- WR0 Workroom (lab, chỉ hiện khi server bật OPENDUET_WORKROOM=lab) ----------
 // Timeline = sự kiện workflow có kiểu, đã commit (đọc từ luồng của phòng, phát lại theo Last-Event-ID). Ghi chú tạm
-// (progress/chat) tách riêng, không bền, không phải quyền. Không có nút nào chạy agent, push hay cấp quyền.
-const WRK = { rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null };
+// (progress/chat) tách riêng, không bền, không phải quyền. WR1: owner gửi một yêu cầu mẫu offline đã được planner arm; không cấp quyền, không gọi model hay push.
+const WRK = { rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map() };
 async function loadRooms() {
   if (!S?.workroom) return;
   WRK.rooms = (await api('GET', '/api/workroom/rooms')).rooms;
@@ -300,21 +300,27 @@ async function loadRooms() {
 }
 function selectRoom(id) {
   if (WRK.es) WRK.es.close();
-  Object.assign(WRK, { sel: id, events: [], notes: [] });
-  WRK.es = new EventSource(`/api/workroom/rooms/${encodeURIComponent(id)}/stream?after=0`);
-  WRK.es.addEventListener('wr', (e) => {
+  Object.assign(WRK, { sel: id, events: [], notes: [], connection: 'connecting', replayHead: 0, held: false });
+  const stream = WRK.es = new EventSource(`/api/workroom/rooms/${encodeURIComponent(id)}/stream?after=0`);
+  const renderRoom = () => { if (WRK.es === stream && tab === 'workroom') renderWorkroom(); };
+  stream.addEventListener('hello', (e) => { if (WRK.es !== stream) return; WRK.connection = 'live'; WRK.replayHead = JSON.parse(e.data).head; renderRoom(); });
+  stream.addEventListener('error', () => { if (WRK.es !== stream) return; WRK.connection = 'reconnecting'; renderRoom(); });
+  stream.addEventListener('hold', () => { if (WRK.es !== stream) return; WRK.held = true; renderRoom(); });
+  stream.addEventListener('wr', (e) => {
     const rec = JSON.parse(e.data);
-    if (rec.room !== WRK.sel || WRK.events.some((x) => x.seq === rec.seq)) return;
+    if (WRK.es !== stream || rec.room !== WRK.sel || WRK.events.some((x) => x.seq === rec.seq)) return;
     WRK.events.push(rec); WRK.events.sort((a, b) => a.seq - b.seq);
     if (tab === 'workroom') renderWorkroom();
   });
-  WRK.es.addEventListener('note', (e) => { const n = JSON.parse(e.data); if (n.room !== WRK.sel) return; WRK.notes.push(n); WRK.notes = WRK.notes.slice(-20); if (tab === 'workroom') renderWorkroom(); });
+  stream.addEventListener('note', (e) => { const n = JSON.parse(e.data); if (WRK.es !== stream || n.room !== WRK.sel) return; WRK.notes.push(n); WRK.notes = WRK.notes.slice(-20); if (tab === 'workroom') renderWorkroom(); });
   if (tab === 'workroom') renderWorkroom();
 }
 const short = (x) => (x ? String(x).slice(0, 10) : '—');
 function wrSummary(e) {
   const p = e.payload || {};
   if (e.type === 'room.created') return `${p.title} · ${(p.members || []).map((m) => `${m.principal}:${m.role}`).join(', ')}`;
+  if (e.type === 'sample.ready') return 'Planner đã chuẩn bị mẫu WR1 offline theo pin';
+  if (e.type === 'sample.requested') return 'Owner yêu cầu chạy mẫu (không cấp quyền)';
   if (e.type === 'task.assigned') return `${p.contract?.title} → ${p.assignee}`;
   if (e.type === 'artifact.ready') return `${short(e.artifact?.digest)} · ${e.artifact?.length} B · candidate ${short(e.pin?.candidate)}`;
   if (e.type === 'review.dispatched') return `reviewer ${p.reviewer}`;
@@ -322,6 +328,43 @@ function wrSummary(e) {
   if (e.type === 'task.outcome') return `${p.outcome}${p.reasons?.length ? ` (${p.reasons.join(', ')})` : ''}`;
   if (e.type === 'room.stopped') return `STOP · ${p.reason}`;
   return '';
+}
+// The cards are a projection of committed events only. A reported lane receipt is
+// not a production grant, and a VERDICT is not the controller's final decision.
+function wrSample(room) {
+  const find = (type) => WRK.events.find(e => e.type === type);
+  const ready = find('sample.ready'), asked = find('sample.requested'), task = find('task.assigned');
+  const artifact = find('artifact.ready'), dispatch = find('review.dispatched'), verdict = find('review.verdict'), outcome = find('task.outcome');
+  const stopped = room.stopped || Boolean(find('room.stopped'));
+  if (!ready && !room.sample) return el('p', {class:'muted wr-sample-unavailable'}, 'Phòng thường · chưa có mẫu WR1 được chuẩn bị.');
+  const caughtUp = WRK.events.length >= WRK.replayHead && WRK.events.every((e,i)=>e.seq===i+1);
+  const live = WRK.connection === 'live' && caughtUp && !WRK.held && !room.hold && !room.latched && !(room.quarantined || []).length;
+  const canStart = ready && !asked && !room.sample?.requestId && !stopped && !S.paused && live && !WRK.sampleBusy.has(room.room) && !WRK.sampleAccepted.has(room.room);
+  const report = artifact?.payload?.sampleReport;
+  const state = stopped ? 'STOPPED' : !live ? 'HOLD / đang nối lại' : outcome?.payload.outcome || (artifact ? 'Đang kiểm chứng' : task ? 'Đã giao việc' : asked ? 'Chờ planner' : 'Sẵn sàng');
+  const card = (title, detail, isDone) => el('div',{class:`wr-stage${isDone?' done':''}`},el('b',{},title),el('span',{},detail));
+  const rows = report ? el('section',{class:'wr-proof','data-wr-report':'true'}, el('h4',{},'Bằng chứng của fixture runner'),
+    el('div',{class:'wr-metrics'},el('div',{},el('b',{},`${report.oracleBefore}/18 → ${report.oracleAfter}/18`),el('span',{},'Oracle thực thi độc lập')),el('div',{},el('b',{},`${report.fakeWire} / ${report.externalCalls}`),el('span',{},'Fake wire / model thật')),el('div',{},el('b',{},report.aios),el('span',{},'AIOS (receipt báo cáo)'))),
+    el('dl',{},...['receipt','attestation','operation','session','candidate'].flatMap(k=>[el('dt',{},k),el('dd',{title:report[k]},report[k])])),
+    el('p',{class:'muted'},'Observer độc lập · fixture operator cấp quyền đọc journal. Không phải kiểm chứng production.')) : null;
+  const review = verdict ? el('section',{class:'wr-proof'}, el('h4',{},'Reviewer: '+verdict.payload.verdict),
+    el('div',{class:'wr-checks'},...verdict.payload.evidence.checks.map(c=>el('span',{class:c.ok?'wr-check pass':'wr-check fail'},`${c.name}: ${c.ok?'PASS':'FAIL'}`))),
+    outcome ? el('p',{'data-wr-outcome':outcome.payload.outcome},'Kết luận OpenDuet: ',el('b',{},outcome.payload.outcome),outcome.payload.reasons.length?' · '+outcome.payload.reasons.join(', '):'') : el('p',{class:'muted'},'Chờ xác minh độc lập của controller.')) : null;
+  return el('section',{class:'wr-sample','data-state':state}, el('div',{class:'wr-sample-head'},el('div',{},el('span',{class:'wr-kicker'},'WR1 · NATIVE WORKROOM'),el('h3',{},'Chạy mẫu tích hợp AIOS'),el('p',{class:'muted'},'Một yêu cầu của owner → planner → Timon / AIOS → reviewer. Offline, model giả, 0 USD.')),el('span',{class:`wr-status${outcome?.payload.outcome==='VERIFIED'&&live&&!stopped?' pass':''}`},state)),
+    el('div',{class:'wr-sample-actions'},el('button',{class:'wr-run','data-wr-sample':'start',disabled:!canStart,onclick:async()=>{
+      if (!canStart || WRK.sampleBusy.has(room.room)) return;
+      WRK.sampleBusy.add(room.room); WRK.sampleError.delete(room.room); renderWorkroom();
+      try { await api('POST',`/api/workroom/rooms/${room.room}/sample`,{readyId:ready.eventId}); WRK.sampleAccepted.add(room.room); }
+      catch(err) { WRK.sampleError.set(room.room,err.message); }
+      finally { WRK.sampleBusy.delete(room.room); if(WRK.sel===room.room)renderWorkroom(); }
+    }}, asked||room.sample?.requestId||WRK.sampleAccepted.has(room.room)?'Đã gửi yêu cầu':'Chạy mẫu WR1'),
+      el('span',{class:'muted'},live?'Event stream đã kết nối':'Đang đồng bộ sự kiện · chưa nhận yêu cầu mới')),
+    WRK.sampleError.has(room.room) ? el('p',{class:'err',role:'status'},WRK.sampleError.get(room.room), ' · Có thể kết nối lại để xem event đã commit.') : null,
+    el('div',{class:'wr-stages'},card('01 · Planner',task?'Đã giao nhiệm vụ':asked?'Chờ planner nhận':'Chờ owner',!!task),
+      card('02 · Timon + AIOS',report?'OBSERVED (fixture report)':task?'Đã giao writer, chờ artifact':'Chưa giao',!!report),
+      card('03 · Orchestra',report?'Journal attestation (fixture report)':'Chờ journal',!!report),
+      card('04 · Reviewer',outcome?outcome.payload.outcome:dispatch?'Đã dispatch kiểm chứng':'Chờ artifact',outcome?.payload.outcome==='VERIFIED')),
+    rows, review, el('p',{class:'muted'},'Một mẫu mỗi phòng. STOP chặn giao việc hoặc công bố thêm; không khẳng định đã huỷ tác vụ ngoài đang chạy.'));
 }
 function renderWorkroom() {
   const box = $('#tab-workroom');
@@ -342,7 +385,7 @@ function renderWorkroom() {
   const timeline = el('ol', { class: 'wr-timeline', 'data-room': WRK.sel || '' }, ...WRK.events.map((e) => el('li', { class: `wr-ev wr-${e.type.replace('.', '-')}`, 'data-seq': e.seq },
     el('b', {}, `#${e.seq} ${e.type}`), ' ', el('span', { class: 'muted' }, `${e.producer}${e.taskId ? ` · ${e.taskId}` : ''} · ${e.at}`), el('div', { class: 'wr-sum' }, wrSummary(e)))));
   const notes = el('div', { class: 'wr-notes' }, el('h4', {}, 'Ghi chú tạm (không bền, không phải quyền)'), ...WRK.notes.map((n) => el('p', { class: 'wr-note muted' }, `${n.from}: ${n.text}`)));
-  box.replaceChildren(list, head, el('h4', {}, 'Timeline'), timeline, notes);
+  box.replaceChildren(list, head, room ? wrSample(room) : null, el('div',{class:'wr-timeline-head'},el('h4', {}, 'Timeline'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE':'đang nối lại'}`)), timeline, notes);
 }
 
 // ---------- Khung ----------

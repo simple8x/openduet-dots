@@ -129,7 +129,7 @@ class WorkroomBus {
   }
 
   publicInfo() { return { enabled: true, mode: 'lab', production: 'HOLD', authority: 'NONE', labIsolation: 'legacy effects refused in this process (workroom_lab_isolated)', limits: this.cfg.limits, storage: this.store.runtime() }; }
-  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
+  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
 
   summary(room) {
     const st = room.state; const od = st.odTaskId ? this.d.getTask(st.odTaskId) : null;
@@ -138,7 +138,7 @@ class WorkroomBus {
       members: Object.entries(st.members).map(([principal, m]) => ({ principal, role: m.role })),
       odTask: st.odTaskId ? { id: st.odTaskId, title: od?.title || null, state: od?.state || null, repoId: od?.repoId || null } : null,
       tasks: Object.values(st.tasks).map((t) => ({ taskId: t.taskId, generation: t.generation, status: t.status, writer: t.writer, reviewer: t.reviewer, title: t.contract.title, artifact: t.artifact, outcome: t.outcome })),
-      counts: st.counts,
+      counts: st.counts, ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
     };
   }
 
@@ -334,7 +334,7 @@ class WorkroomBus {
         if (req.method === 'POST') { const gen = this.d.epoch(); const body = await readJson(req, this.cfg.limits.maxEventBytes); if (gen !== this.d.epoch() || this.d.isPaused()) throw new S.WorkroomError('paused','STOP crossed room creation.',409); const out = this.createRoom(body); sendJson(res, out.status === 'committed' ? 201 : 200, out); return true; }
         throw new S.WorkroomError('method', 'Sai phương thức.', 405);
       }
-      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
+      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|sample|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
       if (!m) throw new S.WorkroomError('not_found', 'Không có API này.', 404);
       const roomId = m[1]; const sub = m[2] || '';
       if (!this.store.exists(roomId)) { this.actor(req, roomId); throw new S.WorkroomError('no_room', 'Không có phòng này.', 404); }
@@ -365,6 +365,15 @@ class WorkroomBus {
       if (sub === 'events') {
         if (a.owner) throw new S.WorkroomError('forbidden_role', 'the owner does not post agent events', 403);
         const r = this.commit(room, body, { principal: a.principal, role: a.role });
+        sendJson(res, r.status === 'committed' ? 201 : 200, { status: r.status, receipt: { seq: r.rec.seq, hash: S.sha256(r.bytes), eventId: r.rec.eventId }, authority: 'NONE' }); return true;
+      }
+      if (sub === 'sample') {
+        if (!a.owner) throw new S.WorkroomError('forbidden_role', 'only the owner starts a sample', 403);
+        if (Object.keys(body).join() !== 'readyId' || typeof body.readyId !== 'string') throw new S.WorkroomError('schema', 'sample: {readyId}', 400);
+        room.refresh(); const sample = room.state.sample;
+        if (!sample || sample.readyId !== body.readyId) throw new S.WorkroomError('sample_state', 'sample is not armed', 409);
+        const ready = room.record(room.state.eventIds[sample.readyId].seq).rec;
+        const r = this.commit(room, { eventId: this.ctlId('sample', sample.readyId), type: 'sample.requested', taskId: null, sessionId: null, causalId: sample.readyId, fence: ready.fence, pin: ready.pin, artifact: null, payload: { kind: 'wr1-offline' } }, { principal: 'owner', role: 'owner' });
         sendJson(res, r.status === 'committed' ? 201 : 200, { status: r.status, receipt: { seq: r.rec.seq, hash: S.sha256(r.bytes), eventId: r.rec.eventId }, authority: 'NONE' }); return true;
       }
       if (sub === 'ack') {

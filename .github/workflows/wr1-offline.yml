@@ -1,7 +1,7 @@
-name: WR1 native event-bound offline stack
+name: WR1 native Workroom UI offline stack
 on:
   push:
-    branches: ['dot/wr1-offline']
+    branches: ['dot/wr1-ui-offline']
 permissions:
   contents: read
 jobs:
@@ -37,8 +37,12 @@ jobs:
       - name: Install pinned-path sandbox prerequisite
         run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --version
       - name: WR1 adapter negative controls
-        run: node --test tests/wr1/adapter.test.cjs
-      - name: Actual event driven four-component fixture, distinct observer and receiver UIDs
+        run: node --test tests/wr1/adapter.test.cjs tests/wr1/sample.test.cjs
+      - name: Install Chromium in disposable runner
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.61.1
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/wr1-chromium" npx playwright install --with-deps chromium
+      - name: Actual owner click through native UI, event-driven four-component fixture
         run: |
           set -euo pipefail
           base="$(sudo mktemp -d /tmp/wr1-ci.XXXXXXXX)"
@@ -51,5 +55,22 @@ jobs:
           done
           sudo mkdir "$base/od"
           git archive HEAD | sudo tar -x -C "$base/od"
+          sudo cp -a "$GITHUB_WORKSPACE/node_modules" "$base/browserdeps"
+          sudo cp -a "$RUNNER_TEMP/wr1-chromium" "$base/chromium"
+          sudo chown -R root:root "$base"
           sudo chmod -R a+rX,go-w "$base"
-          sudo env "PATH=$PATH" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs"
+          rc=0
+          sudo env "PATH=$PATH" OPENDUET_WR1_DISPOSABLE_LAB=1 "PLAYWRIGHT_BROWSERS_PATH=$base/chromium" "WR1_SCREENSHOTS=$base/screenshots" node "$base/od/tests/wr1/run.cjs" "$(command -v python)" "$base/aios" "$base/timon" "$base/orchestra/orchestra/observer/timon-journal.mjs" "$base/browserdeps/playwright" || rc=$?
+          if sudo test -d "$base/screenshots"; then
+            sudo cp -a "$base/screenshots" "$RUNNER_TEMP/wr1-ui-shots"
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/wr1-ui-shots"
+          fi
+          exit "$rc"
+      - name: Preserve actual browser screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wr1-native-ui
+          path: ${{ runner.temp }}/wr1-ui-shots/*.png
+          if-no-files-found: ignore
+          retention-days: 3
