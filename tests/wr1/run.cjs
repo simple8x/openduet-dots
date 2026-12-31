@@ -24,7 +24,7 @@ async function main(){
   const dir=tmp('wr1-'), repoCwd=path.join(dir,'repo');fs.chmodSync(dir,0o755);
   const spec=JSON.parse(sync([file('fixture.py'),aios,repoCwd]));
   const repo={cwd:repoCwd,base:spec.base,tree:spec.tree};
-  const s=await W.labServer();const {room,tokens,pin}=await W.setupRoom(s,{repo,title:'WR1 bounded AIOS fixture'});
+  const s=await W.labServer({openToSandboxUid:65534,env:{OPENDUET_SANDBOX_UID:'65534',OPENDUET_SANDBOX_GID:'65534'}});const {room,tokens,pin}=await W.setupRoom(s,{repo,title:'WR1 bounded AIOS fixture'});
   const reviewer=W.agent(s,{room,role:'reviewer',token:tokens.rev,repoCwd});
   // Owner/test does not hand off any message after assignment. Writer receives
   // committed event from native SSE; duplicate reader uses same principal.

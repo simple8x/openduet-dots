@@ -34,6 +34,8 @@ jobs:
             echo "$name $commit $tree"
           done
           python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/wr1-aios/contracts/vnext/CI-TEST-LOCK.txt"
+      - name: Install pinned-path sandbox prerequisite
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --version
       - name: WR1 adapter negative controls
         run: node --test tests/wr1/adapter.test.cjs
       - name: Actual event driven four-component fixture, distinct observer and receiver UIDs
