@@ -138,13 +138,13 @@ class WorkroomBus {
   publicInfo() { return { enabled: true, mode: 'lab', production: 'HOLD', authority: 'NONE', labIsolation: 'legacy effects refused in this process (workroom_lab_isolated)', limits: this.cfg.limits, storage: this.store.runtime() }; }
   routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
 
-  summary(room) {
+  summary(room, includePlannedFile = false) {
     const st = room.state; const od = st.odTaskId ? this.d.getTask(st.odTaskId) : null;
     return {
       room: room.id, title: st.title, created: st.created, pin: st.pin, fence: st.fence, stopped: st.stopped, head: st.head, latched: room.latched, quarantined: room.quarantine(), hold: room.roomHold(),
       members: Object.entries(st.members).map(([principal, m]) => ({ principal, role: m.role })),
       odTask: st.odTaskId ? { id: st.odTaskId, title: od?.title || null, state: od?.state || null, repoId: od?.repoId || null } : null,
-      tasks: Object.values(st.tasks).map((t) => ({ taskId: t.taskId, generation: t.generation, status: t.status, writer: t.writer, reviewer: t.reviewer, title: t.contract.title, artifact: t.artifact, outcome: t.outcome })),
+      tasks: Object.values(st.tasks).map((t) => ({ taskId: t.taskId, generation: t.generation, status: t.status, writer: t.writer, reviewer: t.reviewer, title: t.contract.title, artifact: t.artifact, outcome: t.outcome, ...(includePlannedFile ? { plannedFile: t.contract.file } : {}) })),
       counts: st.counts, ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
     };
   }
@@ -341,7 +341,7 @@ class WorkroomBus {
       if (pathname === '/api/workroom/rooms') {
         const a = this.actor(req, null);
         if (!a.owner) throw new S.WorkroomError('forbidden_role', 'owner only', 403);
-        if (req.method === 'GET') { sendJson(res, 200, { authority: 'NONE', rooms: this.store.roomIds().map((id) => { try { return this.summary(this.store.room(id)); } catch (err) { return { room: id, latched: err.code }; } }) }); return true; }
+        if (req.method === 'GET') { sendJson(res, 200, { authority: 'NONE', rooms: this.store.roomIds().map((id) => { try { return this.summary(this.store.room(id), true); } catch (err) { return { room: id, latched: err.code }; } }) }); return true; }
         if (req.method === 'POST') { const gen = this.d.epoch(); const body = await readJson(req, this.cfg.limits.maxEventBytes); if (gen !== this.d.epoch() || this.d.isPaused()) throw new S.WorkroomError('paused','STOP crossed room creation.',409); const out = this.createRoom(body); sendJson(res, out.status === 'committed' ? 201 : 200, out); return true; }
         throw new S.WorkroomError('method', 'Sai phương thức.', 405);
       }

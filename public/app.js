@@ -291,7 +291,7 @@ function renderSettings() {
 // ---------- WR0 Workroom (lab, chỉ hiện khi server bật OPENDUET_WORKROOM=lab) ----------
 // Timeline = sự kiện workflow có kiểu, đã commit (đọc từ luồng của phòng, phát lại theo Last-Event-ID). Ghi chú tạm
 // (progress/chat) tách riêng, không bền, không phải quyền. WR1: owner gửi một yêu cầu mẫu offline đã được planner arm; không cấp quyền, không gọi model hay push.
-const WRK = { evidence: null, evidenceGeneration: 0, roomsGeneration: 0, rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map(), noteDraft: new Map(), noteBusy: new Set(), noteError: new Map() };
+const WRK = { evidence: null, evidenceGeneration: 0, roomsGeneration: 0, roomsAvailable: false, rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map(), noteDraft: new Map(), noteBusy: new Set(), noteError: new Map() };
 async function refreshEvidence() {
   if (!S?.workroom) return;
   const gen=++WRK.evidenceGeneration;
@@ -303,10 +303,14 @@ async function refreshEvidence() {
 async function loadRooms() {
   if (!S?.workroom) return;
   const gen=++WRK.roomsGeneration;
-  await refreshEvidence();
-  const result=await api('GET', '/api/workroom/rooms');
+  WRK.roomsAvailable=false;
+  if(tab==='workroom') renderWorkroom();
+  let result;
+  try { await refreshEvidence(); result=await api('GET', '/api/workroom/rooms'); }
+  catch(err) { if(gen===WRK.roomsGeneration&&tab==='workroom')renderWorkroom(); throw err; }
   if(gen!==WRK.roomsGeneration) return;
-  WRK.rooms=result.rooms;
+  if(!Array.isArray(result?.rooms))return;
+  WRK.rooms=result.rooms; WRK.roomsAvailable=es?.readyState===EventSource.OPEN;
   if (!WRK.sel) {
     const initial=WRK.rooms.find(r=>r.pin&&Array.isArray(r.members));
     if(initial)return selectRoom(initial.room);
@@ -398,6 +402,35 @@ function wrEvidence() {
     el('ul',{},...c.jobs.map(j=>el('li',{},j.name+': '+j.outcome+' · log SHA-256 '+j.logSha256))),
     el('p',{class:'muted'},'Snapshot SHA-256 '+r.snapshotSha256+' · authority NONE'));
 }
+// Owner-only advisory projection of committed plans; no lock, dispatch or execution.
+function wrOwnershipPanel(){
+  const heading=el('h3',{},'Phân công và file dự kiến');
+  const unavailable=()=>el('section',{class:'wr-head','data-wr-ownership':'unknown'},heading,el('p',{class:'muted'},'UNKNOWN · Chưa có danh sách phòng mới.'));
+  if(!WRK.roomsAvailable||WRK.held||es?.readyState!==EventSource.OPEN)return unavailable();
+  const bad=[], rows=[], groups=new Map();
+  const sha=x=>typeof x==='string'&&/^[a-f0-9]{40}$/.test(x);
+  const fileKey=x=>typeof x==='string'&&/^(?!.*\.\.)(?!\/)[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}$/.test(x)?x.split('/').filter(p=>p&&p!=='.').join('/'):null;
+  const pending=['assigned','artifact_ready','review_dispatched','reviewed'];
+  const outcomes=['VERIFIED','FIX_REQUIRED','HOLD'];
+  for(const r of WRK.rooms){
+    const planners=Array.isArray(r?.members)?r.members.filter(m=>m.role==='planner'):[];
+    const validTask=t=>t&&typeof t.taskId==='string'&&typeof t.writer==='string'&&Number.isSafeInteger(t.generation)&&t.generation>0&&fileKey(t.plannedFile)&&((t.outcome===null&&pending.includes(t.status))||(t.outcome&&outcomes.includes(t.status)&&t.outcome.outcome===t.status));
+    if(!r||r.hold||r.latched||(r.quarantined||[]).length||typeof r.stopped!=='boolean'||!/^repo_[A-Za-z0-9]{1,64}$/.test(r.pin?.repo||'')||!sha(r.pin?.base)||!sha(r.pin?.tree)||!Number.isSafeInteger(r.head?.seq)||r.head.seq<1||planners.length!==1||!Array.isArray(r.tasks)||!r.tasks.every(validTask)){bad.push(r?.room||'?');continue;}
+    if(r.stopped)continue;
+    for(const t of r.tasks){if(t.outcome!==null)continue;
+      const x={room:r.room,goal:r.title,repo:r.pin.repo,base:r.pin.base,tree:r.pin.tree,file:fileKey(t.plannedFile),planner:planners[0].principal,task:t.taskId,generation:t.generation,writer:t.writer,reviewer:t.reviewer,state:t.status};
+      rows.push(x);const k=JSON.stringify([x.repo,x.file]);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(x);
+    }
+  }
+  const overlaps=[...groups.values()].filter(a=>a.length>1);
+  const item=x=>el('li',{'data-wr-owned-task':x.task},x.goal+' · '+x.room+' · '+x.task+'#'+x.generation+' · điều phối '+x.planner+' · writer '+x.writer+(x.reviewer?' · reviewer '+x.reviewer:'')+' · '+x.state+' · '+x.repo+' / '+x.file+' · base '+short(x.base)+' tree '+short(x.tree));
+  return el('section',{class:'wr-head','data-wr-ownership':bad.length?'unknown':'ready'},heading,
+    el('p',{class:'muted'},'Việc đã giao nhưng chưa kết luận trong phòng mở. So sánh repo ID và đường dẫn lexical, kể cả khác base; chỉ là cảnh báo, không khóa file hay xác nhận agent đang chạy.'),
+    bad.length?el('p',{},'UNKNOWN · Có phòng chưa đọc được: '+bad.join(', ')):null,
+    el('ul',{},...rows.map(item)),
+    ...overlaps.map(a=>el('p',{'data-wr-overlap':a[0].file},'Trùng file dự kiến: '+a[0].repo+' / '+a[0].file+' · '+a.map(x=>x.room+'/'+x.task+'#'+x.generation).join(', '))),
+    !bad.length&&!overlaps.length?el('p',{class:'muted'},'Chưa thấy file giao trùng trong các việc chưa kết luận.'):null);
+}
 function renderWorkroom() {
   const box = $('#tab-workroom');
   if (!S?.workroom) { box.replaceChildren(); return; }
@@ -463,7 +496,7 @@ function renderWorkroom() {
   const chat=el('section',{class:'wr-chat-panel'},el('div',{class:'wr-timeline-head'},el('h3',{},'Phòng chat công việc'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE đang kết nối':'đang nối lại'}`)),
     el('p',{class:'muted'},'Các mốc có số thứ tự là sự kiện đã commit. Chỉ chúng phản ánh trạng thái công việc.'),
     timeline,notes,composer);
-  box.replaceChildren(list, head, chat, wrEvidence(), room ? wrSample(room) : null);
+  box.replaceChildren(list, wrOwnershipPanel(), head, chat, wrEvidence(), room ? wrSample(room) : null);
   if(focused){const input=$('#wr-note-input');input?.focus();if(positions&&input)input.setSelectionRange(...positions);}
   else if(focusedRoom){const card=[...box.querySelectorAll('.wr-room')].find(b=>b.dataset.room===focusedRoom);if(card&&!card.disabled)card.focus({preventScroll:true});}
 }
@@ -506,6 +539,8 @@ function connect() {
   es.addEventListener('icm', (e) => { S.icm = JSON.parse(e.data); render(); });
   es.addEventListener('paused', (e) => { S.paused = JSON.parse(e.data).paused; render(); });
   es.addEventListener('journal', (e) => { journalEvents.push(JSON.parse(e.data)); if (tab === 'journal') renderJournal(); });
+  const globalStream=es;
+  es.addEventListener('error', () => { if(es!==globalStream)return; ++WRK.roomsGeneration; WRK.roomsAvailable=false; if(tab==='workroom')renderWorkroom(); });
   es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
   es.addEventListener('workroom-evidence', () => refreshEvidence().catch(() => {}));
   es.addEventListener('workroom', () => loadRooms().catch(() => {})); // WR0: chỉ cập nhật tóm tắt phòng; timeline đến từ luồng của phòng

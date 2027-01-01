@@ -52,3 +52,41 @@ test('room overview reports committed activity across rooms, not live chat',{ski
   console.log('WR8_OVERVIEW_PASS rooms=2 committed_updates=2 notes_excluded=true reload=true');
  }finally{if(browser)await browser.close();if(s)await s.kill();}
 });
+
+test('owner sees possible overlapping planned files across rooms, not locks or live execution',{skip:required?false:unavailable||'dedicated browser gate only',timeout:90000},async()=>{
+ if(unavailable)throw Error(String(unavailable));
+ let s,browser;
+ try{
+  s=await W.labServer();
+  const A=await W.setupRoom(s,{title:'Goal A'}),B=await W.setupRoom(s,{title:'Goal B',repo:A.repo}),C=await W.setupRoom(s,{title:'Other repo'});
+  browser=await pw.chromium.launch({executablePath:exe,args:['--no-sandbox','--disable-gpu']});
+  const page=await browser.newPage();page.setDefaultTimeout(10000);
+  await page.goto('http://127.0.0.1:'+s.port+'/');await page.fill('#pin',PIN);await page.click('#login-form button');await page.waitForSelector('#app:not([hidden])');await page.click('#nav-workroom');
+  const panel=page.locator('[data-wr-ownership="ready"]'),overlap=page.locator('[data-wr-overlap]');
+  await panel.waitFor();assert.equal(await overlap.count(),0);
+  await page.locator(`.wr-room[data-room="${A.room}"]`).click();await page.waitForFunction(id=>document.querySelector(".wr-timeline")?.dataset.room===id&&document.querySelectorAll(".wr-ev").length===1,A.room);
+  const a=W.assignProposal(A.pin,'owner-a'), b=W.assignProposal(B.pin,'owner-b'), c=W.assignProposal(C.pin,'owner-c');
+  assert.equal((await W.api(s,A.tokens.plan,'POST',`/api/workroom/rooms/${A.room}/events`,a)).status,201);
+  assert.equal((await W.api(s,C.tokens.plan,'POST',`/api/workroom/rooms/${C.room}/events`,c)).status,201);
+  await panel.locator('[data-wr-owned-task="owner-a"]').waitFor();await panel.locator('[data-wr-owned-task="owner-c"]').waitFor();assert.equal(await overlap.count(),0,'different repository does not collide');
+  assert.equal((await W.api(s,B.tokens.plan,'POST',`/api/workroom/rooms/${B.room}/events`,b)).status,201);
+  await overlap.waitFor();let msg=await overlap.innerText();assert.match(msg,/owner-a/);assert.match(msg,/owner-b/);assert.doesNotMatch(msg,/owner-c/);assert.match(await panel.locator('[data-wr-owned-task="owner-a"]').innerText(),/Goal A.*writer wri.*assigned/);
+  assert.equal((await W.api(s,B.tokens.plan,'POST',`/api/workroom/rooms/${B.room}/events`,b)).status,200);assert.equal(await overlap.count(),1);
+  const list=await W.api(s,null,'GET','/api/workroom/rooms');assert.equal(list.status,200);assert.equal(list.json.rooms.find(r=>r.room===A.room).tasks[0].plannedFile,W.CONTRACT.file);
+  const participant=await W.api(s,A.tokens.wri,'GET',`/api/workroom/rooms/${A.room}`);assert.equal(participant.status,200);assert.equal(participant.json.room.tasks[0].plannedFile,undefined);
+  assert.equal((await W.api(s,A.tokens.wri,'POST',`/api/workroom/rooms/${A.room}/notes`,{text:'note not an assignment'})).status,202);await page.getByText('note not an assignment',{exact:true}).waitFor();assert.equal(await overlap.innerText(),msg);
+  assert.equal((await W.api(s,null,'POST',`/api/workroom/rooms/${B.room}/stop`,{eventId:W.eid('stop'),reason:'WR13 fixture stop'})).status,201);
+  await page.locator(`.wr-room[data-room="${B.room}"]`).getByText('STOP',{exact:true}).waitFor();await panel.getByText('Chưa thấy file giao trùng trong các việc chưa kết luận.',{exact:true}).waitFor();assert.equal(await overlap.count(),0);
+  // A real owner-list fetch failure must not claim that there is no overlap.
+  await page.route('**/api/workroom/rooms',route=>route.abort());
+  assert.equal((await W.api(s,null,'POST',`/api/workroom/rooms/${C.room}/stop`,{eventId:W.eid('stop'),reason:'WR13 fetch failure'})).status,201);
+  await page.locator('[data-wr-ownership="unknown"]').waitFor();
+  const offline=await browser.newPage();offline.setDefaultTimeout(10000);
+  await offline.route('**/api/events', route=>route.abort());
+  const ownerResponse=offline.waitForResponse(r=>r.url().endsWith('/api/workroom/rooms')&&r.request().method()==='GET'&&r.status()===200);const globalRequest=offline.waitForRequest(r=>r.url().endsWith('/api/events'));
+  await offline.goto('http://127.0.0.1:'+s.port+'/');await offline.fill('#pin',PIN);await offline.click('#login-form button');await offline.waitForSelector('#app:not([hidden])');await offline.click('#nav-workroom');
+  await Promise.all([ownerResponse,globalRequest]);
+  await offline.locator('[data-wr-ownership="unknown"]').waitFor();assert.equal(await offline.locator('[data-wr-ownership="ready"]').count(),0,'owner GET cannot mark availability while global SSE is disconnected');await offline.close();
+  console.log('WR13_OWNERSHIP_PASS same_repo_overlap=true distinct_repo_isolated=true duplicate_not_counted=true participant_unchanged=true stop_clears=true failed_fetch_unknown=true disconnected_unknown=true');
+ }finally{if(browser)await browser.close();if(s)await s.kill();}
+});
