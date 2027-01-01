@@ -13,6 +13,7 @@
 //   never authority.
 // - Nothing here launches agents, pushes, grants, spends or calls a provider. Events are data.
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const S = require('./workroom-store');
 const { verifyFixturePatch } = require('./workroom-verifier');
@@ -80,6 +81,12 @@ class WorkroomBus {
     const hooks = crash ? { [crash.phase]: (rec) => { if (rec.type === crash.type) process.kill(process.pid, 'SIGKILL'); } } : {};
     if (park) { const prev = hooks.in_tx; hooks.in_tx = (rec) => { if (prev) prev(rec); if (rec.type === park.type) { deps.log?.('[workroom] test park', park.type, park.ms); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, park.ms); } }; }
     this.store = new S.WorkroomStore(path.join(deps.dataDir, 'workroom'), { limits: this.cfg.limits, hooks });
+    // This watcher only invalidates display data. It never submits a journal event,
+    // calls a provider, grants authority or starts a job. Reconnect reloads the file.
+    this.evidenceWatcher = deps.onEvidenceChanged ? fs.watch(deps.dataDir, {persistent:false}, (_type,name) => {
+      if (name === 'workroom-evidence.json' || name === null) deps.onEvidenceChanged();
+    }) : null;
+    this.evidenceWatcher?.on('error', () => { this.evidenceWatcher?.close(); this.evidenceWatcher=null; deps.onEvidenceChanged(); });
     this.subs = new Map(); // room -> Set(sub)
     this.metrics = { committed: 0, duplicates: 0, rejected: 0, delivered: 0, acks: 0, backpressureDisconnects: 0, subscribersOpen: 0, notes: 0 };
     // The global pause marker is durable before any room STOP. Repair an interrupted sweep
@@ -323,6 +330,10 @@ class WorkroomBus {
   async handle(req, res, pathname, q) {
     if (!pathname.startsWith('/api/workroom/')) return false;
     try {
+      if (pathname === '/api/workroom/evidence') {
+        if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
+        sendJson(res, 200, require('./workroom-evidence').readSnapshot(this.d.dataDir)); return true;
+      }
       if (pathname === '/api/workroom/metrics') {
         if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
         sendJson(res, 200, { authority: 'NONE', metrics: this.metrics }); return true;
@@ -408,7 +419,7 @@ class WorkroomBus {
       return true;
     }
   }
-  close() { for (const set of this.subs.values()) for (const sub of [...set]) this.closeSub(sub); this.store.close(); }
+  close() { this.evidenceWatcher?.close(); for (const set of this.subs.values()) for (const sub of [...set]) this.closeSub(sub); this.store.close(); }
 }
 
 module.exports = { WorkroomBus, configFromEnv, CAPS };

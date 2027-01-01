@@ -291,14 +291,31 @@ function renderSettings() {
 // ---------- WR0 Workroom (lab, chỉ hiện khi server bật OPENDUET_WORKROOM=lab) ----------
 // Timeline = sự kiện workflow có kiểu, đã commit (đọc từ luồng của phòng, phát lại theo Last-Event-ID). Ghi chú tạm
 // (progress/chat) tách riêng, không bền, không phải quyền. WR1: owner gửi một yêu cầu mẫu offline đã được planner arm; không cấp quyền, không gọi model hay push.
-const WRK = { rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map() };
+const WRK = { evidence: null, evidenceGeneration: 0, roomsGeneration: 0, rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map(), noteDraft: new Map(), noteBusy: new Set(), noteError: new Map() };
+async function refreshEvidence() {
+  if (!S?.workroom) return;
+  const gen=++WRK.evidenceGeneration;
+  const result=await api('GET','/api/workroom/evidence').catch(()=>null);
+  if(gen!==WRK.evidenceGeneration) return;
+  WRK.evidence=result;
+  if(tab==='workroom') renderWorkroom();
+}
 async function loadRooms() {
   if (!S?.workroom) return;
-  WRK.rooms = (await api('GET', '/api/workroom/rooms')).rooms;
-  if (!WRK.sel && WRK.rooms.length) return selectRoom(WRK.rooms[0].room);
+  const gen=++WRK.roomsGeneration;
+  await refreshEvidence();
+  const result=await api('GET', '/api/workroom/rooms');
+  if(gen!==WRK.roomsGeneration) return;
+  WRK.rooms=result.rooms;
+  if (!WRK.sel) {
+    const initial=WRK.rooms.find(r=>r.pin&&Array.isArray(r.members));
+    if(initial)return selectRoom(initial.room);
+  }
   if (tab === 'workroom') renderWorkroom();
 }
 function selectRoom(id) {
+  // Reselecting the active room must preserve live notes and its stream.
+  if (WRK.sel === id && WRK.es && WRK.es.readyState !== EventSource.CLOSED) return;
   if (WRK.es) WRK.es.close();
   Object.assign(WRK, { sel: id, events: [], notes: [], connection: 'connecting', replayHead: 0, held: false });
   const stream = WRK.es = new EventSource(`/api/workroom/rooms/${encodeURIComponent(id)}/stream?after=0`);
@@ -366,11 +383,39 @@ function wrSample(room) {
       card('04 · Reviewer',outcome?outcome.payload.outcome:dispatch?'Đã dispatch kiểm chứng':'Chờ artifact',outcome?.payload.outcome==='VERIFIED')),
     rows, review, el('p',{class:'muted'},'Một mẫu mỗi phòng. STOP chặn giao việc hoặc công bố thêm; không khẳng định đã huỷ tác vụ ngoài đang chạy.'));
 }
+function wrEvidence() {
+  const r = WRK.evidence, s=r?.snapshot;
+  if (!s) return el('div',{class:'wr-head'},el('h3',{},'Bằng chứng công việc thật'),el('p',{class:'muted'},'Chưa có snapshot hợp lệ; không suy ra PASS.'));
+  const a=s.handoff,c=s.ci;
+  return el('div',{class:'wr-head','data-evidence':'available'},el('h3',{},'Bằng chứng công việc thật · chỉ đọc'),
+    el('p',{class:'muted'},'Snapshot do người vận hành nhập; không phải quyền thực thi hay phê duyệt production.'),
+    el('p',{},a.task+' · '+a.repo+' · candidate '+a.candidate+' · tree '+a.tree),
+    el('p',{},'Bundle SHA-256 '+a.bundleSha256+' · '+a.bundleBytes+' bytes'),
+    el('p',{}, s.schema==='workroom.evidence.v2' ?
+      'Writer báo '+a.reportedPass+' PASS / '+a.reportedSkip+' skip; kiểm riêng '+a.checkedPass+' PASS / '+a.checkedSkip+' skip / '+a.checkedFail+' FAIL; phạm vi '+a.checkedScope+'.' :
+      'Writer báo '+a.reportedPass+' PASS / '+a.reportedSkip+' skip; kiểm riêng '+a.checkedPass+' PASS / '+a.checkedSkip+' skip; FAIL và PHẠM VI UNKNOWN.'),
+    el('p',{},'CI '+c.repo+' · '+c.sha+' · run '+c.run),
+    el('ul',{},...c.jobs.map(j=>el('li',{},j.name+': '+j.outcome+' · log SHA-256 '+j.logSha256))),
+    el('p',{class:'muted'},'Snapshot SHA-256 '+r.snapshotSha256+' · authority NONE'));
+}
 function renderWorkroom() {
   const box = $('#tab-workroom');
   if (!S?.workroom) { box.replaceChildren(); return; }
-  const room = WRK.rooms.find((r) => r.room === WRK.sel);
-  const list = el('div', { class: 'wr-rooms' }, ...WRK.rooms.map((r) => el('button', { class: `wr-room${r.room === WRK.sel ? ' on' : ''}`, 'data-room': r.room, onclick: () => selectRoom(r.room) }, `${r.title}${r.stopped ? ' (STOP)' : ''}`)));
+  const readable=r=>!!r.pin&&Array.isArray(r.members);
+  const room = WRK.rooms.find((r) => r.room === WRK.sel && readable(r));
+  // Owner-only room cards project committed summaries, not the raw note text
+  // or an estimate of agents actually running. Unresolved does not mean active.
+  const card = (r) => {
+    const held=Boolean(r.hold||r.latched||(r.quarantined||[]).length||!readable(r));
+    const valid=!held&&Number.isSafeInteger(r.head?.seq)&&r.head.seq>=0&&Array.isArray(r.tasks);
+    const state=held?'HOLD':r.stopped?'STOP':'MỞ';
+    const count=valid?`${r.head.seq} sự kiện · ${r.tasks.filter(t=>!t.outcome).length}/${r.tasks.length} việc chưa kết luận`:'Số liệu UNKNOWN';
+    return el('button',{class:`wr-room${r.room===WRK.sel?' on':''}`,'data-room':r.room,'aria-pressed':String(r.room===WRK.sel),disabled:!readable(r),onclick:()=>selectRoom(r.room)},
+      el('strong',{class:'wr-room-title'},r.title||r.room),
+      el('span',{class:'wr-room-state','data-state':state},state),
+      el('span',{class:'wr-room-meta'},el('span',{},count)));
+  };
+  const list = el('div', { class: 'wr-rooms' }, ...WRK.rooms.map(card));
   const head = room ? el('div', { class: 'wr-head' },
     el('h3', {}, room.title), el('p', { class: 'muted' }, `Lab/offline · production HOLD · authority NONE · repo ${room.pin.repo} base ${short(room.pin.base)} tree ${short(room.pin.tree)}`),
     el('p', { class: 'wr-members' }, 'Thành viên: ', room.members.map((m) => `${m.principal} (${m.role})`).join(', ')),
@@ -382,10 +427,42 @@ function renderWorkroom() {
       WRK.stopKey = WRK.stopKey || `stop-${newKey()}`;
       try { await api('POST', `/api/workroom/rooms/${room.room}/stop`, { eventId: WRK.stopKey, reason: 'owner STOP from room panel' }); WRK.stopKey = null; loadRooms(); } catch (err) { fail(err); }
     } }, 'STOP phòng')) : el('p', { class: 'muted' }, 'Chưa có phòng.');
-  const timeline = el('ol', { class: 'wr-timeline', 'data-room': WRK.sel || '' }, ...WRK.events.map((e) => el('li', { class: `wr-ev wr-${e.type.replace('.', '-')}`, 'data-seq': e.seq },
-    el('b', {}, `#${e.seq} ${e.type}`), ' ', el('span', { class: 'muted' }, `${e.producer}${e.taskId ? ` · ${e.taskId}` : ''} · ${e.at}`), el('div', { class: 'wr-sum' }, wrSummary(e)))));
-  const notes = el('div', { class: 'wr-notes' }, el('h4', {}, 'Ghi chú tạm (không bền, không phải quyền)'), ...WRK.notes.map((n) => el('p', { class: 'wr-note muted' }, `${n.from}: ${n.text}`)));
-  box.replaceChildren(list, head, room ? wrSample(room) : null, el('div',{class:'wr-timeline-head'},el('h4', {}, 'Timeline'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE':'đang nối lại'}`)), timeline, notes);
+  // A chat-shaped projection of committed workflow facts and live notes.
+  // Note text never becomes an instruction, an approval, or an execution result.
+  const roles = new Map((room?.members || []).map(m=>[m.principal,m.role]));
+  const badge = (principal, role) => el('div',{class:'wr-chat-sender'}, el('b',{},principal), el('span',{class:'wr-chat-role'},role||roles.get(principal)||(principal==='owner'?'owner':'system')));
+  const timeline = el('ol', { class: 'wr-timeline wr-chat-list', 'data-room': WRK.sel || '' }, ...WRK.events.map((e) => el('li', {
+    class: `wr-ev wr-${e.type.replace('.', '-')} wr-chat-bubble`, 'data-seq': e.seq },
+    badge(e.producer,roles.get(e.producer)), el('div',{class:'wr-chat-meta'}, `#${e.seq} · ${e.type}${e.taskId?' · '+e.taskId:''}`),
+    el('div', { class: 'wr-sum' }, wrSummary(e)),el('small',{class:'muted'},e.at))));
+  const notes = el('div', { class: 'wr-notes wr-chat-notes' },
+    el('h4', {}, 'Trao đổi trực tiếp · ghi chú tạm'),
+    el('p',{class:'muted'},'Chỉ hiển thị lời trao đổi đang nhận được; không bền, không phải quyền và không tự giao việc.'),
+    ...WRK.notes.map((n) => el('article', { class: 'wr-note wr-chat-bubble' },badge(n.from,n.role),el('p',{},n.text),el('small',{class:'muted'},n.at))));
+  const current=room?.room;
+  const focused=document.activeElement?.id==='wr-note-input'&&document.activeElement?.dataset.room===current;
+  const positions=focused?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
+  const composer=current&&!room.stopped?el('form',{class:'wr-note-form',onsubmit:async ev=>{
+    ev.preventDefault();
+    if(WRK.sel!==current||WRK.noteBusy.has(current)||room.stopped)return;
+    const message=(WRK.noteDraft.get(current)||'').trim();
+    if(!message)return;
+    WRK.noteBusy.add(current);WRK.noteError.delete(current);renderWorkroom();
+    try{
+      await api('POST',`/api/workroom/rooms/${encodeURIComponent(current)}/notes`,{text:message});
+      if(WRK.noteDraft.get(current)?.trim()===message) WRK.noteDraft.delete(current);
+    }catch(e){WRK.noteError.set(current,'Chưa xác nhận ghi chú. Không tự gửi lại.');}
+    finally{WRK.noteBusy.delete(current);if(tab==='workroom'&&WRK.sel===current)renderWorkroom();}
+  }},
+  el('label',{for:'wr-note-input'},'Ghi chú của mày'),
+  el('textarea',{id:'wr-note-input','data-room':current,maxlength:500,rows:2,placeholder:'Trao đổi trong phòng, không phải lệnh thực thi',oninput:ev=>WRK.noteDraft.set(current,ev.target.value)},WRK.noteDraft.get(current)||''),
+  el('button',{type:'submit',disabled:WRK.noteBusy.has(current)||WRK.connection!=='live'||WRK.held||S.paused},WRK.noteBusy.has(current)?'Đang gửi…':'Gửi ghi chú'),
+  WRK.noteError.has(current)?el('p',{class:'err',role:'status'},WRK.noteError.get(current)):null):null;
+  const chat=el('section',{class:'wr-chat-panel'},el('div',{class:'wr-timeline-head'},el('h3',{},'Phòng chat công việc'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE đang kết nối':'đang nối lại'}`)),
+    el('p',{class:'muted'},'Các mốc có số thứ tự là sự kiện đã commit. Chỉ chúng phản ánh trạng thái công việc.'),
+    timeline,notes,composer);
+  box.replaceChildren(list, head, chat, wrEvidence(), room ? wrSample(room) : null);
+  if(focused){const input=$('#wr-note-input');input?.focus();if(positions&&input)input.setSelectionRange(...positions);}
 }
 
 // ---------- Khung ----------
@@ -427,6 +504,7 @@ function connect() {
   es.addEventListener('paused', (e) => { S.paused = JSON.parse(e.data).paused; render(); });
   es.addEventListener('journal', (e) => { journalEvents.push(JSON.parse(e.data)); if (tab === 'journal') renderJournal(); });
   es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
+  es.addEventListener('workroom-evidence', () => refreshEvidence().catch(() => {}));
   es.addEventListener('workroom', () => loadRooms().catch(() => {})); // WR0: chỉ cập nhật tóm tắt phòng; timeline đến từ luồng của phòng
 }
 async function load() { S = await api('GET', '/api/state'); render(); if (S.workroom) loadRooms().catch(() => {}); }

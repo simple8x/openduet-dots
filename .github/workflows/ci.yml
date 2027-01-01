@@ -71,3 +71,8 @@ jobs:
           OD_REQUIRE_BROWSER: '1'
           OD_BROWSER_MAX_STEPS: '50'   # thử nghiệm CI, không phải mặc định
           OD_BROWSER_WALL_MS: '60000'  # thử nghiệm CI, không phải mặc định
+
+      - name: WR4/WR5/WR8 evidence, chat and overview (required browser)
+        run: node --test --test-concurrency=1 test/wr4-evidence-browser.test.js test/wr5-room-chat-browser.test.js test/wr8-room-overview-browser.test.js
+        env:
+          OD_REQUIRE_BROWSER: '1'
