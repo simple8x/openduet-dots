@@ -401,6 +401,8 @@ function wrEvidence() {
 function renderWorkroom() {
   const box = $('#tab-workroom');
   if (!S?.workroom) { box.replaceChildren(); return; }
+  const activeRoomCard=document.activeElement?.closest('.wr-room');
+  const focusedRoom=activeRoomCard&&box.contains(activeRoomCard)?activeRoomCard.dataset.room:null;
   const readable=r=>!!r.pin&&Array.isArray(r.members);
   const room = WRK.rooms.find((r) => r.room === WRK.sel && readable(r));
   // Owner-only room cards project committed summaries, not the raw note text
@@ -463,6 +465,7 @@ function renderWorkroom() {
     timeline,notes,composer);
   box.replaceChildren(list, head, chat, wrEvidence(), room ? wrSample(room) : null);
   if(focused){const input=$('#wr-note-input');input?.focus();if(positions&&input)input.setSelectionRange(...positions);}
+  else if(focusedRoom){const card=[...box.querySelectorAll('.wr-room')].find(b=>b.dataset.room===focusedRoom);if(card&&!card.disabled)card.focus({preventScroll:true});}
 }
 
 // ---------- Khung ----------
