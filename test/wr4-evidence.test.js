@@ -64,6 +64,25 @@ test('owner reads retained reviewed document independently of CI snapshot, witho
   first=await get();const p=first.reviewedProposal;assert.equal(first.status,'MISSING');assert.equal(p.status,'REVIEWED_PROPOSAL');assert.equal(p.authority,'NONE');assert.equal(p.review.authentication,'CALLER_ASSERTION_ONLY');assert.equal(p.source.writerSha256,hash(w));assert.equal(p.source.verdictSha256,hash(v));assert.equal(p.artifact.sha256,hash(p.artifact.text));assert.match(p.artifact.text,/Node 22: 601 passed, 16 skipped, 0 failed/);assert.doesNotMatch(p.artifact.text,/RAW (?:WRITER|REVIEWER)/);assert.deepEqual((await get()).reviewedProposal,p);
   const denied=await s.req('GET','/api/workroom/evidence',undefined,{cookie:null});assert.notEqual(denied.status,200);assert.equal(denied.json?.reviewedProposal,undefined);assert.notEqual((await s.req('POST','/api/workroom/evidence',p)).status,200);
   fs.writeFileSync(names[0],canonical({note:'changed data',evidence:f}));const bad=(await get()).reviewedProposal;assert.equal(bad.status,'HOLD_INVALID');assert.equal(bad.artifact,undefined);
-  fs.writeFileSync(names[0],w);assert.deepEqual((await get()).reviewedProposal,p);assert.equal((await s.req('GET','/api/workroom/rooms')).json.rooms.length,0);
+  fs.writeFileSync(names[0],w);assert.deepEqual((await get()).reviewedProposal,p);
+  const {importReviewedPair}=await import('../scripts/workroom-reviewed-import.mjs');
+  const dir=path.dirname(names[0]);
+  const imported=importReviewedPair(...names,dir);
+  assert.equal(imported.artifactSha256,p.artifact.sha256);
+  for(const name of names)fs.unlinkSync(name);
+  assert.deepEqual((await get()).reviewedProposal,p);
+  assert.deepEqual((await get()).reviewedProposal,p);
+  [w,v,o].forEach((b,i)=>fs.writeFileSync(names[i],b,{mode:0o600}));
+  const opted=importReviewedPair(...names,dir,{authoredText:true});
+  const authored=(await get()).reviewedProposal;
+  assert.equal(authored.authoredDraft.text,'RAW WRITER PROSE');
+  assert.equal(authored.authoredDraft.sha256,hash('RAW WRITER PROSE'));
+  assert.equal(opted.authoredDraftSha256,authored.authoredDraft.sha256);
+  assert.deepEqual((await get()).reviewedProposal,authored);
+  fs.writeFileSync(path.join(dir,'workroom-reviewed-bundle.json'),'{}\n');
+  assert.equal((await get()).reviewedProposal.status,'HOLD_INVALID');
+  assert.equal((await get()).reviewedProposal.artifact,undefined);
+  assert.equal((await get()).reviewedProposal.authoredDraft,undefined);
+  assert.equal((await s.req('GET','/api/workroom/rooms')).json.rooms.length,0);
  }finally{await s.kill();}
 });

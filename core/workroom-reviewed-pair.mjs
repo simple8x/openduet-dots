@@ -57,8 +57,47 @@ function readBounded(file, limit) {
     return b.subarray(0,n);
   } finally {closeSync(fd);}
 }
+const BUNDLE_SCHEMA='workroom.reviewed-public-pair-bundle.v1';
+const AUTHORED_BUNDLE_SCHEMA='workroom.reviewed-public-pair-bundle.v2';
+export const REVIEWED_BUNDLE_NAME='workroom-reviewed-bundle.json';
+const MAX_BUNDLE=32768+1024;
+function decodePart(encoded,limit) {
+  if(typeof encoded!=='string'||!encoded.length||encoded.length>4*Math.ceil(limit/3))throw Error('INVALID_BYTES');
+  const b=Buffer.from(encoded,'base64');
+  if(!b.length||b.length>limit||b.toString('base64')!==encoded)throw Error('INVALID_BYTES');
+  return b;
+}
+export function readReviewedBundle(bytes) {
+  try {
+    const b=parse(bytes,MAX_BUNDLE);
+    const keys=['schema','writerBase64','verdictBase64','factsBase64'];
+    const authored=b?.schema===AUTHORED_BUNDLE_SCHEMA&&exact(b,[...keys,'bodyMode'])&&b.bodyMode==='EXACT_REVIEWED_NOTE';
+    if(!authored&&(!exact(b,keys)||b.schema!==BUNDLE_SCHEMA))throw Error('INVALID_INPUT');
+    const writer=decodePart(b.writerBase64,16384);
+    const result=reviewedPair(writer,decodePart(b.verdictBase64,4096),parse(decodePart(b.factsBase64,4096),4096));
+    // Only explicitly opted-in, already validated exact caller-reviewed note bytes.
+    // This is not an authenticated review or evidence that the prose is factual.
+    if(!authored||result.status!=='REVIEWED_PROPOSAL')return result;
+    const note=parse(writer,16384).note;
+    const sha256=H(note);
+    if(sha256!==result.source.noteSha256)throw Error('INVALID_INPUT');
+    return {...result,authoredDraft:{format:'text/plain',text:note,sha256,authentication:'CALLER_ASSERTION_ONLY'}};
+  } catch {return hold('INVALID_INPUT');}
+}
+// Explicitly supplied local inputs only; preserve original canonical bytes.
+export function prepareReviewedBundle(writer,verdict,facts,{authoredText=false}={}) {
+  if(typeof authoredText!=='boolean')throw Error('invalid authored-text option');
+  const w=readBounded(writer,16384),v=readBounded(verdict,4096),f=readBounded(facts,4096);
+  const bytes=canonical({schema:authoredText?AUTHORED_BUNDLE_SCHEMA:BUNDLE_SCHEMA,...(authoredText?{bodyMode:'EXACT_REVIEWED_NOTE'}:{}),writerBase64:w.toString('base64'),verdictBase64:v.toString('base64'),factsBase64:f.toString('base64')});
+  const result=readReviewedBundle(bytes);
+  if(result.status!=='REVIEWED_PROPOSAL'||result.authority!=='NONE')throw Error('invalid reviewed document inputs');
+  return {bytes,result};
+}
 // Read-only operator staging files, never a task result or authority.
 export function readReviewedPairDirectory(dir) {
+  // A present bundle is one generation. Never hide a bad bundle behind legacy files.
+  try {return readReviewedBundle(readBounded(join(dir,REVIEWED_BUNDLE_NAME),MAX_BUNDLE));}
+  catch(e){if(e?.code!=='ENOENT')return hold('INVALID_INPUT');}
   try {
     return reviewedPair(
       readBounded(join(dir,'workroom-reviewed-writer.json'),16384),

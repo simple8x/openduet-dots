@@ -413,11 +413,17 @@ function wrReviewedProposal(){
     p?.status==='REVIEWED_PROPOSAL'&&p.schema==='workroom.reviewed-public-pair.v1'&&p.authority==='NONE'&&p.review?.authentication==='CALLER_ASSERTION_ONLY'&&typeof p.artifact?.text==='string'&&typeof p.artifact.sha256==='string'&&/^[a-f0-9]{64}$/.test(p.artifact.sha256)?'available':'unknown';
   if(status!=='available')return el('section',{class:'wr-head','data-wr-reviewed-doc':status},heading,
     el('p',{class:'muted'},status==='missing'?'Chưa có đủ file do người vận hành nhập. Tải lại để đọc.':status==='hold'?'HOLD · Dữ liệu tài liệu chưa hợp lệ.':'UNKNOWN · Chưa đọc được dữ liệu tài liệu mới.'));
+  const d=p.authoredDraft;
+  const authored=d?.format==='text/plain'&&d.authentication==='CALLER_ASSERTION_ONLY'&&typeof d.text==='string'&&d.text.length>0&&d.text.length<=280&&typeof d.sha256==='string'&&/^[a-f0-9]{64}$/.test(d.sha256)&&d.sha256===p.source?.noteSha256
+    ? el('section',{'data-wr-authored-draft':'available'},el('h4',{},'Nguyên văn writer · bản nháp'),
+        el('p',{class:'muted'},'Caller-asserted review; nội dung chưa được xác thực độc lập. Không phải task hoàn thành hay quyền thực thi.'),
+        el('pre',{style:'white-space:pre-wrap;overflow-wrap:anywhere'},d.text),
+        el('p',{class:'muted'},'Body SHA-256 '+d.sha256)) : null;
   return el('section',{class:'wr-head','data-wr-reviewed-doc':'available'},heading,
     el('p',{class:'muted'},'REVIEWED_PROPOSAL · authority NONE · không phải task hoàn thành hay phê duyệt production.'),
     el('pre',{style:'white-space:pre-wrap;overflow-wrap:anywhere'},p.artifact.text),
     el('p',{class:'muted'},'Artifact SHA-256 '+p.artifact.sha256+' · '+p.review.authentication),
-    el('p',{class:'muted'},'Nguồn do người vận hành nhập, chưa xác thực danh tính reviewer. Tải lại để đọc file mới.'));
+    el('p',{class:'muted'},'Nguồn do người vận hành nhập, chưa xác thực danh tính reviewer. Tải lại để đọc file mới.'),authored);
 }
 // Owner-only advisory projection of committed plans; no lock, dispatch or execution.
 function wrOwnershipPanel(){

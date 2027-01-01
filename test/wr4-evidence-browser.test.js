@@ -55,5 +55,15 @@ test('reviewed document is visible without CI snapshot and reload refuses stale 
   await page.reload();await openPanel();await panel.waitFor();assert.equal(await panel.locator('pre').textContent(),txt);
   fs.writeFileSync(names[0],canonical({note:'changed data',evidence:f}));await page.reload();await openPanel();await page.locator('[data-wr-reviewed-doc="hold"]').waitFor();assert.equal(await page.locator('[data-wr-reviewed-doc] pre').count(),0);
   console.log('WR17_REVIEWED_DOC_BROWSER_PASS ci_missing=true reload_identical=true pending_unknown=true bad_inputs_hold=true');
+  // Explicit opt-in. The exact reviewed writer wording is separate literal text.
+  fs.writeFileSync(names[0],w,{mode:0o600});
+  const {importReviewedPair}=await import('../scripts/workroom-reviewed-import.mjs');
+  const r=importReviewedPair(...names,path.dirname(names[0]),{authoredText:true});
+  await page.reload();await openPanel();const body=page.locator('[data-wr-authored-draft="available"]');await body.waitFor();
+  const authoredText=await body.locator('pre').textContent();
+  assert.equal(authoredText,'RAW WRITER <b>not rendered</b>');assert.equal(hash(authoredText),r.authoredDraftSha256);assert.equal(await body.locator('b').count(),0);
+  assert.ok((await body.innerText()).includes(r.authoredDraftSha256));
+  await page.reload();await openPanel();await body.waitFor();assert.equal(await body.locator('pre').textContent(),authoredText);
+  console.log('WR19_AUTHORED_DRAFT_BODY_PASS exact_text=true literal_markup=true reload_identical=true');
  }finally{if(browser)await browser.close();if(s)await s.kill();}
 });
