@@ -36,3 +36,24 @@ test('imported evidence appears in actual Workroom UI without reload',{skip,time
    if(process.env.WR4_SCREENSHOT)await page.screenshot({path:process.env.WR4_SCREENSHOT,fullPage:true});
  } finally {if(browser)await browser.close();if(s)await s.kill();}
 });
+
+test('reviewed document is visible without CI snapshot and reload refuses stale invalid inputs',{skip,timeout:60000},async()=>{
+ if(unavailable)throw Error(String(unavailable)); let s,browser;
+ try{
+  s=await W.labServer();const {createHash}=require('node:crypto'),path=require('node:path');const hash=x=>createHash('sha256').update(x).digest('hex');const sort=x=>Array.isArray(x)?x.map(sort):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,sort(x[k])])):x;const canonical=x=>Buffer.from(JSON.stringify(sort(x))+'\n');
+  const f={sha:'9b43cebc1b38a3364296d9841d1d6e2af6d9f131',ci_run:53109622335,ci_success:5,ci_jobs:5,browser_pass:7,browser_fail:0,node22_pass:601,node22_skip:16,node22_fail:0,scope:'staging only; native writer NOT_VERIFIED; production HOLD'};
+  const w=canonical({note:'RAW WRITER <b>not rendered</b>',evidence:f}),v=canonical({artifact_sha256:hash(w),reason:'RAW REVIEWER',verdict:'ACCEPT'}),o=canonical({repo:'simple8x/openduet-dots',facts:f});
+  const names=['workroom-reviewed-writer.json','workroom-reviewed-verdict.json','workroom-reviewed-facts.json'].map(n=>path.join(s.dir,'data',n));
+  browser=await pw.chromium.launch({executablePath:exe,args:['--no-sandbox','--disable-gpu']});const page=await browser.newPage();page.setDefaultTimeout(12000);
+  const openPanel=async()=>{await page.waitForSelector('#app:not([hidden])');await page.click('#nav-workroom');};
+  await page.goto('http://127.0.0.1:'+s.port+'/');await page.fill('#pin',PIN);await page.click('#login-form button');await openPanel();
+  await page.locator('[data-wr-reviewed-doc="missing"]').waitFor();assert.equal(await page.locator('[data-wr-reviewed-doc] pre').count(),0);
+  [w,v,o].forEach((b,i)=>fs.writeFileSync(names[i],b,{mode:0o600}));await page.reload();await openPanel();const panel=page.locator('[data-wr-reviewed-doc="available"]');await panel.waitFor();
+  const api=await s.req('GET','/api/workroom/evidence');assert.equal(api.json.status,'MISSING');const p=api.json.reviewedProposal;assert.equal(p.status,'REVIEWED_PROPOSAL');const txt=await panel.locator('pre').textContent();assert.equal(txt,p.artifact.text);assert.equal(hash(txt),p.artifact.sha256);assert.ok((await panel.innerText()).includes('authority NONE'));assert.doesNotMatch(await panel.innerText(),/RAW WRITER|RAW REVIEWER/);assert.equal(await panel.locator('b').count(),0);
+  let release;const gate=new Promise(r=>{release=r;});const url='**/api/workroom/evidence';const hold=async route=>{await gate;await route.continue();};await page.route(url,hold);const requested=page.waitForRequest(r=>r.url().endsWith('/api/workroom/evidence'));
+  try{await W.setupRoom(s,{title:'Reviewed doc refresh fixture'});await requested;await page.locator('[data-wr-reviewed-doc="unknown"]').waitFor();assert.equal(await page.locator('[data-wr-reviewed-doc] pre').count(),0);}finally{release();await page.unrouteAll({behavior:'wait'});}await panel.waitFor();assert.equal(await panel.locator('pre').textContent(),txt);
+  await page.reload();await openPanel();await panel.waitFor();assert.equal(await panel.locator('pre').textContent(),txt);
+  fs.writeFileSync(names[0],canonical({note:'changed data',evidence:f}));await page.reload();await openPanel();await page.locator('[data-wr-reviewed-doc="hold"]').waitFor();assert.equal(await page.locator('[data-wr-reviewed-doc] pre').count(),0);
+  console.log('WR17_REVIEWED_DOC_BROWSER_PASS ci_missing=true reload_identical=true pending_unknown=true bad_inputs_hold=true');
+ }finally{if(browser)await browser.close();if(s)await s.kill();}
+});

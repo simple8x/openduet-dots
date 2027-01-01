@@ -291,13 +291,16 @@ function renderSettings() {
 // ---------- WR0 Workroom (lab, chỉ hiện khi server bật OPENDUET_WORKROOM=lab) ----------
 // Timeline = sự kiện workflow có kiểu, đã commit (đọc từ luồng của phòng, phát lại theo Last-Event-ID). Ghi chú tạm
 // (progress/chat) tách riêng, không bền, không phải quyền. WR1: owner gửi một yêu cầu mẫu offline đã được planner arm; không cấp quyền, không gọi model hay push.
-const WRK = { evidence: null, evidenceGeneration: 0, roomsGeneration: 0, roomsAvailable: false, rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map(), noteDraft: new Map(), noteBusy: new Set(), noteError: new Map() };
+const WRK = { evidence: null, evidenceGeneration: 0, evidenceLoading: false, roomsGeneration: 0, roomsAvailable: false, rooms: [], sel: null, events: [], notes: [], es: null, stopKey: null, connection: 'connecting', replayHead: 0, held: false, sampleBusy: new Set(), sampleAccepted: new Set(), sampleError: new Map(), noteDraft: new Map(), noteBusy: new Set(), noteError: new Map() };
 async function refreshEvidence() {
   if (!S?.workroom) return;
   const gen=++WRK.evidenceGeneration;
+  WRK.evidenceLoading=true;
+  if(tab==='workroom')renderWorkroom();
   const result=await api('GET','/api/workroom/evidence').catch(()=>null);
   if(gen!==WRK.evidenceGeneration) return;
   WRK.evidence=result;
+  WRK.evidenceLoading=false;
   if(tab==='workroom') renderWorkroom();
 }
 async function loadRooms() {
@@ -402,6 +405,20 @@ function wrEvidence() {
     el('ul',{},...c.jobs.map(j=>el('li',{},j.name+': '+j.outcome+' · log SHA-256 '+j.logSha256))),
     el('p',{class:'muted'},'Snapshot SHA-256 '+r.snapshotSha256+' · authority NONE'));
 }
+// Separate read-only proposal; a CI snapshot is not required.
+function wrReviewedProposal(){
+  const p=WRK.evidence?.reviewedProposal, heading=el('h3',{},'Tài liệu đã review · bản nháp chỉ đọc');
+  const status=WRK.evidenceLoading||!WRK.evidence?'unknown':
+    p?.status==='MISSING'?'missing':p?.status==='HOLD_INVALID'?'hold':
+    p?.status==='REVIEWED_PROPOSAL'&&p.schema==='workroom.reviewed-public-pair.v1'&&p.authority==='NONE'&&p.review?.authentication==='CALLER_ASSERTION_ONLY'&&typeof p.artifact?.text==='string'&&typeof p.artifact.sha256==='string'&&/^[a-f0-9]{64}$/.test(p.artifact.sha256)?'available':'unknown';
+  if(status!=='available')return el('section',{class:'wr-head','data-wr-reviewed-doc':status},heading,
+    el('p',{class:'muted'},status==='missing'?'Chưa có đủ file do người vận hành nhập. Tải lại để đọc.':status==='hold'?'HOLD · Dữ liệu tài liệu chưa hợp lệ.':'UNKNOWN · Chưa đọc được dữ liệu tài liệu mới.'));
+  return el('section',{class:'wr-head','data-wr-reviewed-doc':'available'},heading,
+    el('p',{class:'muted'},'REVIEWED_PROPOSAL · authority NONE · không phải task hoàn thành hay phê duyệt production.'),
+    el('pre',{style:'white-space:pre-wrap;overflow-wrap:anywhere'},p.artifact.text),
+    el('p',{class:'muted'},'Artifact SHA-256 '+p.artifact.sha256+' · '+p.review.authentication),
+    el('p',{class:'muted'},'Nguồn do người vận hành nhập, chưa xác thực danh tính reviewer. Tải lại để đọc file mới.'));
+}
 // Owner-only advisory projection of committed plans; no lock, dispatch or execution.
 function wrOwnershipPanel(){
   const heading=el('h3',{},'Phân công và file dự kiến');
@@ -497,7 +514,7 @@ function renderWorkroom() {
   const chat=el('section',{class:'wr-chat-panel'},el('div',{class:'wr-timeline-head'},el('h3',{},'Phòng chat công việc'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE đang kết nối':'đang nối lại'}`)),
     el('p',{class:'muted'},'Các mốc có số thứ tự là sự kiện đã commit. Chỉ chúng phản ánh trạng thái công việc.'),
     timeline,notes,composer);
-  box.replaceChildren(list, wrOwnershipPanel(), head, chat, wrEvidence(), room ? wrSample(room) : null);
+  box.replaceChildren(list, wrOwnershipPanel(), head, chat, wrEvidence(), wrReviewedProposal(), room ? wrSample(room) : null);
   if(focused){const input=$('#wr-note-input');input?.focus();if(positions&&input)input.setSelectionRange(...positions);}
   else if(focusedRoom){const card=[...box.querySelectorAll('.wr-room')].find(b=>b.dataset.room===focusedRoom);if(card&&!card.disabled)card.focus({preventScroll:true});}
 }
