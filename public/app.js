@@ -440,10 +440,11 @@ function renderWorkroom() {
   const room = WRK.rooms.find((r) => r.room === WRK.sel && readable(r));
   // Owner-only room cards project committed summaries, not the raw note text
   // or an estimate of agents actually running. Unresolved does not mean active.
+  const available=WRK.roomsAvailable&&es?.readyState===EventSource.OPEN;
   const card = (r) => {
     const held=Boolean(r.hold||r.latched||(r.quarantined||[]).length||!readable(r));
-    const valid=!held&&Number.isSafeInteger(r.head?.seq)&&r.head.seq>=0&&Array.isArray(r.tasks);
-    const state=held?'HOLD':r.stopped?'STOP':'MỞ';
+    const valid=available&&!held&&Number.isSafeInteger(r.head?.seq)&&r.head.seq>=0&&Array.isArray(r.tasks);
+    const state=!available?'UNKNOWN':held?'HOLD':r.stopped?'STOP':'MỞ';
     const count=valid?`${r.head.seq} sự kiện · ${r.tasks.filter(t=>!t.outcome).length}/${r.tasks.length} việc chưa kết luận`:'Số liệu UNKNOWN';
     return el('button',{class:`wr-room${r.room===WRK.sel?' on':''}`,'data-room':r.room,'aria-pressed':String(r.room===WRK.sel),disabled:!readable(r),onclick:()=>selectRoom(r.room)},
       el('strong',{class:'wr-room-title'},r.title||r.room),

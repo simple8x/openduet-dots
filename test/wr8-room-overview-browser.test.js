@@ -90,14 +90,34 @@ test('owner sees possible overlapping planned files across rooms, not locks or l
   await page.locator(`.wr-room[data-room="${B.room}"]`).getByText('STOP',{exact:true}).waitFor();await panel.getByText('Chưa thấy file giao trùng trong các việc chưa kết luận.',{exact:true}).waitFor();assert.equal(await overlap.count(),0);
   // A real owner-list fetch failure must not claim that there is no overlap.
   await page.route('**/api/workroom/rooms',route=>route.abort());
+  const failedOwner=page.waitForEvent('requestfailed',r=>r.url().endsWith('/api/workroom/rooms'));
   assert.equal((await W.api(s,null,'POST',`/api/workroom/rooms/${C.room}/stop`,{eventId:W.eid('stop'),reason:'WR13 fetch failure'})).status,201);
-  await page.locator('[data-wr-ownership="unknown"]').waitFor();
+  await Promise.all([failedOwner,page.locator('[data-wr-ownership="unknown"]').waitFor()]);
+  const cCard=page.locator(`.wr-room[data-room="${C.room}"]`);
+  assert.equal(await cCard.locator('.wr-room-state').getAttribute('data-state'),'UNKNOWN');
+  assert.equal(await cCard.locator('.wr-room-meta').innerText(),'Số liệu UNKNOWN');
+  assert.equal(await cCard.isEnabled(),true,'cached room navigation remains available');
+  assert.equal(await page.locator('.wr-room-state[data-state="UNKNOWN"]').count(),await page.locator('.wr-room').count());
+  await page.unrouteAll({behavior:'wait'});
+  const D=await W.setupRoom(s,{title:'Recovery room'});
+  await page.locator(`.wr-room[data-room="${D.room}"]`).waitFor();
+  await cCard.locator('.wr-room-state[data-state="STOP"]').waitFor();
+  assert.match(await cCard.locator('.wr-room-meta').innerText(),/3 sự kiện · 1\/1 việc chưa kết luận/);
   const offline=await browser.newPage();offline.setDefaultTimeout(10000);
   await offline.route('**/api/events', route=>route.abort());
   const ownerResponse=offline.waitForResponse(r=>r.url().endsWith('/api/workroom/rooms')&&r.request().method()==='GET'&&r.status()===200);const globalRequest=offline.waitForRequest(r=>r.url().endsWith('/api/events'));
   await offline.goto('http://127.0.0.1:'+s.port+'/');await offline.fill('#pin',PIN);await offline.click('#login-form button');await offline.waitForSelector('#app:not([hidden])');await offline.click('#nav-workroom');
   await Promise.all([ownerResponse,globalRequest]);
-  await offline.locator('[data-wr-ownership="unknown"]').waitFor();assert.equal(await offline.locator('[data-wr-ownership="ready"]').count(),0,'owner GET cannot mark availability while global SSE is disconnected');await offline.close();
+  await offline.locator('[data-wr-ownership="unknown"]').waitFor();assert.equal(await offline.locator('[data-wr-ownership="ready"]').count(),0,'owner GET cannot mark availability while global SSE is disconnected');
+  await offline.close();
+  // Stop only the disposable fixture server after the cards are loaded.
+  // Chromium's offline emulation can leave an existing SSE socket open.
+  await s.kill();s=null;
+  await page.locator('[data-wr-ownership="unknown"]').waitFor();
+  assert.equal(await page.locator('.wr-room').count(),4);
+  assert.equal(await page.locator('.wr-room-state[data-state="UNKNOWN"]').count(),4);
+  assert.ok((await page.locator('.wr-room-meta').allInnerTexts()).every(t=>t==='Số liệu UNKNOWN'));
+  console.log('WR15_UNKNOWN_CARDS_PASS fetch_failure=true disconnected=true recovery=true navigation_preserved=true');
   console.log('WR13_OWNERSHIP_PASS same_repo_overlap=true distinct_repo_isolated=true duplicate_not_counted=true participant_unchanged=true stop_clears=true failed_fetch_unknown=true disconnected_unknown=true');
  }finally{if(browser)await browser.close();if(s)await s.kill();}
 });
