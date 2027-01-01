@@ -306,7 +306,7 @@ async function loadRooms() {
   WRK.roomsAvailable=false;
   if(tab==='workroom') renderWorkroom();
   let result;
-  try { await refreshEvidence(); result=await api('GET', '/api/workroom/rooms'); }
+  try { void refreshEvidence().catch(()=>{}); result=await api('GET', '/api/workroom/rooms'); }
   catch(err) { if(gen===WRK.roomsGeneration&&tab==='workroom')renderWorkroom(); throw err; }
   if(gen!==WRK.roomsGeneration) return;
   if(!Array.isArray(result?.rooms))return;

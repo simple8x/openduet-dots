@@ -69,8 +69,19 @@ test('owner sees possible overlapping planned files across rooms, not locks or l
   assert.equal((await W.api(s,A.tokens.plan,'POST',`/api/workroom/rooms/${A.room}/events`,a)).status,201);
   assert.equal((await W.api(s,C.tokens.plan,'POST',`/api/workroom/rooms/${C.room}/events`,c)).status,201);
   await panel.locator('[data-wr-owned-task="owner-a"]').waitFor();await panel.locator('[data-wr-owned-task="owner-c"]').waitFor();assert.equal(await overlap.count(),0,'different repository does not collide');
-  assert.equal((await W.api(s,B.tokens.plan,'POST',`/api/workroom/rooms/${B.room}/events`,b)).status,201);
-  await overlap.waitFor();let msg=await overlap.innerText();assert.match(msg,/owner-a/);assert.match(msg,/owner-b/);assert.doesNotMatch(msg,/owner-c/);assert.match(await panel.locator('[data-wr-owned-task="owner-a"]').innerText(),/Goal A.*writer wri.*assigned/);
+  // A stalled, unrelated evidence GET must not delay the committed owner list.
+  let releaseEvidence, heldEvidence=0;
+  const gate=new Promise(resolve=>{releaseEvidence=resolve;});
+  const evidenceURL='**/api/workroom/evidence';
+  const holdEvidence=async route=>{heldEvidence++;await gate;await route.continue();};
+  await page.route(evidenceURL,holdEvidence);
+  const intercepted=page.waitForRequest(r=>r.url().endsWith('/api/workroom/evidence'),{timeout:5000});
+  try {
+    assert.equal((await W.api(s,B.tokens.plan,'POST',`/api/workroom/rooms/${B.room}/events`,b)).status,201);
+    await intercepted;await overlap.waitFor({timeout:5000});assert.ok(heldEvidence>0,'evidence is still held while overlap renders');
+    console.log('WR14_INDEPENDENT_ROOMS_PASS evidence_pending=true');
+  } finally {releaseEvidence();await page.unrouteAll({behavior:'wait'});}
+  let msg=await overlap.innerText();assert.match(msg,/owner-a/);assert.match(msg,/owner-b/);assert.doesNotMatch(msg,/owner-c/);assert.match(await panel.locator('[data-wr-owned-task="owner-a"]').innerText(),/Goal A.*writer wri.*assigned/);
   assert.equal((await W.api(s,B.tokens.plan,'POST',`/api/workroom/rooms/${B.room}/events`,b)).status,200);assert.equal(await overlap.count(),1);
   const list=await W.api(s,null,'GET','/api/workroom/rooms');assert.equal(list.status,200);assert.equal(list.json.rooms.find(r=>r.room===A.room).tasks[0].plannedFile,W.CONTRACT.file);
   const participant=await W.api(s,A.tokens.wri,'GET',`/api/workroom/rooms/${A.room}`);assert.equal(participant.status,200);assert.equal(participant.json.room.tasks[0].plannedFile,undefined);
