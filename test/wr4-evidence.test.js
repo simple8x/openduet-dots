@@ -48,3 +48,22 @@ test('v2 records independent failures and scope; v1 never silently adopts new fi
  for(const invalid of ['',{},'\ninvalid', 'a'.repeat(121)])assert.throws(()=>validate({...v2,handoff:{...v2.handoff,checkedScope:invalid}}));
  assert.throws(()=>validate({...v2,schema:'workroom.evidence.v3'}));
 });
+test('owner reads retained reviewed document independently of CI snapshot, without writing or completing tasks',{skip:W.LAB_SKIP,timeout:30000},async()=>{
+ const s=await W.labServer();
+ try{
+  const {createHash}=require('node:crypto');const hash=x=>createHash('sha256').update(x).digest('hex');
+  const sort=x=>Array.isArray(x)?x.map(sort):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,sort(x[k])])):x;
+  const canonical=x=>Buffer.from(JSON.stringify(sort(x))+'\n');
+  const f={sha:'9b43cebc1b38a3364296d9841d1d6e2af6d9f131',ci_run:53109622335,ci_success:5,ci_jobs:5,browser_pass:7,browser_fail:0,node22_pass:601,node22_skip:16,node22_fail:0,scope:'staging only; native writer NOT_VERIFIED; production HOLD'};
+  const w=canonical({note:'RAW WRITER PROSE',evidence:f}),v=canonical({artifact_sha256:hash(w),reason:'RAW REVIEWER PROSE',verdict:'ACCEPT'}),o=canonical({repo:'simple8x/openduet-dots',facts:f});
+  const names=['workroom-reviewed-writer.json','workroom-reviewed-verdict.json','workroom-reviewed-facts.json'].map(n=>path.join(s.dir,'data',n));
+  const get=async()=>(await s.req('GET','/api/workroom/evidence')).json;
+  let first=await get();assert.equal(first.status,'MISSING');assert.equal(first.reviewedProposal.status,'MISSING');assert.equal(first.reviewedProposal.authority,'NONE');
+  fs.writeFileSync(names[0],w,{mode:0o600});assert.equal((await get()).reviewedProposal.status,'MISSING');
+  fs.writeFileSync(names[1],v,{mode:0o600});fs.writeFileSync(names[2],o,{mode:0o600});
+  first=await get();const p=first.reviewedProposal;assert.equal(first.status,'MISSING');assert.equal(p.status,'REVIEWED_PROPOSAL');assert.equal(p.authority,'NONE');assert.equal(p.review.authentication,'CALLER_ASSERTION_ONLY');assert.equal(p.source.writerSha256,hash(w));assert.equal(p.source.verdictSha256,hash(v));assert.equal(p.artifact.sha256,hash(p.artifact.text));assert.match(p.artifact.text,/Node 22: 601 passed, 16 skipped, 0 failed/);assert.doesNotMatch(p.artifact.text,/RAW (?:WRITER|REVIEWER)/);assert.deepEqual((await get()).reviewedProposal,p);
+  const denied=await s.req('GET','/api/workroom/evidence',undefined,{cookie:null});assert.notEqual(denied.status,200);assert.equal(denied.json?.reviewedProposal,undefined);assert.notEqual((await s.req('POST','/api/workroom/evidence',p)).status,200);
+  fs.writeFileSync(names[0],canonical({note:'changed data',evidence:f}));const bad=(await get()).reviewedProposal;assert.equal(bad.status,'HOLD_INVALID');assert.equal(bad.artifact,undefined);
+  fs.writeFileSync(names[0],w);assert.deepEqual((await get()).reviewedProposal,p);assert.equal((await s.req('GET','/api/workroom/rooms')).json.rooms.length,0);
+ }finally{await s.kill();}
+});

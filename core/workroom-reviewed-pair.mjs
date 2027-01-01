@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { openSync, readSync, closeSync, fstatSync, constants } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 
 // Data-only conversion of two externally obtained release-note records.
 // The supplied operator facts and model attribution are caller assertions.
@@ -55,6 +56,17 @@ function readBounded(file, limit) {
     if(n!==st.size || n>limit) throw Error('INVALID_BYTES');
     return b.subarray(0,n);
   } finally {closeSync(fd);}
+}
+// Read-only operator staging files, never a task result or authority.
+export function readReviewedPairDirectory(dir) {
+  try {
+    return reviewedPair(
+      readBounded(join(dir,'workroom-reviewed-writer.json'),16384),
+      readBounded(join(dir,'workroom-reviewed-verdict.json'),4096),
+      parse(readBounded(join(dir,'workroom-reviewed-facts.json'),4096),4096));
+  } catch(e) {
+    return e?.code==='ENOENT'?{schema:SCHEMA,status:'MISSING',authority:'NONE',reason:'OPERATOR_INPUT_MISSING'}:hold('INVALID_INPUT');
+  }
 }
 function cli(args) {
   let r;

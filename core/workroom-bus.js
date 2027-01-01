@@ -332,7 +332,9 @@ class WorkroomBus {
     try {
       if (pathname === '/api/workroom/evidence') {
         if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
-        sendJson(res, 200, require('./workroom-evidence').readSnapshot(this.d.dataDir)); return true;
+        const {readReviewedPairDirectory}=await import('./workroom-reviewed-pair.mjs');
+        const evidence=require('./workroom-evidence').readSnapshot(this.d.dataDir);
+        sendJson(res,200,{...evidence,reviewedProposal:readReviewedPairDirectory(this.d.dataDir)}); return true;
       }
       if (pathname === '/api/workroom/metrics') {
         if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
