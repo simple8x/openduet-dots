@@ -3,7 +3,11 @@
 One explicit public CI-summary text request, not a coding writer or production
 deployment. The server and browser do not start it. The adapter reuses
 ~/.config/workroom/alibaba.key by default, and a separate role token; neither is
-logged. Singapore HTTPS endpoint
+logged. Both legacy `sk-...` keys and dotted Model Studio `sk-ws-...`
+workspace keys are accepted syntactically; dedicated `sk-sp-...` plan keys
+require a different endpoint and are refused. Syntax is not authentication.
+See [key formats](https://www.alibabacloud.com/help/en/model-studio/api-key-leak-investigation) and [endpoint errors](https://www.alibabacloud.com/help/en/model-studio/error-code).
+Singapore HTTPS endpoint
 `dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions`,
 explicit model `qwen3.5-flash` or `qwen4-max`, one output, 512 completion tokens;
 thinking, tools, search, streaming, redirects, retries and fallback are off.

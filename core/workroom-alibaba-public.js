@@ -22,7 +22,12 @@ function privateKey(file){
    throw Error('invalid private key');
   const buf=Buffer.alloc(513),n=fs.readSync(fd,buf,0,buf.length,0);
   const key=buf.subarray(0,n).toString('utf8').trim();
-  if(n!==st.size||!/^[sS][kK]-[A-Za-z0-9_-]{10,500}$/.test(key))throw Error('invalid private key');
+  // Model Studio workspace keys can include dots (sk-ws-...). Keep the
+  // existing ASCII-only legacy form; dedicated sk-sp- plan keys belong to
+  // a different API endpoint and must not be used with this adapter.
+  const legacy=/^sk-[A-Za-z0-9_-]{10,500}$/i.test(key);
+  const workspace=/^sk-ws-[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/i.test(key);
+  if(n!==st.size||key.length<13||key.length>503||/^sk-sp-/i.test(key)||!(legacy||workspace))throw Error('invalid private key');
   return key;
  }finally{fs.closeSync(fd);}
 }

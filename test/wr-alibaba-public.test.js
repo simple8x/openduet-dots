@@ -16,9 +16,9 @@ function seed(dir){
 // No API key or provider request outside this lab.
 const {runAlibabaPublicStep}=require('../core/workroom-alibaba-public');
 const http=require('node:http'),https=require('node:https'),os=require('node:os');
-test('Alibaba public step: one wire request, result bound, no billing claim or resend',{skip:W.LAB_SKIP,timeout:90000},async t=>{
+for(const key of ['sk-fake_test_credential_12345','sk-ws-fake_test.public_sample_credential_12345'])test('Alibaba public step: '+(key.includes('.')?'workspace format':'legacy format')+', one wire request, result bound, no billing claim or resend',{skip:W.LAB_SKIP,timeout:90000},async t=>{
  const s=await W.labServer({beforeSpawn:seed});
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wr-ali-key-')),keyFile=path.join(dir,'alibaba.key'),key='sk-fake_test_credential_12345';
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wr-ali-key-')),keyFile=path.join(dir,'alibaba.key');
  fs.writeFileSync(keyFile,key,{mode:0o600});
  const wire=[];
  const receiver=http.createServer((req,res)=>{
