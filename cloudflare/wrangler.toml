@@ -1,0 +1,15 @@
+name = "openduet-workroom-read-staging"
+main = "workroom-relay.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+[vars]
+# Set both before activation; placeholders deliberately refuse every request.
+WR_ROOM = ""
+WR_HOST = ""
+[[durable_objects.bindings]]
+name = "WR_RELAY"
+class_name = "WorkroomRelay"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkroomRelay"]
