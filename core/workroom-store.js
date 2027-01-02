@@ -29,7 +29,7 @@ const OD_TASK = /^task_[A-Za-z0-9]{1,64}$/;
 const REL_FILE = /^(?!.*\.\.)(?!\/)[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}$/;
 const ROLES = ['planner', 'writer', 'reviewer'];
 const RESERVED = ['owner', 'controller'];
-const AGENT_TYPES = ['sample.ready', 'task.assigned', 'artifact.ready', 'review.verdict', 'public-plan.proposed'];
+const AGENT_TYPES = ['sample.ready', 'task.assigned', 'artifact.ready', 'review.verdict', 'public-plan.proposed', 'public-draft.submitted', 'public-draft.reviewed', 'public-draft.held'];
 const OWNER_TYPES = ['room.created', 'room.stopped', 'sample.requested', 'public-plan.requested'];
 const CONTROLLER_TYPES = ['review.dispatched', 'task.outcome'];
 const TYPES = [...OWNER_TYPES, ...AGENT_TYPES, ...CONTROLLER_TYPES];
@@ -103,6 +103,20 @@ function checkPayload(type, p) {
           !Array.isArray(p.sections)||p.sections.length!==3||
           p.sections.some(x=>typeof x!=='string')||
           [...p.sections].sort().join(',')!=='ci-jobs,scope,test-counts') fail('schema','invalid public outline',400);
+      return;
+    case 'public-draft.submitted':
+      exactKeys(p,['kind','text','sha256'],'public draft');
+      if(p.kind!=='public-release-summary'||!str(p.text,2000)||!p.text.trim()||
+          Buffer.byteLength(p.text,'utf8')>4000||Buffer.from(p.text,'utf8').toString('utf8')!==p.text||
+          typeof p.sha256!=='string'||!SHA64.test(p.sha256)||sha256(Buffer.from(p.text,'utf8'))!==p.sha256) fail('schema','invalid public draft bytes',400);
+      return;
+    case 'public-draft.reviewed':
+      exactKeys(p,['kind','sha256','verdict'],'public draft review');
+      if(p.kind!=='public-release-summary'||typeof p.sha256!=='string'||!SHA64.test(p.sha256)||!['ACCEPT','REJECT','HOLD'].includes(p.verdict)) fail('schema','invalid public review',400);
+      return;
+    case 'public-draft.held':
+      exactKeys(p,['kind','reason'],'public draft hold');
+      if(p.kind!=='public-release-summary'||!['UNKNOWN','RATE_LIMITED','REFUSED'].includes(p.reason)) fail('schema','invalid public hold',400);
       return;
     case 'task.assigned':
       exactKeys(p, ['assignee', 'contract'], 'payload');
@@ -183,10 +197,19 @@ function validate(st, rec) {
       if (rec.role!=='planner'||role(rec.producer)!=='planner') fail('forbidden_role','only room planner proposes a public plan',403);
       if (rec.taskId!==null||rec.sessionId!==null||!st.publicPlan||st.publicPlan.status!=='REQUESTED'||rec.causalId!==st.publicPlan.requestId) fail('plan_state','proposal requires current explicit owner request');
       return;
+    case 'public-draft.submitted':
+    case 'public-draft.held':
+      if(rec.role!=='writer'||role(rec.producer)!=='writer') fail('forbidden_role','only room writer reports public draft',403);
+      if(rec.taskId!==null||rec.sessionId!==null||!st.publicPlan||st.publicPlan.status!=='PROPOSED'||rec.causalId!==st.publicPlan.proposalId) fail('plan_state','draft requires current public plan');
+      return;
+    case 'public-draft.reviewed':
+      if(rec.role!=='reviewer'||role(rec.producer)!=='reviewer') fail('forbidden_role','only room reviewer reviews public draft',403);
+      if(rec.taskId!==null||rec.sessionId!==null||!st.publicPlan||st.publicPlan.status!=='DRAFTED'||rec.causalId!==st.publicPlan.draftId||rec.producer===st.publicPlan.writer||p.sha256!==st.publicPlan.draft.sha256) fail('plan_state','review requires exact current draft bytes');
+      return;
     case 'task.assigned':
       if (rec.role !== 'planner' || role(rec.producer) !== 'planner') fail('forbidden_role', 'only the room planner assigns', 403);
       if (!rec.taskId) fail('schema', 'taskId required', 400);
-      if (st.publicPlan && [st.publicPlan.requestId,st.publicPlan.proposalId].filter(Boolean).includes(rec.causalId)) fail('plan_data_only','public plan cannot authorize a task');
+      if (st.publicPlan && [st.publicPlan.requestId,st.publicPlan.proposalId,st.publicPlan.draftId,st.publicPlan.reviewId,st.publicPlan.holdId].filter(Boolean).includes(rec.causalId)) fail('plan_data_only','public plan cannot authorize a task');
       if (role(p.assignee) !== 'writer') fail('assignee_not_writer', 'assignee must be the room writer');
       if (st.sample) {
         if (!st.sample.requestId || st.sample.assignedId || rec.taskId !== WR1.taskId || rec.causalId !== st.sample.requestId || rec.producer !== st.sample.planner || p.assignee !== st.sample.assignee || sha256(canonical(p.contract)) !== WR1.contract) fail('sample_state', 'sample assignment requires the exact owner request and pinned contract');
@@ -236,6 +259,13 @@ function apply(st, rec, hash) {
     st.publicPlan={authority:'NONE',status:'REQUESTED',requestId:rec.eventId,facts:p.facts};
   } else if (rec.type === 'public-plan.proposed') {
     Object.assign(st.publicPlan,{status:'PROPOSED',proposalId:rec.eventId,planner:rec.producer,plan:p});
+  }
+  else if (rec.type === 'public-draft.submitted') {
+    Object.assign(st.publicPlan,{status:'DRAFTED',draftId:rec.eventId,writer:rec.producer,draft:p});
+  } else if (rec.type === 'public-draft.reviewed') {
+    Object.assign(st.publicPlan,{status:p.verdict==='ACCEPT'?'REVIEW_CLAIMED':p.verdict==='REJECT'?'REJECTED':'HOLD_REVIEW',reviewId:rec.eventId,reviewer:rec.producer,review:p});
+  } else if (rec.type === 'public-draft.held') {
+    Object.assign(st.publicPlan,{status:'HOLD_'+p.reason,holdId:rec.eventId,writer:rec.producer,holdReason:p.reason});
   }
   else if (rec.type === 'task.assigned') {
     if (st.sample) st.sample.assignedId = rec.eventId;

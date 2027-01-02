@@ -345,6 +345,11 @@ function wrSummary(e) {
   if (e.type === 'room.created') return `${p.title} · ${(p.members || []).map((m) => `${m.principal}:${m.role}`).join(', ')}`;
   if (e.type === 'sample.ready') return 'Planner đã chuẩn bị mẫu WR1 offline theo pin';
   if (e.type === 'sample.requested') return 'Owner yêu cầu chạy mẫu (không cấp quyền)';
+  if (e.type === 'public-plan.requested') return 'Owner yêu cầu dàn ý release-note công khai (không cấp quyền)';
+  if (e.type === 'public-plan.proposed') return 'Planner: '+(Array.isArray(p.sections)?p.sections.join(' → '):'')+' · '+(p.style||'');
+  if (e.type === 'public-draft.submitted') return 'Writer (bản nháp, chưa review): '+(p.text||'');
+  if (e.type === 'public-draft.reviewed') return 'Reviewer ghi nhận '+(p.verdict||'')+' · hash '+short(p.sha256)+' · không phải xác minh model';
+  if (e.type === 'public-draft.held') return 'Writer HOLD: '+(p.reason||'')+' · không tự thử lại ở đây';
   if (e.type === 'task.assigned') return `${p.contract?.title} → ${p.assignee}`;
   if (e.type === 'artifact.ready') return `${short(e.artifact?.digest)} · ${e.artifact?.length} B · candidate ${short(e.pin?.candidate)}`;
   if (e.type === 'review.dispatched') return `reviewer ${p.reviewer}`;
