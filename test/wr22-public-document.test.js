@@ -139,3 +139,43 @@ test('public-starts HTTP: distinct current role, native reservation, restart no 
   assert.equal((await W.roomState(s,roomId)).publicPlan.status,'REQUESTED');
  } finally { await s.kill(); }
 });
+
+const {runPublicStep,runPublicRoom}=require('../core/workroom-public-step');
+test('supervised public roles: real room API sequence, exact results, no model claim for manual events',{skip:W.LAB_SKIP,timeout:90000},async()=>{
+ const s=await W.labServer({beforeSpawn:seed});
+ try{
+  const url='/api/workroom/rooms/'+roomId;
+  assert.equal((await s.req('POST',url+'/public-plan',{eventId:request.eventId,facts:request.payload.facts})).status,201);
+  const met=[];
+  const invoke=(role,principal,reply)=>runPublicStep({port:s.port,room:roomId,role,token:tokens[principal],transport:async (input)=>{
+   met.push(input);return {status:200,finishReason:'stop',text:reply};
+  }});
+  assert.equal((await invoke('writer','wri',text)).status,'HOLD');
+  assert.equal(met.length,0);
+  const config=(principal,reply)=>({token:tokens[principal],transport:async input=>{met.push(input);return {status:200,finishReason:'stop',text:reply};}});
+  const roles={planner:config('plan','{"style":"concise"}'),writer:config('wri',text),reviewer:config('rev','{"verdict":"ACCEPT"}')};
+  assert.equal((await runPublicRoom({port:s.port,room:roomId,roles:{...roles,writer:roles.reviewer,reviewer:roles.writer}})).status,'HOLD');
+  assert.equal(met.length,0);
+  assert.equal((await runPublicRoom({port:s.port,room:roomId,roles})).status,'REVIEW_RECORDED_NOT_VERIFIED');
+  assert.equal((await runPublicRoom({port:s.port,room:roomId,roles})).status,'HOLD');
+  assert.deepEqual(met.map(x=>x.role),['planner','writer','reviewer']);
+  assert.equal((await W.roomState(s,roomId)).publicPlan.status,'REVIEW_CLAIMED');
+  assert.equal((await W.roomState(s,roomId)).publicReservation,null);
+  assert.equal((await invoke('reviewer','rev','{"verdict":"ACCEPT"}')).status,'HOLD');
+  assert.equal(met.length,3);
+ }finally{await s.kill();}
+});
+test('supervised public roles: ambiguous callback, restart, retained reservation and no retry',{skip:W.LAB_SKIP,timeout:90000},async()=>{
+ let s=await W.labServer({beforeSpawn:seed}),calls=0;
+ try{
+  const url='/api/workroom/rooms/'+roomId;
+  assert.equal((await s.req('POST',url+'/public-plan',{eventId:request.eventId,facts:request.payload.facts})).status,201);
+  const invoke=()=>runPublicStep({port:s.port,room:roomId,role:'planner',token:tokens.plan,transport:async()=>{calls++;throw Error('lost response');}});
+  assert.equal((await invoke()).reason,'OUTCOME_UNKNOWN');assert.equal(calls,1);
+  assert.equal((await W.roomState(s,roomId)).publicReservation.status,'RESERVED_OUTCOME_UNKNOWN');
+  await s.kill();s=await W.labServer({dir:s.dir,noProvision:true});
+  assert.equal((await W.roomState(s,roomId)).publicReservation.kind,'public-plan');
+  assert.equal((await invoke()).reason,'RESERVATION_UNKNOWN_OR_REFUSED');
+  assert.equal(calls,1);
+ }finally{await s.kill();}
+});

@@ -150,8 +150,18 @@ class WorkroomBus {
       members: Object.entries(st.members).map(([principal, m]) => ({ principal, role: m.role })),
       odTask: st.odTaskId ? { id: st.odTaskId, title: od?.title || null, state: od?.state || null, repoId: od?.repoId || null } : null,
       tasks: Object.values(st.tasks).map((t) => ({ taskId: t.taskId, generation: t.generation, status: t.status, writer: t.writer, reviewer: t.reviewer, title: t.contract.title, artifact: t.artifact, outcome: t.outcome, ...(includePlannedFile ? { plannedFile: t.contract.file } : {}) })),
-      counts: st.counts, ...(st.publicPlan ? {publicPlan: st.publicPlan} : {}), ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
+      counts: st.counts, ...(st.publicPlan ? {publicPlan: st.publicPlan, publicReservation: this.publicReservation(room)} : {}), ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
     };
+  }
+
+  // A current retained reservation without a result is not an ordinary queue.
+  // This is observation only, not proof that a provider call took place.
+  publicReservation(room) {
+    const p=room.state.publicPlan;
+    const field={REQUESTED:'requestId',PROPOSED:'proposalId',DRAFTED:'draftId'}[p?.status];
+    if (!field) return null;
+    const cause=p[field], start=room.startOf(cause);
+    return start ? {cause,kind:start.kind,status:'RESERVED_OUTCOME_UNKNOWN',authority:'NONE'} : null;
   }
 
   // ---------- commit path ----------
