@@ -332,6 +332,19 @@ class WorkroomBus {
     try {
       if (pathname === '/api/workroom/evidence') {
         if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
+        // An explicit owner-only room document read never falls back to the global preview.
+        if(q.has('room')||q.has('document')||q.has('revision')){
+          const {readRoomDocument}=await import('./workroom-room-document.mjs');
+          const names=['room','document','revision'];
+          const exactQuery=[...q.keys()].length===3&&names.every(k=>q.getAll(k).length===1);
+          const roomId=q.get('room'),revision=q.get('revision');
+          const request=exactQuery?{room:roomId,document:q.get('document'),revision:/^[1-9][0-9]{0,6}$/.test(revision)?Number(revision):null}:null;
+          let summary=null;
+          if(request&&/^wr-[0-9a-f]{20}$/.test(roomId)&&this.store.exists(roomId)){
+            try{const room=this.store.room(roomId);room.refresh();summary=this.summary(room);}catch{/* unavailable, no fallback */}
+          }
+          sendJson(res,200,readRoomDocument(this.d.dataDir,request,summary));return true;
+        }
         const {readReviewedPairDirectory}=await import('./workroom-reviewed-pair.mjs');
         const evidence=require('./workroom-evidence').readSnapshot(this.d.dataDir);
         sendJson(res,200,{...evidence,reviewedProposal:readReviewedPairDirectory(this.d.dataDir)}); return true;

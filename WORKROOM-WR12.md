@@ -33,3 +33,26 @@ facts artifact is unchanged. The text is shown separately and never interpreted
 as HTML or an instruction, never automatically applied, and not proof of factual
 accuracy or task completion. Without the option, the default version 1 retains
 the existing hash-only behavior. An invalid review never exposes a draft body.
+
+## Separate room document previews (staging only)
+
+The global reviewed-document preview above remains unchanged. For separate
+operator-retained public drafts, supply a v2 reviewed bundle and a compact,
+sorted canonical JSON plus LF binding review with exactly
+`binding`, `bundleSha256` and `verdict: "ACCEPT"`. The binding names
+`room`, `roomFence`, `pin: {repo,base,tree}` (from the owner room list),
+`document` (doc- plus 16 lowercase hex) and positive integer `revision`.
+The bundle digest must match its exact bytes. The binding review is a caller
+assertion, not an authenticated room reviewer or native task verdict.
+
+```
+node scripts/workroom-room-document-import.mjs bundle.json binding-review.json /path/to/workroom/data
+```
+
+A revision is retained once; an identical import is idempotent, and conflicting
+content is refused. Read it as owner with
+`GET /api/workroom/evidence?room=<room>&document=<document>&revision=<revision>`.
+The reader checks the actual current room pin/fence and refuses unavailable
+or stopped rooms and mismatched bindings; a requested room never falls back
+to the global preview. The body remains literal text only; no task, dispatch,
+native completion, source checkout proof or production authority is created.
