@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const S = require('./workroom-store');
 const { verifyFixturePatch } = require('./workroom-verifier');
 const { scrubSecrets } = require('../redact');
+const RG = require('./workroom-read-grants');
 
 const CAPS = {
   maxEventBytes: 'OPENDUET_WORKROOM_MAX_EVENT_BYTES',
@@ -46,7 +47,7 @@ function configFromEnv(env, { runMode }) {
   let park = null;
   const pk = env.OPENDUET_WORKROOM_TEST_PARK;
   if (pk) { const m = /^in_tx:([a-z.]+):([1-9][0-9]{0,3})$/.exec(pk); if (!m) throw new Error('OPENDUET_WORKROOM_TEST_PARK sai định dạng'); park = { type: m[1], ms: Number(m[2]) }; }
-  return { limits, crash, park };
+  return { limits, crash, park, read: RG.readConfigFromEnv(env) };
 }
 
 const TOKEN = /^wrt_(wr-[0-9a-f]{20})_([0-9a-f]{64})$/;
@@ -87,6 +88,8 @@ class WorkroomBus {
       if (name === 'workroom-evidence.json' || name === null) deps.onEvidenceChanged();
     }) : null;
     this.evidenceWatcher?.on('error', () => { this.evidenceWatcher?.close(); this.evidenceWatcher=null; deps.onEvidenceChanged(); });
+    // WR-ROOM-READ: separate grants DB; disabled (fail closed) unless provisioned and owner limits are set.
+    this.readGrants = new RG.ReadGrants(deps.dataDir, this.cfg.read || { enabled: false, reason: 'read_grants_unconfigured' });
     this.subs = new Map(); // room -> Set(sub)
     this.metrics = { committed: 0, duplicates: 0, rejected: 0, delivered: 0, acks: 0, backpressureDisconnects: 0, subscribersOpen: 0, notes: 0 };
     // The global pause marker is durable before any room STOP. Repair an interrupted sweep
@@ -120,6 +123,8 @@ class WorkroomBus {
   // ---------- auth: owner session, or a per-room participant token bound server-side to {principal, role} ----------
   actor(req, roomId) {
     const h = String(req.headers.authorization || '');
+    // A read grant is never a member or owner credential: refused on every route but its one status route.
+    if (/^Workroom\s+wrr_/.test(h)) throw new S.WorkroomError('wrong_scope', 'read grant: only GET .../public-document/status', 403);
     if (h.startsWith('Workroom ')) {
       const m = TOKEN.exec(h.slice(9).trim());
       if (!m) throw new S.WorkroomError('unauthenticated', 'bad workroom token', 401);
@@ -349,6 +354,8 @@ class WorkroomBus {
         const evidence=require('./workroom-evidence').readSnapshot(this.d.dataDir);
         sendJson(res,200,{...evidence,reviewedProposal:readReviewedPairDirectory(this.d.dataDir)}); return true;
       }
+      const rg = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})\/(public-document\/status|read-grants|read-grants\/([a-z0-9-]{4,40})\/revoke)$/.exec(pathname);
+      if (rg) { await this.readRoute(req, res, rg[1], rg[2], rg[3]); return true; }
       if (pathname === '/api/workroom/metrics') {
         if (!this.actor(req, null).owner || req.method !== 'GET') throw new S.WorkroomError('forbidden_role', 'owner GET only', 403);
         sendJson(res, 200, { authority: 'NONE', metrics: this.metrics }); return true;
@@ -441,7 +448,46 @@ class WorkroomBus {
       return true;
     }
   }
-  close() { this.evidenceWatcher?.close(); for (const set of this.subs.values()) for (const sub of [...set]) this.closeSub(sub); this.store.close(); }
+  // ---------- WR-ROOM-READ: read grants (owner mint/revoke) and the single read-only status route ----------
+  async readRoute(req, res, roomId, sub, grantId) {
+    if (sub === 'public-document/status') {
+      if (req.method !== 'GET') throw new S.WorkroomError('method', 'GET only', 405);
+      const h = String(req.headers.authorization || '');
+      const m = /^Workroom\s+(wrr_\S+)$/.exec(h);
+      if (!m) throw new S.WorkroomError('wrong_scope', 'this route accepts only a room read grant', 403);
+      const grant = this.readGrants.check(m[1], roomId);
+      if (!this.store.exists(roomId)) throw new S.WorkroomError('unauthenticated', 'unknown read token', 401);
+      sendJson(res, 200, this.publicDocumentStatus(roomId, grant)); return;
+    }
+    const a = this.actor(req, roomId);
+    if (!a.owner) throw new S.WorkroomError('forbidden_role', 'only the owner manages read grants', 403);
+    if (req.method !== 'POST') throw new S.WorkroomError('method', 'POST only', 405);
+    const body = await readJson(req, this.cfg.limits.maxEventBytes);
+    if (grantId) { // revoke: always allowed (it only removes authority), also while paused or stopped
+      if (Object.keys(body).length) throw new S.WorkroomError('schema', 'revoke: {}', 400);
+      sendJson(res, 200, { ...this.readGrants.revoke(roomId, grantId), authority: 'NONE' }); return;
+    }
+    if (Object.keys(body).sort().join() !== 'expiresInSec,grantId') throw new S.WorkroomError('schema', 'read grant: {grantId, expiresInSec}', 400);
+    if (this.d.isPaused()) throw new S.WorkroomError('paused', 'Đang dừng tất cả.', 409);
+    if (!this.store.exists(roomId)) throw new S.WorkroomError('no_room', 'Không có phòng này.', 404);
+    const room = this.store.room(roomId); room.refresh();
+    if (room.state.stopped) throw new S.WorkroomError('room_stopped', 'no new read grant after STOP', 409);
+    sendJson(res, 201, { ...this.readGrants.mint(roomId, body), authority: 'NONE', note: 'shown once; stored only as sha256' });
+  }
+  // Minimal metadata only: no principals, facts, outline, draft text or hash, events, artifacts, cursors or tokens.
+  publicDocumentStatus(roomId, grant) {
+    const version = { store: S.SCHEMA_ID, event: S.SCHEMA, readGrants: RG.SCHEMA_ID, build: { declaredCommit: this.cfg.read?.buildCommit ?? null, attested: false } };
+    const base = { authority: 'NONE', scope: 'public-document-status', room: roomId, version, grantExpiresAt: grant.expiresAt };
+    let st;
+    // Any store/room failure (corrupt, latched, held, busy) is UNKNOWN: identity and version only, never stale status.
+    try { const room = this.store.room(roomId); room.refresh(); st = room.state; if (room.latched || room.quarantine().length || room.roomHold()) throw new Error('held'); }
+    catch { return { ...base, state: 'UNKNOWN' }; }
+    const roles = Object.values(st.members).map((x) => x.role).sort();
+    const rolesDistinct = Object.keys(st.members).length === 3 && roles.join() === 'planner,reviewer,writer';
+    if (!rolesDistinct) return { ...base, state: 'UNKNOWN' };
+    return { ...base, state: 'OK', revision: st.head.seq, stopped: st.stopped, paused: Boolean(this.d.isPaused()), roles, rolesDistinct, publicDocument: { status: st.publicPlan ? st.publicPlan.status : 'NONE' } };
+  }
+  close() { this.readGrants?.close(); this.evidenceWatcher?.close(); for (const set of this.subs.values()) for (const sub of [...set]) this.closeSub(sub); this.store.close(); }
 }
 
 module.exports = { WorkroomBus, configFromEnv, CAPS };
