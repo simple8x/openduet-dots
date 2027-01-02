@@ -383,7 +383,7 @@ class WorkroomBus {
       if (!this.store.exists(roomId)) { this.actor(req, roomId); throw new S.WorkroomError('no_room', 'Không có phòng này.', 404); }
       const room = this.store.room(roomId);
       const a = this.actor(req, roomId);
-      if (req.method === 'GET' && sub === '') { room.refresh(); sendJson(res, 200, { authority: 'NONE', room: this.summary(room), you: { principal: a.principal, role: a.role, cursor: room.cursor(a.principal) } }); return true; }
+      if (req.method === 'GET' && sub === '') { room.refresh(); sendJson(res, 200, { authority: 'NONE', paused: Boolean(this.d.isPaused()), room: this.summary(room), you: { principal: a.principal, role: a.role, cursor: room.cursor(a.principal) } }); return true; }
       if (req.method === 'GET' && sub === 'events') {
         room.refresh();
         const after = Math.max(0, Math.trunc(Number(q.get('after'))) || 0);
