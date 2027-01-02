@@ -521,6 +521,37 @@ class Room {
       return { status: 'started', start: { cause, kind, fence: st.fence, head: st.head.seq } };
     }, (out) => ({ status: out.status, start: out.start }));
   }
+  // Public-document one-shot reservation only. Uses the existing durable unique (room,cause)
+  // slot; this is never a provider authorization, execution permission, or evidence of a call.
+  // Manual data-only event proposals remain compatible; only a supervised client that obtains
+  // a fresh reservation for its own current stage may proceed to its separately authorized text step.
+  reservePublicStep(actor, { cause, nonce, fence } = {}) {
+    this._guard();
+    if (!PRINCIPAL.test(String(actor?.principal)) || !EVENT_ID.test(String(cause)) ||
+        !NONCE.test(String(nonce)) || !Number.isSafeInteger(fence)) fail('schema','public reservation: {cause, nonce, fence}',400);
+    return this.store._write('public-reservation', () => {
+      this.refresh();
+      const st = this.state;
+      if (st.stopped) fail('room_stopped','room is stopped: no new reservation',409);
+      if (fence !== st.fence) fail('stale_fence','public reservation fence differs',409);
+      const p = st.publicPlan;
+      const ref = st.eventIds[cause], rec = ref ? this.record(ref.seq).rec : null;
+      const step = rec?.type === 'public-plan.requested' ? {kind:'public-plan',role:'planner',state:'REQUESTED',id:'requestId'} :
+        rec?.type === 'public-plan.proposed' ? {kind:'public-draft',role:'writer',state:'PROPOSED',id:'proposalId'} :
+        rec?.type === 'public-draft.submitted' ? {kind:'public-review',role:'reviewer',state:'DRAFTED',id:'draftId'} : null;
+      if (!step) fail('unknown_cause','cause is not a public-document stage',404);
+      if (actor.role !== step.role || st.members[actor.principal]?.role !== step.role)
+        fail('forbidden_role','only the current stage role may reserve',403);
+      if (this.store._q('SELECT 1 FROM starts WHERE room = ? AND cause_event = ?').get(this.id,cause))
+        fail('start_exists','public step already reserved; do not retry (UNKNOWN/HOLD)',409);
+      if (!p || p.status !== step.state || p[step.id] !== cause)
+        fail('plan_state','public step is not current',409);
+      this.store._q('INSERT INTO starts(room, cause_event, kind, principal, nonce, fence, head) VALUES (?,?,?,?,?,?,?)')
+        .run(this.id,cause,step.kind,actor.principal,nonce,st.fence,st.head.seq);
+      this.store.hook('in_tx',{type:'public-reservation',cause});
+      return {status:'reserved',authority:'NONE',reservation:{cause,kind:step.kind,fence:st.fence,head:st.head.seq}};
+    }, out => ({status:out.status,authority:out.authority,reservation:out.reservation}));
+  }
   // Read-only inspection (never admission).
   startOf(cause) { const r = this.store._read(() => this.store._q('SELECT kind, principal, fence, head FROM starts WHERE room = ? AND cause_event = ?').get(this.id, cause)); return r ? { ...r } : null; }
 

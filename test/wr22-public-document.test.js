@@ -87,3 +87,55 @@ test('review REJECT and HOLD remain terminal, never verified or executable',{ski
   assert.equal(r.pendingOutbox().length,0);
  }
 });
+
+test('public text reservations: only current role, durable once per stage, no execution authority', {skip:D.SKIP}, t => {
+ const {create,room,dir}=setup(t,'wr22reserve'); let r=create();
+ const reserve=(actor,cause,fence=0)=>r.reservePublicStep(actor,{cause,nonce:crypto.randomBytes(16).toString('hex'),fence});
+ r.propose(request,OWNER);
+ err(()=>reserve(WRI,request.eventId),'forbidden_role');
+ err(()=>reserve({...PLAN,principal:'not-member'},request.eventId),'forbidden_role');
+ err(()=>reserve(PLAN,request.eventId,1),'stale_fence');
+ err(()=>reserve(PLAN,'unknown-event-123'),'unknown_cause');
+ const head=r.state.head.seq;
+ const a=reserve(PLAN,request.eventId);
+ assert.equal(a.status,'reserved'); assert.equal(a.authority,'NONE');
+ assert.equal(a.reservation.kind,'public-plan'); assert.equal(r.state.head.seq,head);
+ assert.equal(r.state.publicPlan.status,'REQUESTED');
+ err(()=>reserve(PLAN,request.eventId),'start_exists');
+ r.store.close(); r=room();
+ err(()=>reserve(PLAN,request.eventId),'start_exists');
+ r.propose(plan,PLAN);
+ err(()=>reserve(PLAN,plan.eventId),'forbidden_role');
+ assert.equal(reserve(WRI,plan.eventId).reservation.kind,'public-draft');
+ err(()=>reserve(WRI,plan.eventId),'start_exists');
+ r.propose(draft,WRI);
+ assert.equal(reserve(REV,draft.eventId).reservation.kind,'public-review');
+ r.store.close(); r=room();
+ err(()=>reserve(REV,draft.eventId),'start_exists');
+ r.propose(review,REV); assert.equal(r.state.publicPlan.status,'REVIEW_CLAIMED');
+ err(()=>reserve(REV,review.eventId),'unknown_cause');
+ assert.equal(r.state.publicPlan.authority,'NONE');
+ assert.equal(D.raw(dir,d=>d.prepare('SELECT count(*) AS c FROM starts').get().c),3);
+ assert.equal(Object.keys(r.state.tasks).length,0); assert.equal(r.pendingOutbox().length,0);
+ const stopped=setup(t,'wr22reservestop').create(); stopped.propose(request,OWNER); stopped.propose(STOP(),OWNER);
+ err(()=>stopped.reservePublicStep(PLAN,{cause:request.eventId,nonce:'a'.repeat(32),fence:1}),'room_stopped');
+});
+
+test('public-starts HTTP: distinct current role, native reservation, restart no duplicate', {skip:W.LAB_SKIP,timeout:90000}, async()=>{
+ let s=await W.labServer({beforeSpawn:seed});
+ try {
+  const url='/api/workroom/rooms/'+roomId;
+  const body={cause:request.eventId,nonce:'d'.repeat(32),fence:0};
+  const call=(role,b=body)=>W.api(s,tokens[role],'POST',url+'/public-starts',b);
+  assert.equal((await s.req('POST',url+'/public-plan',{eventId:request.eventId,facts:request.payload.facts})).status,201);
+  assert.equal((await s.req('POST',url+'/public-starts',body)).status,403);
+  assert.equal((await call('wri')).status,403);
+  const a=await call('plan'); assert.equal(a.status,201,a.text);
+  assert.equal(a.json.authority,'NONE'); assert.equal(a.json.status,'reserved');
+  assert.equal((await call('plan')).status,409);
+  await s.kill(); s=await W.labServer({dir:s.dir,noProvision:true});
+  const again=await call('plan',{...body,nonce:'e'.repeat(32)});
+  assert.equal(again.status,409); assert.equal(again.json.code,'start_exists');
+  assert.equal((await W.roomState(s,roomId)).publicPlan.status,'REQUESTED');
+ } finally { await s.kill(); }
+});

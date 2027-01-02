@@ -141,7 +141,7 @@ class WorkroomBus {
   }
 
   publicInfo() { return { enabled: true, mode: 'lab', production: 'HOLD', authority: 'NONE', labIsolation: 'legacy effects refused in this process (workroom_lab_isolated)', limits: this.cfg.limits, storage: this.store.runtime() }; }
-  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample,public-plan}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
+  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample,public-plan,public-starts}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
 
   summary(room, includePlannedFile = false) {
     const st = room.state; const od = st.odTaskId ? this.d.getTask(st.odTaskId) : null;
@@ -367,7 +367,7 @@ class WorkroomBus {
         if (req.method === 'POST') { const gen = this.d.epoch(); const body = await readJson(req, this.cfg.limits.maxEventBytes); if (gen !== this.d.epoch() || this.d.isPaused()) throw new S.WorkroomError('paused','STOP crossed room creation.',409); const out = this.createRoom(body); sendJson(res, out.status === 'committed' ? 201 : 200, out); return true; }
         throw new S.WorkroomError('method', 'Sai phương thức.', 405);
       }
-      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|sample|public-plan|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
+      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|sample|public-plan|public-starts|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
       if (!m) throw new S.WorkroomError('not_found', 'Không có API này.', 404);
       const roomId = m[1]; const sub = m[2] || '';
       if (!this.store.exists(roomId)) { this.actor(req, roomId); throw new S.WorkroomError('no_room', 'Không có phòng này.', 404); }
@@ -429,6 +429,14 @@ class WorkroomBus {
         sendJson(res, r.status === 'committed' ? 201 : 200, { status: r.status, receipt: { seq: r.rec.seq, hash: S.sha256(r.bytes) }, fence: room.state.fence }); return true;
       }
       if (sub === 'notes') { sendJson(res, 202, this.note(room, a, body)); return true; }
+      if (sub === 'public-starts') {
+        if (!['planner','writer','reviewer'].includes(a.role)) throw new S.WorkroomError('forbidden_role','only a room participant reserves a public step',403);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).sort().join() !== 'cause,fence,nonce')
+          throw new S.WorkroomError('schema','public-starts: {cause, nonce, fence}',400);
+        if (this.d.isPaused()) throw new S.WorkroomError('paused','Đang dừng tất cả.',409);
+        const r=room.reservePublicStep({principal:a.principal,role:a.role},body);
+        sendJson(res,201,r); return true;
+      }
       if (sub === 'starts') {
         // Fixture-only one-shot operation start (zero authority): only a fresh 201 admits execution; atomic with
         // STOP/fence/lease in the store (see Room.start). An existing start is 409 start_exists (read-only).
