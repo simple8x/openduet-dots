@@ -459,6 +459,44 @@ function wrOwnershipPanel(){
     ...overlaps.map(a=>el('p',{'data-wr-overlap':a[0].file},'Trùng file dự kiến: '+a[0].repo+' / '+a[0].file+' · '+a.map(x=>x.room+'/'+x.task+'#'+x.generation).join(', '))),
     !bad.length&&!overlaps.length?el('p',{class:'muted'},'Chưa thấy file giao trùng trong các việc chưa kết luận.'):null);
 }
+// A role board is only a projection of the current room snapshot. No heartbeat,
+// provider receipt, process state or authorization follows from a task state.
+function wrPublicRoleBoard(room, available) {
+  const roles=['planner','writer','reviewer'], labels=['Planner','Writer','Reviewer'];
+  const members=roles.map(role=>room.members.filter(m=>m.role===role));
+  const fresh=available&&WRK.connection==='live'&&!WRK.held&&!room.hold&&!room.latched&&!(room.quarantined||[]).length&&
+    Number.isSafeInteger(room.head?.seq)&&room.head.seq===WRK.events.at(-1)?.seq&&room.head.seq>=WRK.replayHead&&
+    members.every(m=>m.length===1)&&new Set(members.map(m=>m[0]?.principal)).size===3;
+  let states=['UNKNOWN','UNKNOWN','UNKNOWN'];
+  const p=room.publicPlan, reservation=room.publicReservation;
+  const statesByPhase={
+    REQUESTED:['CHỜ LƯỢT','CHƯA ĐẾN LƯỢT','CHƯA ĐẾN LƯỢT'],
+    PROPOSED:['ĐÃ GHI DÀN Ý','CHỜ LƯỢT','CHƯA ĐẾN LƯỢT'],
+    DRAFTED:['ĐÃ GHI DÀN Ý','ĐÃ GHI BẢN NHÁP','CHỜ LƯỢT'],
+    REVIEW_CLAIMED:['ĐÃ GHI DÀN Ý','ĐÃ GHI BẢN NHÁP','ĐÃ GHI ACCEPT'],
+    REJECTED:['ĐÃ GHI DÀN Ý','ĐÃ GHI BẢN NHÁP','ĐÃ GHI REJECT'],
+    HOLD_REVIEW:['ĐÃ GHI DÀN Ý','ĐÃ GHI BẢN NHÁP','HOLD'],
+    HOLD_UNKNOWN:['ĐÃ GHI DÀN Ý','HOLD UNKNOWN','CHƯA ĐẾN LƯỢT'],
+    HOLD_RATE_LIMITED:['ĐÃ GHI DÀN Ý','HOLD RATE LIMITED','CHƯA ĐẾN LƯỢT'],
+    HOLD_REFUSED:['ĐÃ GHI DÀN Ý','HOLD REFUSED','CHƯA ĐẾN LƯỢT']
+  };
+  if(fresh) {
+    if(room.stopped||S.paused)states=['STOP','STOP','STOP'];
+    else if(!p)states=['CHƯA YÊU CẦU','CHƯA YÊU CẦU','CHƯA YÊU CẦU'];
+    else if(p.authority==='NONE'&&Object.hasOwn(statesByPhase,p.status)&&Object.hasOwn(room,'publicReservation')) {
+      states=[...statesByPhase[p.status]];
+      if(reservation!==null) {
+        const expected={REQUESTED:[0,'public-plan','requestId'],PROPOSED:[1,'public-draft','proposalId'],DRAFTED:[2,'public-review','draftId']}[p.status];
+        if(expected&&reservation?.authority==='NONE'&&reservation.status==='RESERVED_OUTCOME_UNKNOWN'&&reservation.kind===expected[1]&&reservation.cause===p[expected[2]])states[expected[0]]='RESERVED · OUTCOME UNKNOWN';
+        else states=['UNKNOWN','UNKNOWN','UNKNOWN'];
+      }
+    }
+  }
+  return el('section',{class:'wr-role-board','data-wr-role-board':fresh&&!states.includes('UNKNOWN')?'ready':'unknown'},
+    el('h3',{},'Ba vai · tài liệu công khai'),
+    el('p',{class:'muted'},'Trạng thái từ dữ liệu phòng, không phải trạng thái tiến trình hay bằng chứng model đã chạy. Authority NONE.'),
+    el('div',{class:'wr-role-grid'},...roles.map((role,i)=>el('article',{class:'wr-role-card','data-wr-role':role,'data-state':states[i]},el('strong',{},labels[i]),el('small',{class:'muted'},members[i].length===1?members[i][0].principal:'UNKNOWN'),el('span',{class:'wr-role-state'},states[i]),el('small',{class:'muted'},'Model: chưa xác minh')))));
+}
 function renderWorkroom() {
   const box = $('#tab-workroom');
   if (!S?.workroom) { box.replaceChildren(); return; }
@@ -525,7 +563,7 @@ function renderWorkroom() {
   const chat=el('section',{class:'wr-chat-panel'},el('div',{class:'wr-timeline-head'},el('h3',{},'Phòng chat công việc'),el('span',{class:'muted'},`${WRK.events.length} sự kiện · ${WRK.connection==='live'?'SSE đang kết nối':'đang nối lại'}`)),
     el('p',{class:'muted'},'Các mốc có số thứ tự là sự kiện đã commit. Chỉ chúng phản ánh trạng thái công việc.'),
     timeline,notes,composer);
-  box.replaceChildren(list, wrOwnershipPanel(), head, chat, wrEvidence(), wrReviewedProposal(), room ? wrSample(room) : null);
+  box.replaceChildren(list, wrOwnershipPanel(), head, room?wrPublicRoleBoard(room,available):null, chat, wrEvidence(), wrReviewedProposal(), room ? wrSample(room) : null);
   if(focused){const input=$('#wr-note-input');input?.focus();if(positions&&input)input.setSelectionRange(...positions);}
   else if(focusedRoom){const card=[...box.querySelectorAll('.wr-room')].find(b=>b.dataset.room===focusedRoom);if(card&&!card.disabled)card.focus({preventScroll:true});}
 }
@@ -572,6 +610,7 @@ function connect() {
   es.addEventListener('error', () => { if(es!==globalStream)return; ++WRK.roomsGeneration; WRK.roomsAvailable=false; if(tab==='workroom')renderWorkroom(); });
   es.addEventListener('hello', () => load()); // nối lại: tải lại toàn bộ để không lỡ sự kiện
   es.addEventListener('workroom-evidence', () => refreshEvidence().catch(() => {}));
+  es.addEventListener('workroom-reservation', () => loadRooms().catch(() => {}));
   es.addEventListener('workroom', () => loadRooms().catch(() => {})); // WR0: chỉ cập nhật tóm tắt phòng; timeline đến từ luồng của phòng
 }
 async function load() { S = await api('GET', '/api/state'); render(); if (S.workroom) loadRooms().catch(() => {}); }

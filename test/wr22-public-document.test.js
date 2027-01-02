@@ -179,3 +179,27 @@ test('supervised public roles: ambiguous callback, restart, retained reservation
   assert.equal(calls,1);
  }finally{await s.kill();}
 });
+
+test('public reservation emits owner display hint only after durable commit, not a workflow event',{skip:W.LAB_SKIP,timeout:90000},async()=>{
+ const s=await W.labServer({beforeSpawn:seed});let stream;
+ try{
+  const url='/api/workroom/rooms/'+roomId;
+  assert.equal((await s.req('POST',url+'/public-plan',{eventId:request.eventId,facts:request.payload.facts})).status,201);
+  let wire='';
+  await new Promise((resolve,reject)=>{
+   stream=require('node:http').get({host:'127.0.0.1',port:s.port,path:'/api/events',headers:{cookie:s.cookie}},res=>{
+    assert.equal(res.statusCode,200);res.setEncoding('utf8');res.on('data',chunk=>wire+=chunk);resolve();
+   });stream.on('error',reject);
+  });
+  const body={cause:request.eventId,nonce:'f'.repeat(32),fence:0};
+  const before=(await W.roomEvents(s,roomId)).length;
+  assert.equal((await W.api(s,tokens.wri,'POST',url+'/public-starts',body)).status,403);
+  assert.doesNotMatch(wire,/event: workroom-reservation/);
+  assert.equal((await W.api(s,tokens.plan,'POST',url+'/public-starts',body)).status,201);
+  await W.until(()=>wire.includes('event: workroom-reservation\ndata: '+JSON.stringify({room:roomId})));
+  assert.equal((await W.roomState(s,roomId)).publicReservation.status,'RESERVED_OUTCOME_UNKNOWN');
+  assert.equal((await W.roomEvents(s,roomId)).length,before);
+  assert.equal((await W.api(s,tokens.plan,'POST',url+'/public-starts',body)).status,409);
+  assert.equal(wire.split('event: workroom-reservation').length,2);
+ }finally{stream?.destroy();await s.kill();}
+});

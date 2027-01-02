@@ -445,6 +445,9 @@ class WorkroomBus {
           throw new S.WorkroomError('schema','public-starts: {cause, nonce, fence}',400);
         if (this.d.isPaused()) throw new S.WorkroomError('paused','Đang dừng tất cả.',409);
         const r=room.reservePublicStep({principal:a.principal,role:a.role},body);
+        // Read-only display invalidation after durable admission, not an event or
+        // evidence that a model has started. No notification can admit a retry.
+        this.d.onPublicReservation?.(room.id);
         sendJson(res,201,r); return true;
       }
       if (sub === 'starts') {

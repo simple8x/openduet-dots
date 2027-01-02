@@ -74,3 +74,54 @@ test('public document room timeline shows separate role messages and literal rev
   console.log('WR22_PUBLIC_DOCUMENT_BROWSER_PASS roles=3 literal=true reload=true authority=NONE');
  }finally{if(browser)await browser.close();if(s)await s.kill();}
 });
+
+test('public role board observes real room reservation changes without pretending model execution',{skip:required?false:unavailable||'dedicated browser gate only',timeout:90000},async()=>{
+ if(unavailable)throw Error(String(unavailable));
+ const D=require('../testlib/wr0-db'),path=require('node:path'),crypto=require('node:crypto'),S=D.S;
+ const tag='public-hive-board',room=S.roomIdFor('room-'+tag+'-000001');
+ const tokens=Object.fromEntries(['plan','wri','rev'].map(p=>[p,'wrt_'+room+'_'+crypto.randomBytes(32).toString('hex')]));
+ function seed(dir){
+  const dst=path.join(dir,'data','workroom');fs.mkdirSync(path.join(dir,'data'),{recursive:true,mode:0o700});S.provision(dst);
+  const st=new S.WorkroomStore(dst,{limits:D.LIMITS});try{const e=D.roomEv(tag);for(const m of e.payload.members)m.tokenSha256=S.sha256(tokens[m.principal]);st.room(room).propose(e,D.OWNER);}finally{st.close();}
+ }
+ let s,browser;
+ try{
+  s=await W.labServer({beforeSpawn:seed});const url='/api/workroom/rooms/'+room,kind='public-release-summary';
+  browser=await pw.chromium.launch({executablePath:exe,args:['--no-sandbox','--disable-gpu']});
+  const page=await browser.newPage({viewport:{width:390,height:844}});page.setDefaultTimeout(15000);
+  await page.goto('http://127.0.0.1:'+s.port+'/');await page.fill('#pin',PIN);await page.click('#login-form button');
+  await page.waitForSelector('#app:not([hidden])');await page.click('#nav-workroom');
+  await page.locator(`.wr-room[data-room="${room}"]`).click();
+  const role=(name,status)=>page.locator(`[data-wr-role="${name}"][data-state="${status}"]`).waitFor();
+  await role('planner','CHƯA YÊU CẦU');
+  const reserve=(principal,cause)=>W.api(s,tokens[principal],'POST',url+'/public-starts',{cause,fence:0,nonce:crypto.randomBytes(16).toString('hex')});
+  const ev=(principal,type,eventId,causalId,payload)=>W.api(s,tokens[principal],'POST',url+'/events',{type,eventId,taskId:null,sessionId:null,causalId,fence:0,pin:D.PIN,artifact:null,payload});
+  const rq=await s.req('POST',url+'/public-plan',{eventId:'hive-public-request',facts:{jobsPassed:5,jobsTotal:5,testPassed:638,testSkipped:19,testFailed:0}});assert.equal(rq.status,201,rq.text);
+  await role('planner','CHỜ LƯỢT');
+  assert.equal((await reserve('plan','hive-public-request')).status,201);
+  await role('planner','RESERVED · OUTCOME UNKNOWN');
+  assert.equal((await W.roomEvents(s,room)).length,2,'reservation is not a committed timeline event');
+  await role('writer','CHƯA ĐẾN LƯỢT');
+  assert.equal((await ev('plan','public-plan.proposed','hive-public-plan','hive-public-request',{kind,sections:['scope','ci-jobs','test-counts'],style:'concise'})).status,201);
+  await role('planner','ĐÃ GHI DÀN Ý');await role('writer','CHỜ LƯỢT');
+  assert.equal((await reserve('wri','hive-public-plan')).status,201);
+  await role('writer','RESERVED · OUTCOME UNKNOWN');
+  const text='Public staging CI 5/5; 638 pass, 19 skip, 0 fail.',sha256=S.sha256(Buffer.from(text));
+  assert.equal((await ev('wri','public-draft.submitted','hive-public-draft','hive-public-plan',{kind,text,sha256})).status,201);
+  await role('reviewer','CHỜ LƯỢT');
+  assert.equal((await reserve('rev','hive-public-draft')).status,201);
+  await role('reviewer','RESERVED · OUTCOME UNKNOWN');
+  await page.reload();await page.waitForSelector('#app:not([hidden])');await page.click('#nav-workroom');
+  await role('reviewer','RESERVED · OUTCOME UNKNOWN');
+  assert.equal((await ev('rev','public-draft.reviewed','hive-public-review','hive-public-draft',{kind,sha256,verdict:'ACCEPT'})).status,201);
+  await role('reviewer','ĐÃ GHI ACCEPT');
+  assert.equal(await page.getByText('Model: chưa xác minh',{exact:true}).count(),3);
+  await page.route('**/api/workroom/rooms',route=>route.abort());
+  assert.equal((await s.req('POST',url+'/stop',{eventId:'hive-public-stop',reason:'test stop'})).status,201);
+  await role('reviewer','UNKNOWN');
+  await page.unrouteAll({behavior:'wait'});
+  await page.reload();await page.waitForSelector('#app:not([hidden])');await page.click('#nav-workroom');
+  await role('planner','STOP');await role('reviewer','STOP');
+  console.log('WR_HIVE_ROLE_BOARD_PASS native_reservations=3 reload=true owner_loss_unknown=true stop=true');
+ }finally{if(browser)await browser.close();if(s)await s.kill();}
+});
