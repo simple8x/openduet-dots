@@ -136,7 +136,7 @@ class WorkroomBus {
   }
 
   publicInfo() { return { enabled: true, mode: 'lab', production: 'HOLD', authority: 'NONE', labIsolation: 'legacy effects refused in this process (workroom_lab_isolated)', limits: this.cfg.limits, storage: this.store.runtime() }; }
-  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
+  routes() { return ['POST /api/workroom/rooms', 'POST /api/workroom/rooms/:room/{events,ack,stop,notes,starts,sample,public-plan}', 'PUT /api/workroom/rooms/:room/artifacts/:digest']; }
 
   summary(room, includePlannedFile = false) {
     const st = room.state; const od = st.odTaskId ? this.d.getTask(st.odTaskId) : null;
@@ -145,7 +145,7 @@ class WorkroomBus {
       members: Object.entries(st.members).map(([principal, m]) => ({ principal, role: m.role })),
       odTask: st.odTaskId ? { id: st.odTaskId, title: od?.title || null, state: od?.state || null, repoId: od?.repoId || null } : null,
       tasks: Object.values(st.tasks).map((t) => ({ taskId: t.taskId, generation: t.generation, status: t.status, writer: t.writer, reviewer: t.reviewer, title: t.contract.title, artifact: t.artifact, outcome: t.outcome, ...(includePlannedFile ? { plannedFile: t.contract.file } : {}) })),
-      counts: st.counts, ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
+      counts: st.counts, ...(st.publicPlan ? {publicPlan: st.publicPlan} : {}), ...(st.sample ? { sample: { ...st.sample, kind: 'wr1-offline' } } : {}),
     };
   }
 
@@ -360,7 +360,7 @@ class WorkroomBus {
         if (req.method === 'POST') { const gen = this.d.epoch(); const body = await readJson(req, this.cfg.limits.maxEventBytes); if (gen !== this.d.epoch() || this.d.isPaused()) throw new S.WorkroomError('paused','STOP crossed room creation.',409); const out = this.createRoom(body); sendJson(res, out.status === 'committed' ? 201 : 200, out); return true; }
         throw new S.WorkroomError('method', 'Sai phương thức.', 405);
       }
-      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|sample|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
+      const m = /^\/api\/workroom\/rooms\/(wr-[0-9a-f]{20})(?:\/(events|stream|ack|stop|notes|starts|sample|public-plan|artifacts\/([0-9a-f]{64})))?$/.exec(pathname);
       if (!m) throw new S.WorkroomError('not_found', 'Không có API này.', 404);
       const roomId = m[1]; const sub = m[2] || '';
       if (!this.store.exists(roomId)) { this.actor(req, roomId); throw new S.WorkroomError('no_room', 'Không có phòng này.', 404); }
@@ -392,6 +392,13 @@ class WorkroomBus {
         if (a.owner) throw new S.WorkroomError('forbidden_role', 'the owner does not post agent events', 403);
         const r = this.commit(room, body, { principal: a.principal, role: a.role });
         sendJson(res, r.status === 'committed' ? 201 : 200, { status: r.status, receipt: { seq: r.rec.seq, hash: S.sha256(r.bytes), eventId: r.rec.eventId }, authority: 'NONE' }); return true;
+      }
+      if (sub === 'public-plan') {
+        if (!a.owner) throw new S.WorkroomError('forbidden_role','only owner requests a public plan',403);
+        if (!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).sort().join()!=='eventId,facts') throw new S.WorkroomError('schema','public plan: {eventId,facts}',400);
+        room.refresh();
+        const r=this.commit(room,{eventId:body.eventId,type:'public-plan.requested',taskId:null,sessionId:null,causalId:null,fence:room.state.fence,pin:{...room.state.pin,candidate:null,candidateTree:null},artifact:null,payload:{kind:'public-release-summary',facts:body.facts}},a);
+        sendJson(res,r.status==='committed'?201:200,{status:r.status,receipt:{eventId:r.rec.eventId,seq:r.rec.seq,hash:S.sha256(r.bytes)},authority:'NONE'});return true;
       }
       if (sub === 'sample') {
         if (!a.owner) throw new S.WorkroomError('forbidden_role', 'only the owner starts a sample', 403);

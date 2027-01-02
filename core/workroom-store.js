@@ -29,8 +29,8 @@ const OD_TASK = /^task_[A-Za-z0-9]{1,64}$/;
 const REL_FILE = /^(?!.*\.\.)(?!\/)[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}$/;
 const ROLES = ['planner', 'writer', 'reviewer'];
 const RESERVED = ['owner', 'controller'];
-const AGENT_TYPES = ['sample.ready', 'task.assigned', 'artifact.ready', 'review.verdict'];
-const OWNER_TYPES = ['room.created', 'room.stopped', 'sample.requested'];
+const AGENT_TYPES = ['sample.ready', 'task.assigned', 'artifact.ready', 'review.verdict', 'public-plan.proposed'];
+const OWNER_TYPES = ['room.created', 'room.stopped', 'sample.requested', 'public-plan.requested'];
 const CONTROLLER_TYPES = ['review.dispatched', 'task.outcome'];
 const TYPES = [...OWNER_TYPES, ...AGENT_TYPES, ...CONTROLLER_TYPES];
 const OUTCOMES = ['VERIFIED', 'FIX_REQUIRED', 'HOLD'];
@@ -90,6 +90,20 @@ function checkPayload(type, p) {
       if (p.kind !== WR1.kind || !PRINCIPAL.test(String(p.assignee))) fail('schema', 'WR1 sample kind/assignee', 400);
       checkContract(p.contract); if (sha256(canonical(p.contract)) !== WR1.contract) fail('sample_pin', 'unknown sample contract', 403); return;
     case 'sample.requested': exactKeys(p, ['kind'], 'sample.requested'); if (p.kind !== WR1.kind) fail('schema', 'unknown sample', 400); return;
+    case 'public-plan.requested':
+      exactKeys(p, ['kind','facts'], 'public plan request');
+      if (p.kind !== 'public-release-summary') fail('schema','public release summary only',400);
+      exactKeys(p.facts,['jobsPassed','jobsTotal','testPassed','testSkipped','testFailed'],'public facts');
+      if (Object.values(p.facts).some(n=>!Number.isSafeInteger(n)||n<0||n>1000000) ||
+          p.facts.jobsPassed>p.facts.jobsTotal || p.facts.jobsTotal>10000) fail('schema','invalid public counts',400);
+      return;
+    case 'public-plan.proposed':
+      exactKeys(p,['kind','sections','style'],'public plan proposal');
+      if (p.kind!=='public-release-summary'||!['concise','structured'].includes(p.style)||
+          !Array.isArray(p.sections)||p.sections.length!==3||
+          p.sections.some(x=>typeof x!=='string')||
+          [...p.sections].sort().join(',')!=='ci-jobs,scope,test-counts') fail('schema','invalid public outline',400);
+      return;
     case 'task.assigned':
       exactKeys(p, ['assignee', 'contract'], 'payload');
       if (!PRINCIPAL.test(String(p.assignee))) fail('schema', 'assignee', 400);
@@ -128,7 +142,7 @@ function checkProposal(pr) {
 }
 
 // ---------- fold: pure transition function, used both to validate new proposals and to re-verify the log ----------
-const blank = () => ({ room: null, created: null, pin: null, members: {}, odTaskId: null, title: null, fence: 0, stopped: false, sample: null, tasks: {}, eventIds: {}, head: { seq: 0, hash: ZERO }, counts: {} });
+const blank = () => ({ room: null, created: null, pin: null, members: {}, odTaskId: null, title: null, fence: 0, stopped: false, sample: null, publicPlan: null, tasks: {}, eventIds: {}, head: { seq: 0, hash: ZERO }, counts: {} });
 const samePin = (a, b) => a.repo === b.repo && a.base === b.base && a.tree === b.tree;
 const sameFullPin = (a, b) => samePin(a, b) && a.candidate === b.candidate && a.candidateTree === b.candidateTree;
 
@@ -161,9 +175,18 @@ function validate(st, rec) {
       if (rec.producer !== 'owner' || rec.role !== 'owner') fail('forbidden_role', 'only the owner starts the sample', 403);
       if (rec.taskId !== null || !st.sample || rec.causalId !== st.sample.readyId || st.sample.requestId) fail('sample_state', 'sample not ready or already requested');
       return;
+    case 'public-plan.requested':
+      if (rec.producer!=='owner'||rec.role!=='owner') fail('forbidden_role','only owner requests a public plan',403);
+      if (rec.taskId!==null||rec.causalId!==null||rec.sessionId!==null||st.publicPlan) fail('plan_state','one explicit public plan request per room');
+      return;
+    case 'public-plan.proposed':
+      if (rec.role!=='planner'||role(rec.producer)!=='planner') fail('forbidden_role','only room planner proposes a public plan',403);
+      if (rec.taskId!==null||rec.sessionId!==null||!st.publicPlan||st.publicPlan.status!=='REQUESTED'||rec.causalId!==st.publicPlan.requestId) fail('plan_state','proposal requires current explicit owner request');
+      return;
     case 'task.assigned':
       if (rec.role !== 'planner' || role(rec.producer) !== 'planner') fail('forbidden_role', 'only the room planner assigns', 403);
       if (!rec.taskId) fail('schema', 'taskId required', 400);
+      if (st.publicPlan && [st.publicPlan.requestId,st.publicPlan.proposalId].filter(Boolean).includes(rec.causalId)) fail('plan_data_only','public plan cannot authorize a task');
       if (role(p.assignee) !== 'writer') fail('assignee_not_writer', 'assignee must be the room writer');
       if (st.sample) {
         if (!st.sample.requestId || st.sample.assignedId || rec.taskId !== WR1.taskId || rec.causalId !== st.sample.requestId || rec.producer !== st.sample.planner || p.assignee !== st.sample.assignee || sha256(canonical(p.contract)) !== WR1.contract) fail('sample_state', 'sample assignment requires the exact owner request and pinned contract');
@@ -209,6 +232,11 @@ function apply(st, rec, hash) {
   } else if (rec.type === 'room.stopped') { st.stopped = true; st.fence += 1; }
   else if (rec.type === 'sample.ready') { st.sample = { readyId: rec.eventId, planner: rec.producer, assignee: p.assignee, requestId: null, assignedId: null }; }
   else if (rec.type === 'sample.requested') { st.sample.requestId = rec.eventId; }
+  else if (rec.type === 'public-plan.requested') {
+    st.publicPlan={authority:'NONE',status:'REQUESTED',requestId:rec.eventId,facts:p.facts};
+  } else if (rec.type === 'public-plan.proposed') {
+    Object.assign(st.publicPlan,{status:'PROPOSED',proposalId:rec.eventId,planner:rec.producer,plan:p});
+  }
   else if (rec.type === 'task.assigned') {
     if (st.sample) st.sample.assignedId = rec.eventId;
     const prev = st.tasks[rec.taskId];
